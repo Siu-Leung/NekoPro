@@ -34,15 +34,13 @@ NekoPro 是一个独立维护、面向 Android 的个人代理客户端开源派
 
 ## 当前版本
 
-`Neko-Pro-1.5.0-rc1`（预览测试分支，主线最新正式版：`Neko-Pro-1.4.8`）
+`Neko-Pro-1.5.0`（最新正式版 `Latest`）
 
-> **注意**：请勿日常使用 `-rc` 预览测试版本，日常使用请下载正式版 [`v1.4.8`（`Latest`）](https://github.com/Siu-Leung/NekoPro/releases/tag/v1.4.8)。
-
-- [最新正式版 v1.4.8 Release](https://github.com/Siu-Leung/NekoPro/releases/tag/v1.4.8)
-- 测试版 APK：`NekoBox-Neko-Pro-1.5.0-rc1-arm64-v8a.apk`
+- [最新正式版 v1.5.0 Release](https://github.com/Siu-Leung/NekoPro/releases/tag/v1.5.0)
+- 主力推荐 APK：`NekoBox-Neko-Pro-1.5.0-arm64-v8a.apk`
 - 历史版本完整记录：[`CHANGELOG.md`](CHANGELOG.md)
 
-### v1.5.0-rc1 预览版改动日志 (2026-11-29)
+### v1.5.0 正式版改动日志 (2026-11-29)
 
 - **核心网络栈升级：`SagerNet/sing-box` `v1.14.4 → v1.14.6`（全量合入上游 162 项提交并完整保留 NekoPro 本地补丁）**
   - **Snell 五重连接与握手稳定性修复**：升级 `SagerNet/sing-snell`（`6dfe5904`）修复服务端返回空错误文本时静默半开问题，并同步上游 5 项连接池空闲驱逐、并发读写竞争与握手超时修复。
@@ -59,24 +57,9 @@ NekoPro 是一个独立维护、面向 Android 的个人代理客户端开源派
 - **修复 Android 启动 `missing default interface` 误报与 `pauseManager` 误挂起**
   - 在 `sing-box/route/network.go` 识别 Android `VpnService.protect` 托管的 `interfaceMonitorStub` 模式，消除每次启动/重载打印的虚假 `ERROR[0000] network: missing default interface` 日志，并保持 `pauseManager` 唤醒态以确保自动测速组、WireGuard 绑定与远程规则集刷新正常运转。
 
-### v1.4.8 正式版改动日志 (2026-11-26)
-
-- **三层免密直连 Clash 仪表板 + 内置 MetaCubeXD `v1.276.0` 默认面板**
-  - **内置离线双面板一键切换**：APK 内置打包官方 **MetaCubeXD `v1.276.0`**（默认启用）与 **Yacd-meta**，无外网/首次启动离线秒开，右上角菜单支持一键切换 MetaCubeXD / Yacd 或自定义远程 `https://` 面板（如 Zashboard），未开代理时点击侧栏「仪表板」也会自动启动服务并就绪连接，无需手输后端地址与密钥，并在本地离线沙箱静默拦截内置面板对 `api.github.com` 的版本更新探测以清零 CORS 报错。
-  - **三层零密码自动认证（Cookie + Document-Start 注入 + 内核同源校验）**：
-    1. **Layer 1（App 私有 WebView `HttpOnly` Cookie）**：进入面板前向 `http://127.0.0.1:9090` 注入 `nekopro_clash_auth=<secret>; Path=/; HttpOnly; SameSite=Strict` 会话 Cookie（对外部浏览器与其他 App 完全隔离）；
-    2. **Layer 2（`WebViewCompat.addDocumentStartJavaScript` 预注入与回环鉴权代理）**：在前端框架挂载前按面板规范预置 `localStorage`（修正 MetaCubeXD VueUse 原始字符串 `selectedEndpoint` 规范），并仅针对本机 `127.0.0.1:9090` 自动补齐 `fetch` / `XHR` `Authorization: Bearer` 与 `WebSocket` `?token=`（兼容第三方自定义 `https://` 面板跨域免密连接本地控制器），同时在资源拦截层屏蔽陈旧 ServiceWorker 缓存；
-    3. **Layer 3（Clash API 双栈鉴权与 CSRF 防护）**：保留外部客户端 `Authorization: Bearer` 与 WebSocket `?token=` 常量时间比对，新增 `nekopro_clash_auth` Cookie 兜底鉴权，严格校验 `Sec-Fetch-Site` 与本机端口匹配的 `Origin`/`Referer` 以阻断跨站请求伪造，并彻底修复 `/logs`、`/traffic`、`/connections`、`/memory` WebSocket 协程泄漏与 `external_ui_download_url` 解压路径穿越防护。
-- **全栈 24 项深度审计修复与真机回归加固（Android UI / `:bg` 服务 / `libcore` / 双核适配层）**
-  - **崩溃、沉浸式顶栏与交互收口（P0）**：修复 `BaseService` 在 `Stopping` 阶段收到启动指令未调 `startForeground()` 触发的 Android 12+ `ForegroundServiceDidNotStartInTimeException`；修复全部二级设置页（分组、节点、路由）左上角 `X` 返回失效、快速连点空指针与未保存变更拦截丢失；为 `ToolbarFragment` 子页独立绑定 Android 15+ 状态栏高度留白（修复「设置」等侧栏子页顶栏与状态栏重叠）；移除设置页冗余的「显示节点拓扑」开关，统一交由主页右上角「眼睛」图标管控；消除 `ConfigurationFragment`、`GroupFragment`、`SettingsPreferenceFragment`、`StunActivity`、`SendLog` 脱离宿主或后台线程弹窗崩溃，切页时保留 `ConfigurationFragment` 使后台测速跨页不中断。
-  - **测速修复、FakeIP 切点保活与 DNS 防泄漏加固（P0/P1）**：修复 `validateSpeedTestCandidateURL` 将 Ookla `http://<host>:8080/speedtest/upload.php` 测速节点误判为降级重定向的问题（保留防私网/FakeIP SSRF 校验），补齐浏览器 `User-Agent` 并在机房出口被 Ookla 封禁时自动回退 Cloudflare 443 HTTPS 测速；开启 FakeDNS 时自动启用按分组隔离共享的 `cache_file (store_fakeip = true, cache_id = group-<id>)`，同组切节点完整保留 `198.18.0.0/15` 域名映射；修复 `mihomo_adapter` 漏调 `installSingBoxResolverOnce()` 及系统 DNS 回退隐患，补齐 VLESS-XHTTP / Mieru / MASQUE UDP `TargetResolver` 与 `IPVersion`；封堵 Mihomo MASQUE HTTP/2 Capsule OOM、`MustNew` 崩溃与中间 CA 误匹配 pin；修复 `multiplexConn.Upstream()` UoT DNS 回退、末位 DNS 超时截断、`forTest` `dns-remote`、链式代理落地 DNS 抢占及 `IpInfoStore` 非 HTTPS 组 DNS 解析盲区。
-  - **流量统计、并发与隐私脱敏闭环（P1/P2）**：修复 `SetV2rayStats` 晚于 `box.Start()` 注册的数据竞争、分组切换与面板选点跨进程状态漂移、`StatsBar` 直连速率开关失效与测速多行文案溢出；将 `protect_path` 生命周期绑定至 `VpnService`；为 Android 14+ 代理模式补齐 `specialUse` 前台服务类型；多进程 Room 迁移至 `Dispatchers.IO` 并为 `extractAssets` 增加 `flock` 跨进程文件锁；保护本地手动编辑的订阅配置不被自动刷新静默覆盖；补全通知栏、磁贴、二维码、路由、日志导出、去重弹窗与内联搜索的「隐藏节点地址」全链路脱敏（含域名/IPv4 尾部 `:port`）。
-- **开源合规与工程卫生收口**
-  - 新增 [`NOTICE`](NOTICE) 第三方开源许可与非官方关联声明，优化文档中上游组件事实性表述，拆分历史版本日志至 [`CHANGELOG.md`](CHANGELOG.md)，为 Gradle Wrapper 补齐官方 `distributionSha256Sum` 校验，记录内置离线面板资产来源与 SHA-256，并清理遗留的无效嵌套工作流目录 `NekoBox/.github/`。
-
 ### 历史版本改动日志
 
-`v1.4.7` 及更早历史版本（`v1.0.1` – `v1.4.7`）的完整更新记录已拆分归档至 [`CHANGELOG.md`](CHANGELOG.md)。
+`v1.4.8` 及更早历史版本（`v1.0.1` – `v1.4.8`）的完整更新记录已拆分归档至 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ## 主要改动
 
