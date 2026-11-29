@@ -472,11 +472,10 @@ func (r *RuleActionHijackDNS) String() string {
 }
 
 type RuleActionSniff struct {
-	SnifferNames   []string
-	StreamSniffers []sniff.StreamSniffer
-	PacketSniffers []sniff.PacketSniffer
-	Timeout        time.Duration
-	// Deprecated
+	SnifferNames        []string
+	StreamSniffers      []sniff.StreamSniffer
+	PacketSniffers      []sniff.PacketSniffer
+	Timeout             time.Duration
 	OverrideDestination bool
 }
 

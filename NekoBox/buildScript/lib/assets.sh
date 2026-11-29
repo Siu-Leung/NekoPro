@@ -19,7 +19,7 @@ fetch_asset() {
 
 # Pin public upstream assets so clean and repeated builds use the same rules.
 fetch_asset geoip 20261112 0da32148f688ba65c0c6b2e2e0b1e6261802534819545d6fd2e3c8e71322825e
-fetch_asset geosite 20261118141523 c4b1a17003dbe8e5326ecfcd036528740c07e5c776d138f8b034080be81b660e
+fetch_asset geosite 20261127135030 16790c33c5b6de0724b7365559df5198e83cd6b3253130769d95992cdec959df
 
 for asset in "$work"/*; do
   mv -f -- "$asset" "$DIR/"
