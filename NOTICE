@@ -21,14 +21,14 @@ In accordance with Section 7 of the GNU General Public License v3.0 and the addi
 - **License**: `GPL-3.0-or-later` ([`NekoBox/LICENSE`](NekoBox/LICENSE), [`NekoBox/libcore/LICENSE`](NekoBox/libcore/LICENSE))
 
 ### 2. SagerNet / `sing-box` and SagerNet Go Libraries
-- **Source**: <https://github.com/SagerNet/sing-box> (vendored from upstream `v1.14.4` with local Android/DNS/ClashAPI/adapter patches tracked in [`docs/VENDORED_PATCHES.md`](docs/VENDORED_PATCHES.md))
+- **Source**: <https://github.com/SagerNet/sing-box> (vendored from upstream `v1.14.6` with local Android/DNS/ClashAPI/adapter patches tracked in [`docs/VENDORED_PATCHES.md`](docs/VENDORED_PATCHES.md))
 - **Directory**: [`sing-box/`](sing-box/)
 - **Copyright**: Copyright (C) 2022 by nekohasekai (`<contact-sagernet@sekai.icu>`)
 - **License**: `GPL-3.0-or-later` with Section 7 non-association/naming notice ([`sing-box/LICENSE`](sing-box/LICENSE)); subpackage [`sing-box/common/ja3/LICENSE`](sing-box/common/ja3/LICENSE) (`BSD-3-Clause`)
 - **Related upstream Go modules**: `github.com/sagernet/sing`, `github.com/sagernet/sing-tun`, `github.com/sagernet/sing-snell`, `github.com/sagernet/sing-quic`, `github.com/sagernet/sing-mux`, `github.com/sagernet/sing-vmess`, `github.com/sagernet/sing-shadowsocks`, `github.com/sagernet/sing-shadowtls`, `github.com/sagernet/quic-go`, `github.com/sagernet/wireguard-go`, `github.com/sagernet/gvisor`
 
 ### 3. MetaCubeX / `mihomo`
-- **Source**: <https://github.com/MetaCubeX/mihomo> (vendored from upstream `v1.19.34` with local outbound resolver and MASQUE/Mieru/XHTTP patches tracked in [`docs/VENDORED_PATCHES.md`](docs/VENDORED_PATCHES.md))
+- **Source**: <https://github.com/MetaCubeX/mihomo> (vendored from upstream `v1.19.34` merged with upstream `Alpha@5807ee08`, plus local outbound resolver and MASQUE/Mieru/XHTTP patches tracked in [`docs/VENDORED_PATCHES.md`](docs/VENDORED_PATCHES.md))
 - **Directory**: [`mihomo/`](mihomo/)
 - **License**: `GPL-3.0-or-later` ([`mihomo/LICENSE`](mihomo/LICENSE)); subpackage [`mihomo/transport/kcptun/LICENSE.md`](mihomo/transport/kcptun/LICENSE.md) (`MIT`)
 
@@ -36,17 +36,18 @@ In accordance with Section 7 of the GNU General Public License v3.0 and the addi
 
 ## Bundled Offline Web Dashboard Assets (`NekoBox/app/src/main/assets/`)
 
-### 1. MetaCubeX / `metacubexd` (`v1.276.0`)
-- **Upstream Release**: <https://github.com/MetaCubeX/metacubexd/releases/tag/v1.276.0>
-  - Upstream artifact `compressed-dist.tgz` SHA-256: `8ed5b1e312136a161eb7bbbfc2c4d7dc95217487d0873739668d897ed366af9c`
-- **Bundled Asset**: `NekoBox/app/src/main/assets/metacubexd.zip` (repackaged under `MetaCubeXD-dist/` directory prefix for offline asset extraction; `metacubexd.version.txt` = `127600`)
-  - Bundled `metacubexd.zip` SHA-256: `0c5f75eb7eac9c50b1ef6c729b1066091fbaeccba5341b7776df58e07c6fdff2`
+### 1. MetaCubeX / `metacubexd` (`v1.278.0`)
+- **Upstream Release**: <https://github.com/MetaCubeX/metacubexd/releases/tag/v1.278.0>
+  - Upstream artifact `compressed-dist.tgz` SHA-256: `c3cf5952c033dc826a50d56697ceef6d149b21ddf920264a766704ee5d1d9ca8`
+- **Bundled Asset**: `NekoBox/app/src/main/assets/metacubexd.zip` (repackaged under `MetaCubeXD-dist/` directory prefix with loopback `config.js` for offline asset extraction; `metacubexd.version.txt` = `127800`)
+  - Bundled `metacubexd.zip` SHA-256: `50334de6f8b1ebc3251582fceda91b9b29a57567ab43eabe5a5c0f3fcfe4bd97`
 - **License**: `MIT` (<https://github.com/MetaCubeX/metacubexd/blob/main/LICENSE>)
 
-### 2. MetaCubeX / `Yacd-meta` (derived from `haishanh/yacd`)
-- **Upstream Repository**: <https://github.com/MetaCubeX/Yacd-meta> (`gh-pages` build snapshot `2023-06-14`, archive commit comment `f2876c17419e95622a78c73d1aba10fda1a14a47`, inherited from `MatsuriDayo/NekoBoxForAndroid`; `yacd.version.txt` = `3`)
-- **Bundled Asset**: `NekoBox/app/src/main/assets/yacd.zip`
-  - Bundled `yacd.zip` SHA-256: `5ab53b5c2dbee58d2074b00b71f228b3f7c0e748c9ac34501d33b01ef186b7a7`
+### 2. MetaCubeX / `Yacd-meta` (`v0.8.0`, derived from `haishanh/yacd`)
+- **Upstream Release**: <https://github.com/MetaCubeX/Yacd-meta/releases/tag/v0.8.0> (`gh-pages` commit `255466981cc24030151d27abb395b2b8e0ec7cc1`; `yacd.version.txt` = `800`)
+  - Upstream `gh-pages` archive SHA-256: `3e79c2ab392ddf12f83cc6ad5f30c4642085cea8d357962465c9e11f636a2fbf`
+- **Bundled Asset**: `NekoBox/app/src/main/assets/yacd.zip` (repackaged under `Yacd-meta-gh-pages/` directory prefix)
+  - Bundled `yacd.zip` SHA-256: `8b0990b472b9d6db9fde6db08485201a7d7e004eacc10399886064f02f69980d`
 - **License**: `MIT` (Copyright (c) Haishan Bai and Yacd-meta contributors)
 
 ---
@@ -56,7 +57,7 @@ In accordance with Section 7 of the GNU General Public License v3.0 and the addi
 - **Protocol & Core Go Libraries** (full dependency graph in [`NekoBox/libcore/go.mod`](NekoBox/libcore/go.mod)):
   - [`exclavenetwork/sing-juicity`](https://github.com/exclavenetwork/sing-juicity) (`v0.3.1`, `GPL-3.0`)
   - [`anytls/sing-anytls`](https://github.com/anytls/sing-anytls) (`v0.0.13`, `MIT`)
-  - [`enfein/mieru`](https://github.com/enfein/mieru) (`v3.39.0`, `GPL-3.0`)
+  - [`enfein/mieru`](https://github.com/enfein/mieru) (`v3.40.0`, `GPL-3.0`)
   - [`Mahdi-zarei/speedtest-go`](https://github.com/Mahdi-zarei/speedtest-go) (`MIT`)
   - [`miekg/dns`](https://github.com/miekg/dns) (`BSD-3-Clause`), [`oschwald/maxminddb-golang`](https://github.com/oschwald/maxminddb-golang) (`ISC`), [`ulikunitz/xz`](https://github.com/ulikunitz/xz) (`BSD-3-Clause`), [`gofrs/uuid`](https://github.com/gofrs/uuid) (`MIT`), Go `golang.org/x/*` packages (`BSD-3-Clause`)
 - **Android / JVM Libraries** (declared in [`NekoBox/app/build.gradle.kts`](NekoBox/app/build.gradle.kts)):

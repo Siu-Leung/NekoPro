@@ -409,7 +409,7 @@ internal fun buildLocalSecretSyncScript(
                         clashAPIConfigs: [{ baseURL: canonicalUrl, secret: secret, addedAt: Date.now() }],
                         latencyTestUrl: 'https://www.gstatic.com/generate_204',
                         selectedChartStyleIndex: 0,
-                        theme: 'dark',
+                        theme: 'auto',
                         collapsibleIsOpen: {},
                         proxySortBy: 'Natural',
                         hideUnavailableProxies: false,

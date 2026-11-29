@@ -105,6 +105,7 @@ func testFallbackTransport(t *testing.T, tags []string, members ...*fakeDNSTrans
 	}
 	scope := adapter.NewScope(ctx, logger)
 	t.Cleanup(func() { require.NoError(t, scope.Close()) })
+	require.NoError(t, manager.Initialize(nil))
 	require.NoError(t, manager.Start(adapter.StartStateInitialize, scope))
 	require.NoError(t, manager.Start(adapter.StartStateStart, scope))
 	transport, ok := manager.Transport("group-aggregate")
@@ -168,6 +169,7 @@ func TestFallbackTransportBudgetCapsOnlyNonFinalMembers(t *testing.T) {
 	require.NoError(t, manager.Create(ctx, logger, "final", "fixture", nil))
 	scope := adapter.NewScope(ctx, logger)
 	t.Cleanup(func() { require.NoError(t, scope.Close()) })
+	require.NoError(t, manager.Initialize(nil))
 	require.NoError(t, manager.Start(adapter.StartStateInitialize, scope))
 	require.NoError(t, manager.Start(adapter.StartStateStart, scope))
 

@@ -16,38 +16,48 @@ NekoPro 是一个独立维护、面向 Android 的个人代理客户端开源派
 
 ## 主要特性
 
-- 基于上游 [`SagerNet/sing-box`](https://github.com/SagerNet/sing-box) `v1.14.4` 源码集成构建并维护本地适配补丁的核心网络栈（原生 Snell v4–v6 / 原生 AnyTLS / Typed DNS Schema / 乐观 DNS 缓存 / `quic-go v0.61`；本地补丁清单见 [`docs/VENDORED_PATCHES.md`](docs/VENDORED_PATCHES.md)）
-- 基于上游 [`MetaCubeX/mihomo`](https://github.com/MetaCubeX/mihomo) `v1.19.34` 源码集成的协议桥接层（升级 `uTLS v1.9.0-alpha.1` Chrome 155+ 指纹，合入上游 XHTTP 复用连接池过期修复）
+- 基于上游 [`SagerNet/sing-box`](https://github.com/SagerNet/sing-box) `v1.14.6` 源码集成构建并维护本地适配补丁的核心网络栈（原生 Snell v4–v6 / 原生 AnyTLS / 原生 `uTLS v1.9.0-alpha.1` 与 REALITY 后量子 `X25519MLKEM768` / Typed DNS Schema / 乐观 DNS 缓存 / `quic-go v0.61`；本地补丁清单见 [`docs/VENDORED_PATCHES.md`](docs/VENDORED_PATCHES.md)）
+- 基于上游 [`MetaCubeX/mihomo`](https://github.com/MetaCubeX/mihomo) `v1.19.34+`（同步至上游 `Alpha@5807ee08`）源码集成的协议桥接层（内置 `mieru v3.40.0`、XHTTP HTTP/2 接收窗口扩展与时钟初始化修复、Hysteria UDP 分片重组修复）
 - **MASQUE (CONNECT-IP over HTTP/3 / Cloudflare WARP)** 协议集成
 - **VLESS-XHTTP + REALITY** 完整支持（兼容 `splithttp`、`mode`、`extra` XMUX、自定义证书与 ECH）
-- **Mieru 协议内置原生出站**（无需外部 `mieru-plugin`）
-- **Snell 原生集成**（采用上游 `SagerNet/sing-box v1.14.4` 原生 `protocol/snell` 与 `SagerNet/sing-snell`，支持 v4/v5 兼容客户端与 v6）
+- **Mieru `v3.40.0` 协议内置原生出站**（无需外部 `mieru-plugin`）
+- **Snell 原生集成**（采用上游 `SagerNet/sing-box v1.14.6` 原生 `protocol/snell` 与最新 `SagerNet/sing-snell`，支持 v4/v5 兼容客户端与 v6）
 - **Juicity 协议原生集成**（升级 `sing-juicity v0.3.1`，支持拥塞控制算法配置）
 - **真·速度测试与五源 BGP/ASN 拓扑探测**（支持按下载/上传速度排序、一键重测失败节点与出入口 IP/服务商持久化展示）
 - **订阅配置文件管理、多格式私有 DoH 提取与候选 UA 智能回退链**
+- **Android 15 / 16 原生 `16 KB` 内存页对齐支持**（升级 `NDK r27c` 编译并内置 CI `PT_LOAD` 对齐门禁）
 - IPv4 / IPv6 双栈
 - AnyTLS、VMess、VLESS、Trojan、Shadowsocks、ShadowTLS
 - Hysteria 1/2、TUIC、SSH、SOCKS、WireGuard (Endpoint) 等
-- 带三层免密认证的 Clash API 与双内置离线仪表板（默认 **MetaCubeXD `v1.276.0`** + 一键切换 **Yacd-meta**）
+- 带三层免密认证的 Clash API 与双内置离线仪表板（默认 **MetaCubeXD `v1.278.0`** + 一键零重载切换 **Yacd-meta `v0.8.0`**）
 - Android 包名：`moe.nb4a.siu`
 
 ## 当前版本
 
-`Neko-Pro-1.4.9-rc1`（预览测试分支，主线最新正式版：`Neko-Pro-1.4.8`）
+`Neko-Pro-1.5.0-rc1`（预览测试分支，主线最新正式版：`Neko-Pro-1.4.8`）
 
 > **注意**：请勿日常使用 `-rc` 预览测试版本，日常使用请下载正式版 [`v1.4.8`（`Latest`）](https://github.com/Siu-Leung/NekoPro/releases/tag/v1.4.8)。
 
 - [最新正式版 v1.4.8 Release](https://github.com/Siu-Leung/NekoPro/releases/tag/v1.4.8)
-- 测试版 APK：`NekoBox-Neko-Pro-1.4.9-rc1-arm64-v8a.apk`
+- 测试版 APK：`NekoBox-Neko-Pro-1.5.0-rc1-arm64-v8a.apk`
 - 历史版本完整记录：[`CHANGELOG.md`](CHANGELOG.md)
 
-### v1.4.9-rc1 预览版改动日志 (2026-11-26)
+### v1.5.0-rc1 预览版改动日志 (2026-11-29)
 
-- **彻底根除旧版 Yacd ServiceWorker 缓存劫持 + 双内置面板零重载秒切**
-  - **独立路由跳出旧 `/ui/` 作用域**：`clashapi` 同时挂载独立静态路由 `/panel/metacubexd/` 与 `/panel/yacd/`（兼容保留 `/ui/`），内置面板自动从历史 `/ui/` 迁移至独立子路由，彻底摆脱旧版 `v1.4.7` 驻留于 `/ui/` 作用域的 Workbox ServiceWorker 与 2023 `Last-Modified` 启发式磁盘缓存劫持；在右上角菜单切换 MetaCubeXD / Yacd 直接秒切页面，**不再触发 `:bg` 与整机 VPN 重载断流**。
-  - **服务端 + `ServiceWorkerController` + `DOCUMENT_START` 三重清剿残留 SW**：`server_fs.go` 与 Android API 24+ `ServiceWorkerController` 对所有 `sw.js` / `registerSW.js` / `workbox-*.js`（含 `.//sw.js`）直接返回 `200 OK` 自卸载清缓存脚本（`skipWaiting` + 清空 `CacheStorage` + `unregister`），并在 `DOCUMENT_START` 拦截本地回环 `navigator.serviceWorker.register` 与清理历史磁盘缓存，彻底消除 `sw.js 404`、CSS `text/plain` 与 `<!DOCTYPE` JSON 报错。
+- **核心网络栈升级：`SagerNet/sing-box` `v1.14.4 → v1.14.6`（全量合入上游 162 项提交并完整保留 NekoPro 本地补丁）**
+  - **Snell 五重连接与握手稳定性修复**：升级 `SagerNet/sing-snell`（`6dfe5904`）修复服务端返回空错误文本时静默半开问题，并同步上游 5 项连接池空闲驱逐、并发读写竞争与握手超时修复。
+  - **原生 `uTLS v1.9.0-alpha.1` 与 REALITY 后量子密钥交换**：主内核原生支持 Chrome 155+ 指纹与 REALITY `X25519MLKEM768` 后量子混合密钥交换，避免特征降级。
+  - **DNS、FakeIP 与底层传输性能优化**：DNS 传输层初始化不再阻塞 TUN 网卡启动；修复隐藏 Socket 模式下 `quic-go`（Hysteria2 / TUIC / QUIC）无法调优内核 UDP 缓冲区导致的吞吐受限；FakeIP `addressPool` 改为批量预留提升高并发分配吞吐；补齐 DNS 截断回退、RuleSet 热更新校验与 HTTP/3 客户端生命周期收敛。
+- **协议桥接层升级：`MetaCubeX/mihomo` 同步上游 `Alpha`（`v1.19.34..5807ee08`）+ `mieru v3.40.0`**
+  - **Mieru 升级 `v3.39.0 → v3.40.0`**：合入上游协议栈稳定性与传输层改进，保留 NekoPro 出站级 `DomainResolver`、`TargetResolver` 与 UDP `MTU` 适配。
+  - **VLESS-XHTTP 与传输层关键修复**：修复 XHTTP 包初始化阶段偶发时钟未就绪 Panic（`#3521`），上调 XHTTP HTTP/2 流接收窗口消除大带宽测速吞吐瓶颈（`#3331`），修复网络切换 `ResetConnection` 清理在途 DNS 请求死锁（`#3533`）、Hysteria UDP 分片重组缺陷（`#3537`）与 ShadowTLS v2 `X25519MLKEM768` 握手兼容问题。
+- **Android 15 / 16 原生 `16 KB` 内存页对齐支持**
+  - 编译工具链从 `NDK r25b`（`25.0.8775105`）升级至 `NDK r27c`（`27.2.12479018`），为 `libgojni.so` 显式启用 `-Wl,-z,max-page-size=16384` 链接对齐，并在 GitHub Actions CI 新增 `arm64-v8a` / `x86_64` APK 全量 `.so` 的 ELF `PT_LOAD >= 0x4000` 门禁校验，完美兼容新款旗舰机 `16 KB` 内核页模式。
+- **内置离线面板全量升级 + 彻底根除旧版 `/ui/` ServiceWorker 缓存劫持与零重载秒切**
+  - **双面板同步上游最新版**：内置默认面板 **MetaCubeXD** 升级至 `v1.278.0`，内置 **Yacd-meta** 从 2023 年遗留的 `v0.3.6` 跨代升级至最新 `v0.8.0`（支持现代分流/连接视图与自动深浅色主题），同步更新内置 `sing-geosite` 至 `20261127135030`。
+  - **独立子路由 + 三重清剿残留 SW**：`clashapi` 同时挂载独立静态路由 `/panel/metacubexd/` 与 `/panel/yacd/`（兼容保留 `/ui/`），右上角菜单切换 MetaCubeXD / Yacd 直接秒切页面且**不再触发 `:bg` 与整机 VPN 重载断流**；服务端 `server_fs.go`、`ServiceWorkerController` 与 `DOCUMENT_START` 对所有 `sw.js` / `registerSW.js` / `workbox-*.js` 返回 `200 OK` 自卸载清缓存脚本，彻底消除历史 `/ui/` Workbox 劫持导致的 `sw.js 404`、CSS `text/plain` 与 `<!DOCTYPE` JSON 报错。
 - **修复 Android 启动 `missing default interface` 误报与 `pauseManager` 误挂起**
-  - 在 `sing-box/route/network.go` 识别 Android `VpnService.protect` 托管的 `interfaceMonitorStub` 模式，消除每次启动/重载打印的虚假 `ERROR[0000] network: missing default interface` 日志，并保持 `pauseManager` 处于唤醒态（避免挂起 WireGuard 绑定恢复、URLTest 自动测速组与远程规则集刷新）。
+  - 在 `sing-box/route/network.go` 识别 Android `VpnService.protect` 托管的 `interfaceMonitorStub` 模式，消除每次启动/重载打印的虚假 `ERROR[0000] network: missing default interface` 日志，并保持 `pauseManager` 唤醒态以确保自动测速组、WireGuard 绑定与远程规则集刷新正常运转。
 
 ### v1.4.8 正式版改动日志 (2026-11-26)
 
@@ -74,7 +84,7 @@ NekoPro 是一个独立维护、面向 Android 的个人代理客户端开源派
 
 - 将客户端配置生成迁移至 `sing-box 1.14` Typed DNS Schema、Endpoint 模型与新版路由/嗅探结构，支持按订阅组隔离的 `domain_resolver` 与有序 `fallback` DNS 传输。
 - 直接采用上游原生 `sing-snell`（Snell v4–v6）与 `sing-anytls` 出站实现，并通过 `mihomo_adapter` 桥接 VLESS-XHTTP、MASQUE (Cloudflare WARP) 与内置 Mieru 出站（统一接入 Android VPN `protect` 与出站级严格 DNS 解析）。
-- Clash API 仅监听本机回环地址，使用安装级随机 Secret，提供三层免密认证（同源 `HttpOnly` Cookie + `Document-Start` 脚本预注入 + CSRF 校验）与双内置离线仪表板（MetaCubeXD `v1.276.0` / Yacd-meta）。
+- Clash API 仅监听本机回环地址，使用安装级随机 Secret，提供三层免密认证（同源 `HttpOnly` Cookie + `Document-Start` 脚本预注入 + CSRF 校验）与双内置离线仪表板（MetaCubeXD `v1.278.0` / Yacd-meta `v0.8.0`，独立子路由零重载秒切）。
 - 对导入、分享、拓扑探测、通知栏与日志路径做敏感字段收敛与一键隐私遮蔽，避免记录或展示完整 URI、代理地址、密码、PSK 和 Token。
 
 ## 构建与内置资产校验
@@ -82,11 +92,11 @@ NekoPro 是一个独立维护、面向 Android 的个人代理客户端开源派
 完整 Android 工程位于 [`NekoBox/`](NekoBox/)（Gradle Wrapper `8.10.2` 已通过 `distributionSha256Sum` 固定二进制校验和）。
 
 ```bash
-# 需要：JDK 21、Go 1.25.5+、Android SDK、NDK 25.0.8775105
+# 需要：JDK 21、Go 1.26.0+、Android SDK、NDK 27.2.12479018 (r27c)
 # 确保 ANDROID_HOME 与 ANDROID_NDK_HOME 指向有效目录
 cd NekoBox
 
-# 首次构建：安装固定版本的 gomobile/gobind 工具并编译 libcore.aar
+# 首次构建：安装固定版本的 gomobile/gobind 工具并编译 16 KB 页对齐的 libcore.aar
 cd libcore
 bash ./init.sh
 bash ./build.sh
@@ -100,8 +110,8 @@ APK 内置离线仪表板压缩包来源与 SHA-256 校验值如下：
 
 | 内置资产路径 | 上游来源与版本 | 打包资产 SHA-256 | 许可证 |
 | :--- | :--- | :--- | :--- |
-| `NekoBox/app/src/main/assets/metacubexd.zip` | [`MetaCubeX/metacubexd` `v1.276.0`](https://github.com/MetaCubeX/metacubexd/releases/tag/v1.276.0)（`compressed-dist.tgz` 解包封装为 `MetaCubeXD-dist/`） | `0c5f75eb7eac9c50b1ef6c729b1066091fbaeccba5341b7776df58e07c6fdff2` | MIT |
-| `NekoBox/app/src/main/assets/yacd.zip` | [`MetaCubeX/Yacd-meta`](https://github.com/MetaCubeX/Yacd-meta)（`gh-pages` 构建快照 `f2876c17419e95622a78c73d1aba10fda1a14a47`，继承自上游 `NekoBoxForAndroid`） | `5ab53b5c2dbee58d2074b00b71f228b3f7c0e748c9ac34501d33b01ef186b7a7` | MIT |
+| `NekoBox/app/src/main/assets/metacubexd.zip` | [`MetaCubeX/metacubexd` `v1.278.0`](https://github.com/MetaCubeX/metacubexd/releases/tag/v1.278.0)（`compressed-dist.tgz` 解包封装为 `MetaCubeXD-dist/`） | `50334de6f8b1ebc3251582fceda91b9b29a57567ab43eabe5a5c0f3fcfe4bd97` | MIT |
+| `NekoBox/app/src/main/assets/yacd.zip` | [`MetaCubeX/Yacd-meta` `v0.8.0`](https://github.com/MetaCubeX/Yacd-meta/releases/tag/v0.8.0)（`gh-pages@255466981cc24030151d27abb395b2b8e0ec7cc1` 封装为 `Yacd-meta-gh-pages/`） | `8b0990b472b9d6db9fde6db08485201a7d7e004eacc10399886064f02f69980d` | MIT |
 
 ## 项目说明
 

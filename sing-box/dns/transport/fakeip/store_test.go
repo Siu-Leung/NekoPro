@@ -8,7 +8,8 @@ import (
 )
 
 func TestStoreConcurrentCreateAllocatesUniqueReversibleAddresses(t *testing.T) {
-	store := NewStore(context.Background(), nil, netip.MustParsePrefix("198.18.0.0/16"), netip.MustParsePrefix("2001:db8:1::/112"))
+	store, err := NewStore(context.Background(), nil, netip.MustParsePrefix("198.18.0.0/16"), netip.MustParsePrefix("2001:db8:1::/112"))
+	if err != nil { t.Fatal(err) }
 	if err := store.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +47,8 @@ func TestStoreConcurrentCreateAllocatesUniqueReversibleAddresses(t *testing.T) {
 }
 
 func TestStoreResetAndCloseAreSynchronizedWithCreate(t *testing.T) {
-	store := NewStore(context.Background(), nil, netip.MustParsePrefix("198.18.0.0/24"), netip.Prefix{})
+	store, err := NewStore(context.Background(), nil, netip.MustParsePrefix("198.18.0.0/24"), netip.Prefix{})
+	if err != nil { t.Fatal(err) }
 	if err := store.Start(); err != nil {
 		t.Fatal(err)
 	}

@@ -148,10 +148,10 @@ func (m *ReuseManager) pickLocked(now time.Time) *reuseEntry {
 		if entry.leftRequests.Load() <= 0 {
 			continue
 		}
-		if !entry.unreusableAt.IsZero() && now.After(entry.unreusableAt) {
+		if entry.maxReuseTimes > 0 && entry.reuseCount.Load() >= entry.maxReuseTimes {
 			continue
 		}
-		if entry.maxReuseTimes > 0 && entry.reuseCount.Load() >= entry.maxReuseTimes {
+		if !entry.unreusableAt.IsZero() && now.After(entry.unreusableAt) {
 			continue
 		}
 		if m.maxConcurrency > 0 && int(entry.openUsage.Load()) >= m.maxConcurrency {
