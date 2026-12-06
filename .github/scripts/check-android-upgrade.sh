@@ -47,6 +47,7 @@ else:
     sleep 1
   done
   echo "Timed out waiting for $attr=$value" >&2
+  printf '%s\n' "${xml:-No UI hierarchy captured}" >&2
   return 1
 }
 
@@ -61,7 +62,7 @@ wait_for_view text "$marker" >/dev/null
 "${adb_cmd[@]}" shell am force-stop "$pkg"
 "${adb_cmd[@]}" install -r -g "$new_apk"
 package_info=$("${adb_cmd[@]}" shell dumpsys package "$pkg")
-if ! grep -Fq "versionName=${expected_version}" <<< "$package_info"; then
+if ! grep -Fxq "versionName=$expected_version" <<< "$(sed -n 's/^ *\(versionName=.*\)$/\1/p' <<< "$package_info")"; then
   echo "Installed version is not ${expected_version}." >&2
   exit 1
 fi
@@ -122,11 +123,11 @@ openssl req -x509 -newkey rsa:2048 -noenc -days 1 -subj '/CN=neko-smoke.test' \
 python3 .github/scripts/android-smoke-fixture.py "$smoke_dir/cert.pem" "$smoke_dir/key.pem" > "$smoke_dir/fixture.log" 2>&1 &
 fixture_pid=$!
 for ((attempt=0; attempt<20; attempt++)); do
-  if rg -q 'fixture ready' "$smoke_dir/fixture.log"; then break; fi
+  if grep -Fq 'fixture ready' "$smoke_dir/fixture.log"; then break; fi
   kill -0 "$fixture_pid"
   sleep 0.25
 done
-rg -q 'fixture ready' "$smoke_dir/fixture.log"
+grep -Fq 'fixture ready' "$smoke_dir/fixture.log"
 "${adb_cmd[@]}" shell cmd appops set "$pkg" ACTIVATE_VPN allow
 "${adb_cmd[@]}" shell am start -W -n "$activity"
 tap_view text "$marker"
@@ -136,7 +137,7 @@ tap_view text 'Connected, tap to check connection'
 wait_for_view text-prefix 'Success: HTTPS handshake took ' >/dev/null
 tap_view resource-id "$pkg:id/profile_speed_test"
 wait_for_view text-prefix '↓ ' >/dev/null
-rg -q 'SOCKS CONNECT neko-smoke.test:18443' "$smoke_dir/fixture.log"
-rg -q '"GET /check HTTP/1.1" 204' "$smoke_dir/fixture.log"
-rg -q 'served test download' "$smoke_dir/fixture.log"
+grep -Fq 'SOCKS CONNECT neko-smoke.test:18443' "$smoke_dir/fixture.log"
+grep -Fq '"GET /check HTTP/1.1" 204' "$smoke_dir/fixture.log"
+grep -Fq 'served test download' "$smoke_dir/fixture.log"
 printf 'The upgraded app reached the named HTTPS fixture through SOCKS and recorded a download rate.\n'
