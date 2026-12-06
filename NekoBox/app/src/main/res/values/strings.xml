@@ -725,4 +725,10 @@
     <string name="subscription_config_meta_cached">Cached · %1$s · UA: %2$s · %3$s</string>
     <string name="subscription_config_meta_uncached">Not cached locally yet — fetching remote configuration…</string>
     <string name="subscription_config_applied_toast">Saved config and updated %1$d node(s)</string>
+    <string name="shared_text_import_failed">No supported profile or subscription in the shared text</string>
+    <string name="shared_profiles_import_message">Import %1$d profiles from the shared text?</string>
+    <string name="test_diagnostics">Test diagnostics</string>
+    <string name="copy_test_diagnostics">Copy diagnostics</string>
+    <string name="test_failure_tls">TLS handshake failed</string>
+    <string name="test_failure_speed_service">Speed test service unavailable</string>
 </resources>

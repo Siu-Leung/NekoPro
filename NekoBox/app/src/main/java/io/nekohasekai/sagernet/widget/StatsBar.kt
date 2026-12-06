@@ -15,6 +15,8 @@ import io.nekohasekai.sagernet.bg.BaseService
 import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.ktx.*
 import io.nekohasekai.sagernet.ui.MainActivity
+import io.nekohasekai.sagernet.ui.TestFailure
+import io.nekohasekai.sagernet.ui.showTestDiagnostics
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -256,12 +258,16 @@ class StatsBar @JvmOverloads constructor(
                 }
             } catch (e: Exception) {
                 Logs.w(e.toString())
+                val reason = TestFailure.fromError(e.readableMessage)
                 onMainDispatcher {
                     isEnabled = true
                     setStatus(app.getText(R.string.vpn_connected))
-                    activity.snackbar(
-                        app.getString(R.string.connection_test_error, e.readableMessage)
-                    ).show()
+                    if (!activity.isFinishing && !activity.isDestroyed) {
+                        activity.snackbar(app.getString(R.string.connection_test_error, app.getString(reason.label)))
+                            .setAction(R.string.test_diagnostics) {
+                                activity.showTestDiagnostics(R.string.connection_test, mapOf(reason to 1))
+                            }.show()
+                    }
                 }
             }
         }

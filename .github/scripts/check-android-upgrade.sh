@@ -11,6 +11,10 @@ new_apk=${2:-NekoBox/app/build/outputs/apk/oss/release/NekoBox-${expected_versio
 pkg=moe.nb4a.siu
 activity=$pkg/io.nekohasekai.sagernet.ui.MainActivity
 marker=NekoPro-Upgrade-Smoke
+proxy_address=127.0.0.1:1080
+if [[ ${NEKO_SMOKE_TRAFFIC:-false} == true ]]; then
+  proxy_address=10.0.2.2:18080
+fi
 
 export ADB_SERIAL=$serial
 
@@ -25,7 +29,12 @@ wait_for_view() {
     if xml=$(ui_dump) && result=$(python3 -c '
 import sys, re, xml.etree.ElementTree as ET
 for node in ET.fromstring(sys.stdin.read()).iter("node"):
-    if node.get(sys.argv[1], "") == sys.argv[2]:
+    attribute, expected = sys.argv[1:]
+    if attribute == "text-prefix":
+        match = node.get("text", "").startswith(expected)
+    else:
+        match = node.get(attribute, "") == expected
+    if match:
         x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.attrib["bounds"]))
         print((x1+x2)//2, (y1+y2)//2)
         break
@@ -42,7 +51,7 @@ else:
 }
 
 "${adb_cmd[@]}" install -g "$old_apk"
-"${adb_cmd[@]}" shell am start -W -n "$activity" -a android.intent.action.VIEW -d "socks://127.0.0.1:1080#$marker"
+"${adb_cmd[@]}" shell am start -W -n "$activity" -a android.intent.action.VIEW -d "socks://$proxy_address#$marker"
 wait_for_view text 'Import profile' >/dev/null
 read -r x y <<< "$(wait_for_view resource-id android:id/button1)"
 "${adb_cmd[@]}" shell input tap "$x" "$y"
@@ -58,4 +67,76 @@ if ! grep -Fq "versionName=${expected_version}" <<< "$package_info"; then
 fi
 "${adb_cmd[@]}" shell am start -W -n "$activity"
 wait_for_view text "$marker" >/dev/null
-printf 'Signed v1.2.2 -> %s in-place upgrade preserved the imported test profile.\n' "$expected_version"
+printf 'Signed %s -> %s in-place upgrade preserved the imported test profile.\n' "$(basename "$old_apk")" "$expected_version"
+
+if [[ ${NEKO_SMOKE_TRAFFIC:-false} != true ]]; then
+  exit 0
+fi
+
+tap_view() {
+  local coordinates x y
+  coordinates=$(wait_for_view "$@")
+  read -r x y <<< "$coordinates"
+  "${adb_cmd[@]}" shell input tap "$x" "$y"
+}
+
+# Seed settings and a private fixture CA only on the disposable emulator. The profile
+# database and application ID remain those that survived the signed in-place upgrade.
+"${adb_cmd[@]}" shell am force-stop "$pkg"
+"${adb_cmd[@]}" root
+"${adb_cmd[@]}" wait-for-device
+test "$("${adb_cmd[@]}" shell id -u | tr -d '\r')" = 0
+smoke_dir=$(mktemp -d)
+fixture_pid=
+cleanup() {
+  if [[ -n "$fixture_pid" ]]; then
+    kill "$fixture_pid" 2>/dev/null || true
+    cat "$smoke_dir/fixture.log"
+  fi
+  rm -rf -- "$smoke_dir"
+}
+trap cleanup EXIT
+db_path="/data/user/0/$pkg/databases/configuration.db"
+ca_path="/data/user/0/$pkg/files/ca.pem"
+"${adb_cmd[@]}" pull "$db_path" "$smoke_dir/configuration.db"
+python3 - "$smoke_dir/configuration.db" <<'PYTHON'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    db.executemany(
+        "INSERT OR REPLACE INTO KeyValuePair (key, valueType, value) VALUES (?, 5, ?)",
+        [
+            ("connectionTestURL", b"https://neko-smoke.test:18443/check"),
+            ("speedTestMode", b"simple_download"),
+            ("simpleDownloadURL", b"https://neko-smoke.test:18443/download"),
+        ],
+    )
+PYTHON
+openssl req -x509 -newkey rsa:2048 -noenc -days 1 -subj '/CN=neko-smoke.test' \
+  -addext 'subjectAltName=DNS:neko-smoke.test' -keyout "$smoke_dir/key.pem" -out "$smoke_dir/cert.pem" 2>/dev/null
+"${adb_cmd[@]}" push "$smoke_dir/configuration.db" /data/local/tmp/neko-smoke-config.db
+"${adb_cmd[@]}" push "$smoke_dir/cert.pem" /data/local/tmp/neko-smoke-ca.pem
+"${adb_cmd[@]}" shell "set -e; cat /data/local/tmp/neko-smoke-config.db > '$db_path'; cat /data/local/tmp/neko-smoke-ca.pem > '$ca_path'; chown \$(stat -c %u:%g '$db_path') '$ca_path'; restorecon '$ca_path'; rm /data/local/tmp/neko-smoke-config.db /data/local/tmp/neko-smoke-ca.pem"
+
+python3 .github/scripts/android-smoke-fixture.py "$smoke_dir/cert.pem" "$smoke_dir/key.pem" > "$smoke_dir/fixture.log" 2>&1 &
+fixture_pid=$!
+for ((attempt=0; attempt<20; attempt++)); do
+  if rg -q 'fixture ready' "$smoke_dir/fixture.log"; then break; fi
+  kill -0 "$fixture_pid"
+  sleep 0.25
+done
+rg -q 'fixture ready' "$smoke_dir/fixture.log"
+"${adb_cmd[@]}" shell cmd appops set "$pkg" ACTIVATE_VPN allow
+"${adb_cmd[@]}" shell am start -W -n "$activity"
+tap_view text "$marker"
+tap_view resource-id "$pkg:id/fab"
+wait_for_view text 'Connected, tap to check connection' >/dev/null
+tap_view text 'Connected, tap to check connection'
+wait_for_view text-prefix 'Success: HTTPS handshake took ' >/dev/null
+tap_view resource-id "$pkg:id/profile_speed_test"
+wait_for_view text-prefix '↓ ' >/dev/null
+rg -q 'SOCKS CONNECT neko-smoke.test:18443' "$smoke_dir/fixture.log"
+rg -q '"GET /check HTTP/1.1" 204' "$smoke_dir/fixture.log"
+rg -q 'served test download' "$smoke_dir/fixture.log"
+printf 'The upgraded app reached the named HTTPS fixture through SOCKS and recorded a download rate.\n'

@@ -724,32 +724,6 @@ class ConfigurationFragment @JvmOverloads constructor(
                 startActivity(Intent(context, ScannerActivity::class.java))
             }
 
-            R.id.action_import_clipboard -> {
-                val text = SagerNet.getClipboardText()
-                if (text.isBlank()) {
-                    snackbar(getString(R.string.clipboard_empty)).show()
-                } else runOnDefaultDispatcher {
-                    try {
-                        val proxies = RawUpdater.parseRaw(text)
-                        if (proxies.isNullOrEmpty()) onMainDispatcher {
-                            if (!isAdded) return@onMainDispatcher
-                            snackbar(getString(R.string.no_proxies_found_in_clipboard)).show()
-                        } else import(proxies)
-                    } catch (e: SubscriptionFoundException) {
-                        onMainDispatcher {
-                            (activity as? MainActivity)?.importSubscription(e.link.toUri())
-                        }
-                    } catch (e: Exception) {
-                        Logs.w(e)
-
-                        onMainDispatcher {
-                            if (!isAdded) return@onMainDispatcher
-                            snackbar(Protocols.sanitizeErrorMessage(e.readableMessage)).show()
-                        }
-                    }
-                }
-            }
-
             R.id.action_import_file -> {
                 startFilesForResult(importFile, "*/*")
             }
@@ -1781,6 +1755,8 @@ class ConfigurationFragment @JvmOverloads constructor(
         }
 
         workerJob = runOnDefaultDispatcher {
+            val failures = mutableMapOf<Long, TestFailure>()
+            var testFailure: TestFailure? = null
             try {
                 val profiles = targetProfiles ?: if (targetProfile != null) listOf(targetProfile) else SagerDatabase.proxyDao.getByGroup(group.id)
                 if (profiles.isEmpty()) {
@@ -1795,6 +1771,9 @@ class ConfigurationFragment @JvmOverloads constructor(
                 }
                 runner.run(profiles) { index, total, sample ->
                     if (!DataStore.isTestTokenActive(testToken)) return@run
+                    if (sample.done && !sample.cancelled && sample.error.isNotBlank()) {
+                        failures[sample.profileId] = TestFailure.fromError(sample.error, speedTest = true)
+                    }
                     val sanitizedSampleError = if (sample.error.isNotBlank()) {
                         Protocols.sanitizeErrorMessage(sample.error)
                     } else {
@@ -1882,11 +1861,7 @@ class ConfigurationFragment @JvmOverloads constructor(
                 }
             } catch (e: Exception) {
                 Logs.w(e)
-                runOnMainDispatcher {
-                    if (isAdded && DataStore.isTestTokenActive(testToken)) {
-                        snackbar(Protocols.sanitizeErrorMessage(e.readableMessage)).show()
-                    }
-                }
+                testFailure = TestFailure.fromError(e.readableMessage, speedTest = true)
             } finally {
                 withContext(Dispatchers.Main.immediate + NonCancellable) {
                     (activity as? MainActivity)?.binding?.stats?.clearLiveSpeedTest()
@@ -1901,6 +1876,11 @@ class ConfigurationFragment @JvmOverloads constructor(
                     // never clobber a newly forced run's state.
                     if (activeTestHandle === handle) {
                         activeTestHandle = null
+                    }
+                    if (isAdded && DataStore.isTestTokenActive(testToken)) {
+                        val counts = failures.values.groupingBy { it }.eachCount().toMutableMap()
+                        testFailure?.let { counts[it] = counts.getOrDefault(it, 0) + 1 }
+                        if (counts.isNotEmpty()) showSpeedTestFailures(counts)
                     }
                 }
                 DataStore.releaseTestToken(testToken)
@@ -2047,6 +2027,13 @@ class ConfigurationFragment @JvmOverloads constructor(
         else -> getString(R.string.speed_test_stage_pending)
     }
 
+    private fun showSpeedTestFailures(failures: Map<TestFailure, Int>) {
+        val label = failures.keys.singleOrNull()?.label ?: R.string.speed_test_stage_error
+        snackbar(label).setAction(R.string.test_diagnostics) {
+            context?.showTestDiagnostics(R.string.speed_test_group, failures)
+        }.show()
+    }
+
     private fun formatSpeedTestSnapshot(
         snapshot: SpeedTestSnapshot,
         safeProfileName: String,
@@ -2079,8 +2066,7 @@ class ConfigurationFragment @JvmOverloads constructor(
                 .let { if (hideAddress) AddressRedactor.scrub(it) else it }
             if (server.isNotBlank()) append('\n').append(getString(R.string.speed_test_server_format, server))
             if (snapshot.error.isNotBlank()) {
-                val safeErr = Protocols.sanitizeErrorMessage(snapshot.error)
-                append('\n').append(if (hideAddress) AddressRedactor.scrub(safeErr) else safeErr)
+                append('\n').append(getString(TestFailure.fromError(snapshot.error, speedTest = true).label))
             }
         }
     }
@@ -3374,41 +3360,22 @@ class ConfigurationFragment @JvmOverloads constructor(
                 } else {
                     profileStatus.setTextColor(requireContext().getColour(R.color.surge_red))
                     val rawError = proxyEntity.error.orEmpty()
-                    val sanitizedErr = Protocols.sanitizeErrorMessage(rawError.ifBlank { "<?>" })
-                    val isDnsError = rawError.contains("SERVFAIL", ignoreCase = true) ||
-                        rawError.contains("NXDOMAIN", ignoreCase = true) ||
-                        rawError.contains("lookup ", ignoreCase = true) ||
-                        rawError.contains("no such host", ignoreCase = true)
-                    val baseErr = when {
-                        hideAddress -> getString(R.string.unavailable)
-                        isDnsError -> getString(R.string.error_dns_lookup_failed)
-                        proxyEntity.status == 2 && sanitizedErr.isNotBlank() && sanitizedErr.length <= 42 -> sanitizedErr
-                        else -> {
-                            val friendly = Protocols.genFriendlyMsg(rawError)
-                            if (friendly.isNotBlank() && friendly != sanitizedErr && friendly.length <= 48) {
-                                friendly
-                            } else {
-                                getString(R.string.unavailable)
-                            }
-                        }
-                    }
+                    val reason = TestFailure.fromError(rawError)
+                    val baseErr = getString(reason.label)
                     profileStatus.text = if (stText != null) "$baseErr\n$stText" else baseErr
                     profileStatus.setOnClickListener(
-                        if (hideAddress || rawError.isBlank()) {
+                        if (rawError.isBlank()) {
                             null
                         } else {
                             View.OnClickListener {
                                 val ctx = context ?: return@OnClickListener
-                                val builder = MaterialAlertDialogBuilder(ctx)
-                                    .setTitle(R.string.unavailable)
-                                    .setMessage(sanitizedErr)
-                                    .setPositiveButton(android.R.string.ok, null)
-                                if (isDnsError) {
-                                    builder.setNeutralButton(R.string.error_dialog_open_doh_manager) { _, _ ->
-                                        pf.openDohManagerFromMainMenu(proxyEntity.groupId)
-                                    }
-                                }
-                                builder.show()
+                                ctx.showTestDiagnostics(
+                                    R.string.connection_test,
+                                    mapOf(reason to 1),
+                                    if (reason == TestFailure.DNS) {
+                                        { pf.openDohManagerFromMainMenu(proxyEntity.groupId) }
+                                    } else null,
+                                )
                             }
                         }
                     )

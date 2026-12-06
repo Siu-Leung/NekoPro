@@ -1,0 +1,87 @@
+"""Local HTTPS target and a SOCKS5 relay restricted to that target."""
+import http.server
+import select
+import socket
+import socketserver
+import ssl
+import sys
+import threading
+
+HOST = b"neko-smoke.test"
+SOCKS_PORT = 18080
+HTTPS_PORT = 18443
+
+
+class HealthHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/check":
+            self.send_response(204)
+            self.end_headers()
+        elif self.path == "/download":
+            data = bytes(1024 * 1024)
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            print("served test download", flush=True)
+        else:
+            self.send_error(404)
+
+
+class SocksHandler(socketserver.StreamRequestHandler):
+    # Use a non-buffered reader because the relay takes over the underlying socket.
+    rbufsize = 0
+
+    def handle(self):
+        self.connection.settimeout(15)
+        greeting = self.rfile.read(2)
+        if len(greeting) != 2 or greeting[0] != 5:
+            return
+        if 0 not in self.rfile.read(greeting[1]):
+            self.wfile.write(b"\x05\xff")
+            return
+        self.wfile.write(b"\x05\x00")
+        if self.rfile.read(4) != b"\x05\x01\x00\x03":
+            return
+        length = self.rfile.read(1)
+        if not length:
+            return
+        host = self.rfile.read(length[0]).lower()
+        port = int.from_bytes(self.rfile.read(2), "big")
+        if (host, port) != (HOST, HTTPS_PORT):
+            self.wfile.write(b"\x05\x02\x00\x01" + bytes(6))
+            return
+        print(f"SOCKS CONNECT {host.decode()}:{port}", flush=True)
+        with socket.create_connection(("127.0.0.1", HTTPS_PORT), timeout=15) as upstream:
+            self.wfile.write(b"\x05\x00\x00\x01" + bytes(6))
+            peers = {self.connection: upstream, upstream: self.connection}
+            while peers:
+                readers, _, _ = select.select(list(peers), [], [], 15)
+                if not readers:
+                    return
+                for reader in readers:
+                    data = reader.recv(65536)
+                    if not data:
+                        peers.pop(reader).shutdown(socket.SHUT_WR)
+                    else:
+                        peers[reader].sendall(data)
+
+
+class SocksServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def main(cert, key):
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert, key)
+    with http.server.ThreadingHTTPServer(("127.0.0.1", HTTPS_PORT), HealthHandler) as https:
+        https.socket = tls.wrap_socket(https.socket, server_side=True)
+        threading.Thread(target=https.serve_forever, daemon=True).start()
+        with SocksServer(("127.0.0.1", SOCKS_PORT), SocksHandler) as socks:
+            print("fixture ready", flush=True)
+            socks.serve_forever()
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])
