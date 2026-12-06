@@ -147,3 +147,34 @@ grep -Fq 'SOCKS CONNECT neko-smoke.test:18443' "$smoke_dir/fixture.log"
 grep -Fq '"GET /check HTTP/1.1" 204' "$smoke_dir/fixture.log"
 grep -Fq 'served test download' "$smoke_dir/fixture.log"
 printf 'The upgraded app reached the named HTTPS fixture through SOCKS and recorded a download rate.\n'
+
+profile_count() {
+  local profile_db="$smoke_dir/profiles.db"
+  "${adb_cmd[@]}" exec-out cat "/data/user/0/$pkg/databases/sager_net.db" > "$profile_db"
+  python3 - "$profile_db" <<'PYTHON'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    print(db.execute("SELECT count(*) FROM proxy_entities").fetchone()[0])
+PYTHON
+}
+
+# Copy the synthetic node through the existing export menu. Returning to the
+# foreground must leave the database alone until the import item is tapped.
+tap_view resource-id "$pkg:id/fab"
+wait_for_view content-desc 'Connect' >/dev/null
+test "$(profile_count)" = 1
+tap_view resource-id "$pkg:id/share"
+tap_view text 'Export to Clipboard'
+tap_view text 'Standard'
+wait_for_view text 'Successfully export!' >/dev/null
+"${adb_cmd[@]}" shell input keyevent KEYCODE_HOME
+"${adb_cmd[@]}" shell am start -W -n "$activity"
+wait_for_view text "$marker" >/dev/null
+test "$(profile_count)" = 1
+tap_view resource-id "$pkg:id/action_add"
+tap_view text 'Import from Clipboard'
+wait_for_view text 'Added' >/dev/null
+test "$(profile_count)" = 2
+printf 'Clipboard contents survived a resume without import and were imported only after the menu tap.\n'

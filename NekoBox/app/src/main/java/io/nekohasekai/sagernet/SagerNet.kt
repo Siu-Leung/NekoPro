@@ -152,6 +152,11 @@ class SagerNet : Application(),
         val uiMode by lazy { application.getSystemService<UiModeManager>()!! }
         val power by lazy { application.getSystemService<PowerManager>()!! }
 
+        // Call only from a user-selected import menu item.
+        fun readClipboardForManualImport(): String =
+            clipboard.primaryClip?.takeIf { it.itemCount > 0 }
+                ?.getItemAt(0)?.text?.toString().orEmpty()
+
         fun trySetPrimaryClip(clip: String) = try {
             clipboard.setPrimaryClip(ClipData.newPlainText(null, clip))
             true

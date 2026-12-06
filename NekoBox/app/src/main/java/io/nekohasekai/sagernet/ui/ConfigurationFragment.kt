@@ -724,6 +724,32 @@ class ConfigurationFragment @JvmOverloads constructor(
                 startActivity(Intent(context, ScannerActivity::class.java))
             }
 
+            R.id.action_import_clipboard -> {
+                val text = SagerNet.readClipboardForManualImport()
+                if (text.isBlank()) {
+                    snackbar(getString(R.string.clipboard_empty)).show()
+                } else runOnDefaultDispatcher {
+                    try {
+                        val proxies = RawUpdater.parseRaw(text)
+                        if (proxies.isNullOrEmpty()) onMainDispatcher {
+                            if (!isAdded) return@onMainDispatcher
+                            snackbar(getString(R.string.no_proxies_found_in_clipboard)).show()
+                        } else import(proxies)
+                    } catch (e: SubscriptionFoundException) {
+                        onMainDispatcher {
+                            (activity as? MainActivity)?.importSubscription(e.link.toUri())
+                        }
+                    } catch (e: Exception) {
+                        Logs.w(e)
+
+                        onMainDispatcher {
+                            if (!isAdded) return@onMainDispatcher
+                            snackbar(Protocols.sanitizeErrorMessage(e.readableMessage)).show()
+                        }
+                    }
+                }
+            }
+
             R.id.action_import_file -> {
                 startFilesForResult(importFile, "*/*")
             }

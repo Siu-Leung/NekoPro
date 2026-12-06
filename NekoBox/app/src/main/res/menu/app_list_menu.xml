@@ -10,4 +10,7 @@
     <item
         android:id="@+id/action_export_clipboard"
         android:title="@string/action_export_clipboard" />
+    <item
+        android:id="@+id/action_import_clipboard"
+        android:title="@string/action_import" />
 </menu>
