@@ -14,6 +14,7 @@ import androidx.activity.addCallback
 import androidx.annotation.IdRes
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import androidx.preference.PreferenceDataStore
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.navigation.NavigationView
@@ -40,6 +41,8 @@ import io.nekohasekai.sagernet.fmt.KryoConverters
 import io.nekohasekai.sagernet.fmt.PluginEntry
 import io.nekohasekai.sagernet.group.GroupInterfaceAdapter
 import io.nekohasekai.sagernet.group.GroupUpdater
+import io.nekohasekai.sagernet.group.RawUpdater
+import io.nekohasekai.sagernet.ktx.SubscriptionFoundException
 import io.nekohasekai.sagernet.ktx.alert
 import io.nekohasekai.sagernet.ktx.isPlay
 import io.nekohasekai.sagernet.ktx.isPreview
@@ -48,6 +51,7 @@ import io.nekohasekai.sagernet.ktx.onMainDispatcher
 import io.nekohasekai.sagernet.ktx.parseProxies
 import io.nekohasekai.sagernet.ktx.readableMessage
 import io.nekohasekai.sagernet.ktx.runOnDefaultDispatcher
+import kotlinx.coroutines.CancellationException
 import moe.matsuri.nb4a.utils.Util
 
 class MainActivity : ThemedActivity(),
@@ -108,9 +112,7 @@ class MainActivity : ThemedActivity(),
         DataStore.configurationStore.registerChangeListener(this)
         GroupManager.userInterface = GroupInterfaceAdapter(this)
 
-        if (savedInstanceState == null && intent?.action == Intent.ACTION_VIEW) {
-            onNewIntent(intent)
-        }
+        if (savedInstanceState == null) intent?.let(::handleImportIntent)
 
         refreshNavMenu(DataStore.enableClashAPI)
 
@@ -156,16 +158,53 @@ class MainActivity : ThemedActivity(),
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        handleImportIntent(intent)
+    }
 
-        val uri = intent.data ?: return
-
-        runOnDefaultDispatcher {
-            if (isSubscriptionUri(uri)) {
-                importSubscription(uri)
-            } else {
-                importProfile(uri)
+    private fun handleImportIntent(intent: Intent) {
+        when (intent.action) {
+            Intent.ACTION_VIEW -> {
+                val uri = intent.data ?: return
+                runOnDefaultDispatcher {
+                    if (isSubscriptionUri(uri)) importSubscription(uri) else importProfile(uri)
+                }
+            }
+            Intent.ACTION_SEND -> {
+                if (intent.type != "text/plain") return
+                val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)
+                if (text.isNullOrBlank() || text.length > MAX_SHARED_TEXT_LENGTH) {
+                    snackbar(R.string.shared_text_import_failed).show()
+                    return
+                }
+                runOnDefaultDispatcher { importSharedText(text.toString()) }
             }
         }
+    }
+
+    private suspend fun importSharedText(text: String) {
+        val sharedText = text.trim()
+        val candidate = sharedText.toUri()
+        if (sharedText.none { it.isWhitespace() } && isSubscriptionUri(candidate)) {
+            importSubscription(candidate)
+            return
+        }
+        val profiles = try {
+            RawUpdater.parseRaw(sharedText).orEmpty()
+        } catch (e: SubscriptionFoundException) {
+            importSubscription(e.link.toUri())
+            return
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
+        if (profiles.isEmpty()) {
+            onMainDispatcher {
+                if (!isFinishing && !isDestroyed) snackbar(R.string.shared_text_import_failed).show()
+            }
+            return
+        }
+        confirmProfileImport(profiles)
     }
 
     fun urlTest(): Int {
@@ -248,16 +287,26 @@ class MainActivity : ThemedActivity(),
             return
         }
 
-        val safeTitle = io.nekohasekai.sagernet.ipinfo.AddressRedactor.beanTitle(
-            profile,
-            DataStore.hideNodeAddress,
-        )
+        confirmProfileImport(listOf(profile))
+    }
+
+    private suspend fun confirmProfileImport(profiles: List<AbstractBean>) {
         onMainDispatcher {
+            if (isFinishing || isDestroyed) return@onMainDispatcher
+            val message = if (profiles.size == 1) {
+                val title = io.nekohasekai.sagernet.ipinfo.AddressRedactor.beanTitle(
+                    profiles.single(),
+                    DataStore.hideNodeAddress,
+                )
+                getString(R.string.profile_import_message, title)
+            } else {
+                getString(R.string.shared_profiles_import_message, profiles.size)
+            }
             MaterialAlertDialogBuilder(this@MainActivity).setTitle(R.string.profile_import)
-                .setMessage(getString(R.string.profile_import_message, safeTitle))
+                .setMessage(message)
                 .setPositiveButton(R.string.yes) { _, _ ->
                     runOnDefaultDispatcher {
-                        finishImportProfile(profile)
+                        finishImportProfiles(profiles)
                     }
                 }
                 .setNegativeButton(android.R.string.cancel, null)
@@ -266,15 +315,15 @@ class MainActivity : ThemedActivity(),
 
     }
 
-    private suspend fun finishImportProfile(profile: AbstractBean) {
+    private suspend fun finishImportProfiles(profiles: List<AbstractBean>) {
         val targetId = DataStore.selectedGroupForImport()
 
-        ProfileManager.createProfile(targetId, profile)
+        profiles.forEach { ProfileManager.createProfile(targetId, it) }
 
         onMainDispatcher {
             displayFragmentWithId(R.id.nav_configuration)
 
-            snackbar(resources.getQuantityString(R.plurals.added, 1, 1)).show()
+            snackbar(resources.getQuantityString(R.plurals.added, profiles.size, profiles.size)).show()
         }
     }
 
@@ -602,6 +651,7 @@ class MainActivity : ThemedActivity(),
     }
 
     companion object {
+        private const val MAX_SHARED_TEXT_LENGTH = 256 * 1024
         private const val TAG_CONFIGURATION_FRAGMENT = "fragment_configuration"
         private const val TAG_SECONDARY_FRAGMENT = "fragment_secondary"
     }

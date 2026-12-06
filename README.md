@@ -34,32 +34,17 @@ NekoPro 是一个独立维护、面向 Android 的个人代理客户端开源派
 
 ## 当前版本
 
-`Neko-Pro-1.5.0`（最新正式版 `Latest`）
+`Neko-Pro-1.5.1`（最新正式版 `Latest`）
 
-- [最新正式版 v1.5.0 Release](https://github.com/Siu-Leung/NekoPro/releases/tag/v1.5.0)
-- 主力推荐 APK：`NekoBox-Neko-Pro-1.5.0-arm64-v8a.apk`
+- [最新正式版 v1.5.1 Release](https://github.com/Siu-Leung/NekoPro/releases/tag/v1.5.1)
+- 主力推荐 APK：`NekoBox-Neko-Pro-1.5.1-arm64-v8a.apk`
 - 历史版本完整记录：[`CHANGELOG.md`](CHANGELOG.md)
 
-### v1.5.0 正式版改动日志 (2026-11-29)
+### v1.5.1 正式版改动日志 (2026-12-06)
 
-- **核心网络栈升级：`SagerNet/sing-box` `v1.14.4 → v1.14.6`（全量合入上游 162 项提交并完整保留 NekoPro 本地补丁）**
-  - **Snell 五重连接与握手稳定性修复**：升级 `SagerNet/sing-snell`（`6dfe5904`）修复服务端返回空错误文本时静默半开问题，并同步上游 5 项连接池空闲驱逐、并发读写竞争与握手超时修复。
-  - **原生 `uTLS v1.9.0-alpha.1` 与 REALITY 后量子密钥交换**：主内核原生支持 Chrome 155+ 指纹与 REALITY `X25519MLKEM768` 后量子混合密钥交换，避免特征降级。
-  - **DNS、FakeIP 与底层传输性能优化**：DNS 传输层初始化不再阻塞 TUN 网卡启动；修复隐藏 Socket 模式下 `quic-go`（Hysteria2 / TUIC / QUIC）无法调优内核 UDP 缓冲区导致的吞吐受限；FakeIP `addressPool` 改为批量预留提升高并发分配吞吐；补齐 DNS 截断回退、RuleSet 热更新校验与 HTTP/3 客户端生命周期收敛。
-- **协议桥接层升级：`MetaCubeX/mihomo` 同步上游 `Alpha`（`v1.19.34..5807ee08`）+ `mieru v3.40.0`**
-  - **Mieru 升级 `v3.39.0 → v3.40.0`**：合入上游协议栈稳定性与传输层改进，保留 NekoPro 出站级 `DomainResolver`、`TargetResolver` 与 UDP `MTU` 适配。
-  - **VLESS-XHTTP 与传输层关键修复**：修复 XHTTP 包初始化阶段偶发时钟未就绪 Panic（`#3521`），上调 XHTTP HTTP/2 流接收窗口消除大带宽测速吞吐瓶颈（`#3331`），修复网络切换 `ResetConnection` 清理在途 DNS 请求死锁（`#3533`）、Hysteria UDP 分片重组缺陷（`#3537`）与 ShadowTLS v2 `X25519MLKEM768` 握手兼容问题。
-- **Android 15 / 16 原生 `16 KB` 内存页对齐支持**
-  - 编译工具链从 `NDK r25b`（`25.0.8775105`）升级至 `NDK r27c`（`27.2.12479018`），为 `libgojni.so` 显式启用 `-Wl,-z,max-page-size=16384` 链接对齐，并在 GitHub Actions CI 新增 `arm64-v8a` / `x86_64` APK 全量 `.so` 的 ELF `PT_LOAD >= 0x4000` 门禁校验，完美兼容新款旗舰机 `16 KB` 内核页模式。
-- **内置离线面板全量升级 + 彻底根除旧版 `/ui/` ServiceWorker 缓存劫持与零重载秒切**
-  - **双面板同步上游最新版**：内置默认面板 **MetaCubeXD** 升级至 `v1.278.0`，内置 **Yacd-meta** 从 2023 年遗留的 `v0.3.6` 跨代升级至最新 `v0.8.0`（支持现代分流/连接视图与自动深浅色主题），同步更新内置 `sing-geosite` 至 `20261127135030`。
-  - **独立子路由 + 三重清剿残留 SW**：`clashapi` 同时挂载独立静态路由 `/panel/metacubexd/` 与 `/panel/yacd/`（兼容保留 `/ui/`），右上角菜单切换 MetaCubeXD / Yacd 直接秒切页面且**不再触发 `:bg` 与整机 VPN 重载断流**；服务端 `server_fs.go`、`ServiceWorkerController` 与 `DOCUMENT_START` 对所有 `sw.js` / `registerSW.js` / `workbox-*.js` 返回 `200 OK` 自卸载清缓存脚本，彻底消除历史 `/ui/` Workbox 劫持导致的 `sw.js 404`、CSS `text/plain` 与 `<!DOCTYPE` JSON 报错。
-- **修复 Android 启动 `missing default interface` 误报与 `pauseManager` 误挂起**
-  - 在 `sing-box/route/network.go` 识别 Android `VpnService.protect` 托管的 `interfaceMonitorStub` 模式，消除每次启动/重载打印的虚假 `ERROR[0000] network: missing default interface` 日志，并保持 `pauseManager` 唤醒态以确保自动测速组、WireGuard 绑定与远程规则集刷新正常运转。
-
-### 历史版本改动日志
-
-`v1.4.8` 及更早历史版本（`v1.0.1` – `v1.4.8`）的完整更新记录已拆分归档至 [`CHANGELOG.md`](CHANGELOG.md)。
+- **导入**：保留手动剪贴板导入。只有点击「从剪贴板导入」时才读取。新增 Android 分享导入，可从其他 App 分享节点或订阅文本，确认后导入。
+- **连接与测速诊断**：失败时显示 DNS、TLS 握手、超时或测速服务不可用等原因。可预览并复制脱敏摘要，摘要只包含版本、测试类型和错误类别。
+- **构建与升级**：构建会刷新过期的地理规则库，发布前核对 APK 版本和标签。模拟器回归覆盖旧版配置保留、VPN 启动、HTTPS 连通性、下载测速和手动剪贴板导入。
 
 ## 主要改动
 

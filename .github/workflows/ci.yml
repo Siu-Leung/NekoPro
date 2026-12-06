@@ -107,6 +107,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
@@ -245,6 +247,23 @@ jobs:
           target: google_apis
           disable-linux-hw-accel: false
           script: bash .github/scripts/check-android-upgrade.sh "$RUNNER_TEMP/nekopro-v1.2.2-x86_64.apk"
+      - name: Prepare v1.5.0 upgrade baseline
+        run: |
+          curl --fail --location --retry 3 --max-time 90 -o "$RUNNER_TEMP/nekopro-v1.5.0-x86_64.apk" \
+            'https://github.com/Siu-Leung/NekoPro/releases/download/v1.5.0/NekoBox-Neko-Pro-1.5.0-x86_64.apk'
+          printf '%s  %s\n' '460e59a76e68f3e33d53ee67fa489b106ce9b8650b7d16104d967dbae3c4cb7a' "$RUNNER_TEMP/nekopro-v1.5.0-x86_64.apk" | sha256sum --check
+          test -c /dev/kvm
+          sudo chmod a+rw /dev/kvm
+      - name: Verify signed v1.5.0 upgrade, VPN, HTTPS and download test
+        uses: ReactiveCircus/android-emulator-runner@e89f39f1abbbd05b1113a29cf4db69e7540cae5a # v2.37.0
+        env:
+          NEKO_SMOKE_TRAFFIC: 'true'
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          disable-linux-hw-accel: false
+          script: bash .github/scripts/check-android-upgrade.sh "$RUNNER_TEMP/nekopro-v1.5.0-x86_64.apk"
       - name: Resolve release metadata
         id: release_meta
         env:
@@ -259,23 +278,17 @@ jobs:
           should_release="false"
           tag_name=""
 
-          derive_tag_from_props() {
-            local raw ver
-            raw="$(grep -E '^VERSION_NAME=' NekoBox/nb4a.properties | head -n1 | cut -d= -f2- | tr -d '\r\n ')"
-            ver="$(printf '%s' "$raw" | sed -nE 's/.*([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?).*/\1/p')"
-            if [ -n "$ver" ]; then
-              printf 'v%s' "$ver"
-            fi
-          }
+          version_name="$(grep -E '^VERSION_NAME=' NekoBox/nb4a.properties | cut -d= -f2- | tr -d '\r')"
+          expected_tag="$(bash .github/scripts/release-version.sh "$version_name")"
 
           if [[ "$GITHUB_REF_STR" == refs/tags/v* ]]; then
             should_release="true"
             tag_name="$GITHUB_REF_NAME_STR"
           elif [[ "$EVENT_NAME" == "workflow_dispatch" && "$INPUT_PUBLISH" == "true" ]]; then
             should_release="true"
-            tag_name="${INPUT_TAG:-$(derive_tag_from_props)}"
+            tag_name="${INPUT_TAG:-$expected_tag}"
           elif [[ "$EVENT_NAME" == "push" && "$GITHUB_REF_STR" == "refs/heads/main" ]]; then
-            candidate_tag="$(derive_tag_from_props)"
+            candidate_tag="$expected_tag"
             if [ -n "$candidate_tag" ]; then
               tag_exists="$(git ls-remote --tags origin "refs/tags/${candidate_tag}")"
               if [ -z "$tag_exists" ] && ! gh release view "$candidate_tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
@@ -291,18 +304,34 @@ jobs:
           make_latest="true"
           display_tag="$tag_name"
           release_name=""
-          # WHY: Any tag outside strict stable `vX.Y.Z` (e.g. `test-v1.4.6-rc1`, `v1.4.6-rc1`)
-          # or any manual dispatch from a non-main branch must stay a Pre-release and never
-          # overwrite the repository's `latest` stable release.
-          if [[ -n "$tag_name" ]]; then
+          if [[ "$should_release" == "true" ]]; then
+            tag_name="$(bash .github/scripts/release-version.sh "$version_name" "$tag_name")"
             display_tag="${tag_name#test-}"
-            if [[ ! "$tag_name" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ "$GITHUB_REF_STR" == refs/heads/* && "$GITHUB_REF_STR" != "refs/heads/main" ]]; then
+            if [[ "$display_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+              if [[ "$GITHUB_REF_STR" == refs/heads/* && "$GITHUB_REF_STR" != "refs/heads/main" ]] ||
+                ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+                echo 'A stable release must be built from main.' >&2
+                exit 1
+              fi
+              release_name="Neko Pro ${tag_name}"
+            else
               is_prerelease="true"
               make_latest="false"
               release_name="Neko Pro ${display_tag} (Pre-release)"
-            else
-              release_name="Neko Pro ${tag_name}"
             fi
+
+            aapt="$ANDROID_HOME/build-tools/35.0.1/aapt"
+            shopt -s nullglob
+            apks=(NekoBox/app/build/outputs/apk/oss/release/*.apk)
+            test "${#apks[@]}" -eq 4
+            for apk in "${apks[@]}"; do
+              apk_metadata="$("$aapt" dump badging "$apk")"
+              if [[ "$apk_metadata" != *" versionName='$version_name'"* ]]; then
+                printf 'APK version mismatch: expected %s in %s.\n' "$version_name" "$apk" >&2
+                exit 1
+              fi
+            done
           fi
 
           has_notes="false"

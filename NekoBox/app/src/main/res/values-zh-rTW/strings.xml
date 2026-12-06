@@ -417,4 +417,10 @@
     <string name="backup_summary">如果路由規則不與設定檔一起備份，則自訂出站將丟失。</string>
     <string name="backup_not_file">不是一個備份檔案，預計 .json，但 %s</string>
     <string name="packet_encoding">封包編碼</string>
+    <string name="shared_text_import_failed">分享的文字中沒有支援的節點或訂閱</string>
+    <string name="shared_profiles_import_message">從分享的文字匯入 %1$d 個節點？</string>
+    <string name="test_diagnostics">測試診斷</string>
+    <string name="copy_test_diagnostics">複製診斷</string>
+    <string name="test_failure_tls">TLS 交握失敗</string>
+    <string name="test_failure_speed_service">測速服務無法使用</string>
 </resources>

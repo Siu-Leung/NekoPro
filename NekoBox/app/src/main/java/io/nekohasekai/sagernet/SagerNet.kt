@@ -145,17 +145,17 @@ class SagerNet : Application(),
             }
         }
         val activity by lazy { application.getSystemService<ActivityManager>()!! }
-        val clipboard by lazy { application.getSystemService<ClipboardManager>()!! }
+        private val clipboard by lazy { application.getSystemService<ClipboardManager>()!! }
         val connectivity by lazy { application.getSystemService<ConnectivityManager>()!! }
         val notification by lazy { application.getSystemService<NotificationManager>()!! }
         val user by lazy { application.getSystemService<UserManager>()!! }
         val uiMode by lazy { application.getSystemService<UiModeManager>()!! }
         val power by lazy { application.getSystemService<PowerManager>()!! }
 
-        fun getClipboardText(): String {
-            return clipboard.primaryClip?.takeIf { it.itemCount > 0 }
-                ?.getItemAt(0)?.text?.toString() ?: ""
-        }
+        // Call only from a user-selected import menu item.
+        fun readClipboardForManualImport(): String =
+            clipboard.primaryClip?.takeIf { it.itemCount > 0 }
+                ?.getItemAt(0)?.text?.toString().orEmpty()
 
         fun trySetPrimaryClip(clip: String) = try {
             clipboard.setPrimaryClip(ClipData.newPlainText(null, clip))

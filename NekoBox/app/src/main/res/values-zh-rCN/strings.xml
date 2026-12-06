@@ -641,4 +641,10 @@
     <string name="subscription_config_meta_cached">本地缓存 · %1$s · UA: %2$s · %3$s</string>
     <string name="subscription_config_meta_uncached">本地尚无缓存，正在拉取远程订阅配置…</string>
     <string name="subscription_config_applied_toast">已保存配置并同步 %1$d 个节点</string>
+    <string name="shared_text_import_failed">分享的文本中没有支持的节点或订阅</string>
+    <string name="shared_profiles_import_message">从分享的文本导入 %1$d 个节点？</string>
+    <string name="test_diagnostics">测试诊断</string>
+    <string name="copy_test_diagnostics">复制诊断</string>
+    <string name="test_failure_tls">TLS 握手失败</string>
+    <string name="test_failure_speed_service">测速服务不可用</string>
 </resources>

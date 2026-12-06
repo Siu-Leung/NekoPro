@@ -94,4 +94,10 @@
     <string name="route_asset_no_update">沒有更新</string>
     <string name="insecure">不安全</string>
     <string name="connection_test_icmp_ping_unavailable">ICMPing 不可用</string>
+    <string name="shared_text_import_failed">分享的文字中沒有支援的節點或訂閱</string>
+    <string name="shared_profiles_import_message">從分享的文字匯入 %1$d 個節點？</string>
+    <string name="test_diagnostics">測試診斷</string>
+    <string name="copy_test_diagnostics">複製診斷</string>
+    <string name="test_failure_tls">TLS 交握失敗</string>
+    <string name="test_failure_speed_service">測速服務無法使用</string>
 </resources>
