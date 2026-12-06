@@ -19,8 +19,10 @@ fi
 export ADB_SERIAL=$serial
 
 ui_dump() {
-  "${adb_cmd[@]}" shell uiautomator dump /data/local/tmp/neko-upgrade-window.xml >/dev/null &&
-    "${adb_cmd[@]}" exec-out cat /data/local/tmp/neko-upgrade-window.xml
+  local result
+  result=$("${adb_cmd[@]}" shell uiautomator dump /data/local/tmp/neko-upgrade-window.xml)
+  [[ "$result" == *"dumped to:"* ]] || return 1
+  "${adb_cmd[@]}" exec-out cat /data/local/tmp/neko-upgrade-window.xml
 }
 
 wait_for_view() {
@@ -48,6 +50,8 @@ else:
   done
   echo "Timed out waiting for $attr=$value" >&2
   printf '%s\n' "${xml:-No UI hierarchy captured}" >&2
+  "${adb_cmd[@]}" shell dumpsys activity services "$pkg" >&2 || true
+  "${adb_cmd[@]}" exec-out tail -n 80 "/data/user/0/$pkg/cache/neko.log" >&2 || true
   return 1
 }
 
@@ -109,6 +113,8 @@ with sqlite3.connect(sys.argv[1]) as db:
         "INSERT OR REPLACE INTO KeyValuePair (key, valueType, value) VALUES (?, 5, ?)",
         [
             ("connectionTestURL", b"https://neko-smoke.test:18443/check"),
+            # Keep the UI idle for Android's accessibility dump while the VPN is active.
+            ("speedInterval", b"0"),
             ("speedTestMode", b"simple_download"),
             ("simpleDownloadURL", b"https://neko-smoke.test:18443/download"),
         ],
