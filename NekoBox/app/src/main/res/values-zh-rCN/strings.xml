@@ -567,7 +567,7 @@
     <string name="speed_test_rate_mbps">%1$.2f Mbps</string>
     <string name="speed_test_finished_summary">已完成：%1$d，失败：%2$d，已取消：%3$d</string>
     <string name="branch_info">Neko Pro 版本信息</string>
-    <string name="branch_desc_detail">基于 MatsuriDayo/NekoBoxForAndroid 深度定制。采用 sing-box 1.14.6 加固版主内核（原生 Snell / AnyTLS 与 1.14 新版 DNS），并内置 mihomo 1.19.34+ 与 sing-juicity 现代协议适配。</string>
+    <string name="branch_desc_detail">基于 MatsuriDayo/NekoBoxForAndroid 深度定制。采用 sing-box 1.14.8 加固版主内核（原生 Snell / AnyTLS 与 1.14 新版 DNS），并内置 mihomo 1.19.34+ 与 sing-juicity 现代协议适配。</string>
     <string name="supported_protocols">实际支持协议</string>
     <string name="route_mode_rule">智能分流 (Rule)</string>
     <string name="route_mode_global">全局代理 (Global)</string>
@@ -647,4 +647,19 @@
     <string name="copy_test_diagnostics">复制诊断</string>
     <string name="test_failure_tls">TLS 握手失败</string>
     <string name="test_failure_speed_service">测速服务不可用</string>
+    <string name="connection_rule_create">从连接创建规则草稿</string>
+    <string name="connection_rule_select">选择活动连接</string>
+    <string name="connection_rule_addresses_hidden">请关闭隐藏地址后选择连接</string>
+    <string name="connection_rule_unavailable">无法读取活动连接</string>
+    <string name="connection_rule_empty">没有可用于创建规则的活动连接</string>
+    <string name="config_json_error_at">JSON 对象有误，位置在第 %1$d 行第 %2$d 列。</string>
+    <string name="config_json_reference_title">检查出站引用</string>
+    <string name="config_json_reference_warning">此 JSON 中的 %1$s 没有对应的出站或端点。如果它由生成的配置提供，可以继续保存。</string>
+    <string name="config_json_save_anyway">继续保存</string>
+    <string name="speed_test_download_latency">下载时延迟：%1$d ms</string>
+    <string name="speed_test_upload_latency">上传时延迟：%1$d ms</string>
+    <string name="speed_test_loaded_details">网络质量</string>
+    <string name="test_diagnostics_protocol">协议：%1$s</string>
+    <string name="test_diagnostics_phase">失败阶段：%1$s</string>
+    <string name="test_failure_protocol_handshake">协议握手失败</string>
 </resources>

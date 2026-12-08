@@ -51,7 +51,7 @@ fun buildSingBoxOutboundSnellBean(bean: SnellBean): SingBoxOptions.Outbound_Snel
         val trimmedUserKey = bean.userkey?.trim()
         if (!trimmedUserKey.isNullOrEmpty()) userkey = trimmedUserKey
         version = nativeVersion
-        reuse = true
+        reuse = bean.reuse == true
         if (nativeVersion == SNELL_V6_VERSION) {
             mode = bean.mode?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: SNELL_DEFAULT_MODE
         } else {
@@ -86,6 +86,7 @@ fun SnellBean.toUri(): String {
     }
     builder.addQueryParameter("version", validatedVersion.toString())
     if (!userkey.isNullOrBlank()) builder.addQueryParameter("userkey", userkey!!.trim())
+    if (reuse == true) builder.addQueryParameter("reuse", "1")
     if (validatedVersion == SNELL_V6_VERSION) {
         val normalizedMode = mode?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: SNELL_DEFAULT_MODE
         builder.addQueryParameter("mode", normalizedMode)
@@ -163,6 +164,9 @@ fun parseSnell(url: String): SnellBean {
             clientFingerprint = normalizedHttpUrl.queryParameter("fp")?.trim() ?: ""
             userkey = (normalizedHttpUrl.queryParameter("userkey")
                 ?: normalizedHttpUrl.queryParameter("user-key"))?.trim() ?: ""
+            reuse = normalizedHttpUrl.queryParameter("reuse")?.trim()?.let {
+                it == "1" || it.equals("true", ignoreCase = true)
+            } ?: false
         }
     }
 
@@ -194,5 +198,8 @@ fun parseSnell(url: String): SnellBean {
         obfsHost = queryParams["obfs-host"]?.trim() ?: ""
         clientFingerprint = queryParams["fp"]?.trim() ?: ""
         userkey = (queryParams["userkey"] ?: queryParams["user-key"])?.trim() ?: ""
+        reuse = queryParams["reuse"]?.trim()?.let {
+            it == "1" || it.equals("true", ignoreCase = true)
+        } ?: false
     }
 }

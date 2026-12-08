@@ -26,6 +26,9 @@ data class SpeedTestSnapshot(
     val downloadBytes: Long = 0,
     val uploadBytes: Long = 0,
     val latencyMs: Long = 0,
+    val downloadLatencyMs: Long = 0,
+    val uploadLatencyMs: Long = 0,
+    val failureStage: String = "",
     val serverName: String = "",
     val serverCountry: String = "",
     val error: String = "",
@@ -108,7 +111,10 @@ class SpeedTestQueueRunner<T>(
     }
 }
 
-class AndroidSpeedTestSession(profile: ProxyEntity) : BoxInstance(profile), SpeedTestNodeSession {
+class AndroidSpeedTestSession(
+    profile: ProxyEntity,
+    private val measureLoadedLatency: Boolean = false,
+) : BoxInstance(profile), SpeedTestNodeSession {
     private val sessionLock = Any()
 
     @Volatile
@@ -145,6 +151,7 @@ class AndroidSpeedTestSession(profile: ProxyEntity) : BoxInstance(profile), Spee
             DataStore.speedTestServerListURL,
             DataStore.speedTestFallbackServerListURL,
             DataStore.simpleDownloadURL,
+            measureLoadedLatency,
         )
         // Atomically bind nativeSession only if cancel() has not already fired.
         val shouldAbort = synchronized(sessionLock) {
@@ -204,6 +211,9 @@ class AndroidSpeedTestSession(profile: ProxyEntity) : BoxInstance(profile), Spee
         downloadBytes = downloadBytes,
         uploadBytes = uploadBytes,
         latencyMs = latencyMs,
+        downloadLatencyMs = downloadLatencyMs,
+        uploadLatencyMs = uploadLatencyMs,
+        failureStage = failureStage.orEmpty(),
         serverName = serverName.orEmpty(),
         serverCountry = serverCountry.orEmpty(),
         error = error.orEmpty(),

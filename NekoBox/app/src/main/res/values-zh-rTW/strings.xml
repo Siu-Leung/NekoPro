@@ -423,4 +423,19 @@
     <string name="copy_test_diagnostics">複製診斷</string>
     <string name="test_failure_tls">TLS 交握失敗</string>
     <string name="test_failure_speed_service">測速服務無法使用</string>
+    <string name="connection_rule_create">從連線建立規則草稿</string>
+    <string name="connection_rule_select">選擇使用中的連線</string>
+    <string name="connection_rule_addresses_hidden">請關閉隱藏位址後選擇連線</string>
+    <string name="connection_rule_unavailable">無法讀取使用中的連線</string>
+    <string name="connection_rule_empty">沒有可用來建立規則的連線</string>
+    <string name="config_json_error_at">JSON 物件有誤，位置在第 %1$d 行第 %2$d 欄。</string>
+    <string name="config_json_reference_title">檢查出站參照</string>
+    <string name="config_json_reference_warning">此 JSON 中的 %1$s 沒有對應的出站或端點。如果它由產生的設定提供，可以繼續儲存。</string>
+    <string name="config_json_save_anyway">繼續儲存</string>
+    <string name="speed_test_download_latency">下載時延遲：%1$d ms</string>
+    <string name="speed_test_upload_latency">上傳時延遲：%1$d ms</string>
+    <string name="speed_test_loaded_details">網路品質</string>
+    <string name="test_diagnostics_protocol">協定：%1$s</string>
+    <string name="test_diagnostics_phase">失敗階段：%1$s</string>
+    <string name="test_failure_protocol_handshake">協定交握失敗</string>
 </resources>

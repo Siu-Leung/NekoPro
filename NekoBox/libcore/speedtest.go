@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -61,6 +62,9 @@ type SpeedTestResult struct {
 	DownloadBytes         int64
 	UploadBytes           int64
 	LatencyMs             int64
+	DownloadLatencyMs     int64
+	UploadLatencyMs       int64
+	FailureStage          string
 	ServerID              string
 	ServerName            string
 	ServerCountry         string
@@ -71,6 +75,7 @@ type SpeedTestResult struct {
 }
 
 type speedTestConfig struct {
+	measureLoadedLatency  bool
 	mode                  string
 	timeout               time.Duration
 	connections           int
@@ -92,6 +97,8 @@ type speedTestProgress struct {
 }
 
 type speedTestOutcome struct {
+	downloadLatencyMs     int64
+	uploadLatencyMs       int64
 	downloadBitsPerSecond int64
 	uploadBitsPerSecond   int64
 	downloadBytes         int64
@@ -132,12 +139,14 @@ func NewSpeedTestSession(
 	serverListURL string,
 	fallbackServerListURL string,
 	simpleDownloadURL string,
+	measureLoadedLatency bool,
 ) (*SpeedTestSession, error) {
 	config, err := newSpeedTestConfig(mode, timeoutMs, serverListURL, fallbackServerListURL, simpleDownloadURL)
 	if err != nil {
 		return nil, err
 	}
 
+	config.measureLoadedLatency = measureLoadedLatency
 	testBox, err := NewTestSingBoxInstance(boxConfig, localTransport)
 	if err != nil {
 		return nil, fmt.Errorf("create speed-test box: %w", err)
@@ -299,6 +308,8 @@ func (s *SpeedTestSession) finish(outcome *speedTestOutcome, runErr error) {
 		s.result.DownloadBytes = outcome.downloadBytes
 		s.result.UploadBytes = outcome.uploadBytes
 		s.result.LatencyMs = outcome.latencyMs
+		s.result.DownloadLatencyMs = outcome.downloadLatencyMs
+		s.result.UploadLatencyMs = outcome.uploadLatencyMs
 		if outcome.server != nil {
 			s.result.ServerID = outcome.server.ID
 			s.result.ServerName = outcome.server.Name
@@ -312,6 +323,7 @@ func (s *SpeedTestSession) finish(outcome *speedTestOutcome, runErr error) {
 		s.result.Stage = SpeedTestStageCancelled
 		s.result.Cancelled = true
 	} else {
+		s.result.FailureStage = s.result.Stage
 		s.result.Stage = SpeedTestStageError
 		s.result.Error = runErr.Error()
 	}
@@ -378,7 +390,9 @@ func executeSpeedTest(
 
 	if config.mode == SpeedTestModeSimpleDownload {
 		progress(speedTestProgress{stage: SpeedTestStageDownload})
+		finishProbe := watchLoadedLatency(ctx, client, config.measureLoadedLatency, config.simpleDownloadURL, http.MethodHead)
 		rate, transferred, err := runSimpleDownload(ctx, client, config.simpleDownloadURL, config.timeout, progress)
+		outcome.downloadLatencyMs = finishProbe()
 		outcome.downloadBitsPerSecond = rate
 		outcome.downloadBytes = transferred
 		return outcome, err
@@ -406,6 +420,7 @@ func executeSpeedTest(
 		return outcome, fmt.Errorf("select speed-test server: %w", err)
 	}
 	outcome.server = selected
+	latencyURL, _ := deriveSpeedTestLatencyURL(selected.URL)
 	outcome.latencyMs = latency.Milliseconds()
 	progress(speedTestProgress{
 		stage:     SpeedTestStageLatency,
@@ -418,6 +433,7 @@ func executeSpeedTest(
 		if err != nil {
 			return outcome, fmt.Errorf("derive speed-test download URL: %w", err)
 		}
+		finishProbe := watchLoadedLatency(ctx, client, config.measureLoadedLatency, latencyURL, http.MethodGet)
 		rate, transferred, err := runTransferPhase(
 			ctx,
 			client,
@@ -435,6 +451,7 @@ func executeSpeedTest(
 				})
 			},
 		)
+		outcome.downloadLatencyMs = finishProbe()
 		outcome.downloadBitsPerSecond = rate
 		outcome.downloadBytes = transferred
 		if err != nil {
@@ -443,6 +460,7 @@ func executeSpeedTest(
 	}
 
 	if config.mode == SpeedTestModeDownloadUpload || config.mode == SpeedTestModeUpload {
+		finishProbe := watchLoadedLatency(ctx, client, config.measureLoadedLatency, latencyURL, http.MethodGet)
 		rate, transferred, err := runTransferPhase(
 			ctx,
 			client,
@@ -462,6 +480,7 @@ func executeSpeedTest(
 				})
 			},
 		)
+		outcome.uploadLatencyMs = finishProbe()
 		outcome.uploadBitsPerSecond = rate
 		outcome.uploadBytes = transferred
 		if err != nil {
@@ -509,7 +528,9 @@ func executeCloudflareFallback(
 	})
 
 	if config.mode == SpeedTestModeDownloadUpload || config.mode == SpeedTestModeDownload {
+		finishProbe := watchLoadedLatency(ctx, client, config.measureLoadedLatency, config.simpleDownloadURL, http.MethodHead)
 		rate, transferred, err := runSimpleDownload(ctx, client, config.simpleDownloadURL, config.timeout, progress)
+		outcome.downloadLatencyMs = finishProbe()
 		outcome.downloadBitsPerSecond = rate
 		outcome.downloadBytes = transferred
 		if err != nil {
@@ -518,6 +539,7 @@ func executeCloudflareFallback(
 	}
 
 	if config.mode == SpeedTestModeDownloadUpload || config.mode == SpeedTestModeUpload {
+		finishProbe := watchLoadedLatency(ctx, client, config.measureLoadedLatency, DefaultCloudflareLatencyURL, http.MethodGet)
 		rate, transferred, err := runTransferPhase(
 			ctx,
 			client,
@@ -537,6 +559,7 @@ func executeCloudflareFallback(
 				})
 			},
 		)
+		outcome.uploadLatencyMs = finishProbe()
 		outcome.uploadBitsPerSecond = rate
 		outcome.uploadBytes = transferred
 		if err != nil {
@@ -1031,6 +1054,66 @@ func runSimpleDownload(
 			return rate, total, downloadCtx.Err()
 		}
 	}
+}
+
+// Sample the same server through the same test outbound during a transfer. A
+// rejected, slow or unsupported probe does not turn the throughput test into an error.
+func watchLoadedLatency(ctx context.Context, client *http.Client, enabled bool, endpoint, method string) func() int64 {
+	if !enabled || endpoint == "" {
+		return func() int64 { return 0 }
+	}
+	probeCtx, stop := context.WithCancel(ctx)
+	result := make(chan int64, 1)
+	go func() {
+		ticker := time.NewTicker(450 * time.Millisecond)
+		defer ticker.Stop()
+		var samples []int64
+		for attempt := 0; attempt < 16; attempt++ {
+			select {
+			case <-probeCtx.Done():
+				attempt = 16
+			case <-ticker.C:
+				if latency := sampleLoadedLatency(probeCtx, client, endpoint, method); latency > 0 {
+					samples = append(samples, latency)
+				}
+			}
+		}
+		var median int64
+		if len(samples) > 0 {
+			slices.Sort(samples)
+			median = samples[len(samples)/2]
+		}
+		result <- median
+	}()
+	return func() int64 {
+		stop()
+		return <-result
+	}
+}
+
+func sampleLoadedLatency(ctx context.Context, client *http.Client, endpoint, method string) int64 {
+	ctx, cancel := context.WithTimeout(ctx, 850*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, nil)
+	if err != nil {
+		return 0
+	}
+	req.Header.Set("User-Agent", speedTestBrowserUserAgent)
+	if req.URL.Hostname() == "speed.cloudflare.com" {
+		req.Header.Set("Referer", "https://speed.cloudflare.com/")
+	}
+	started := time.Now()
+	response, err := client.Do(req)
+	elapsed := time.Since(started)
+	if err != nil {
+		return 0
+	}
+	defer response.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+	if requireSuccessfulStatus(response) != nil {
+		return 0
+	}
+	return max(1, elapsed.Milliseconds())
 }
 
 func calculateSpeedTestRate(transferred int64, elapsed time.Duration) int64 {

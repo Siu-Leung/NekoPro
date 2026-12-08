@@ -14,6 +14,9 @@ class MieruBean : AbstractBean() {
     @JvmField var portRange: String? = null
     @JvmField var multiplexing: String? = null
     @JvmField var handshakeMode: String? = null
+    @JvmField var trafficPattern: String? = null
+
+    override fun canTCPing(): Boolean = !protocol.equals("UDP", ignoreCase = true)
 
     override fun initializeDefaultValues() {
         if ((serverPort ?: 0) !in 1..65535 && !portRange.isNullOrBlank()) {
@@ -29,10 +32,11 @@ class MieruBean : AbstractBean() {
         if (portRange == null) portRange = ""
         if (multiplexing == null) multiplexing = ""
         if (handshakeMode == null) handshakeMode = ""
+        if (trafficPattern == null) trafficPattern = ""
     }
 
     override fun serialize(output: ByteBufferOutput) {
-        output.writeInt(1)
+        output.writeInt(2)
         super.serialize(output)
         output.writeString(protocol)
         output.writeString(username)
@@ -41,6 +45,7 @@ class MieruBean : AbstractBean() {
         output.writeString(portRange)
         output.writeString(multiplexing)
         output.writeString(handshakeMode)
+        output.writeString(trafficPattern)
     }
 
     override fun deserialize(input: ByteBufferInput) {
@@ -55,6 +60,7 @@ class MieruBean : AbstractBean() {
             multiplexing = input.readString()
             handshakeMode = input.readString()
         }
+        if (version >= 2) trafficPattern = input.readString()
     }
 
     override fun clone(): MieruBean =

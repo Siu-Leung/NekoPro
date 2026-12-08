@@ -610,7 +610,7 @@
     <string name="open_app_settings">Open System Settings</string>
     <string name="branch_info">Neko Pro Build Info</string>
     <string name="branch_desc" translatable="false">Neko-Pro-1.5.0</string>
-    <string name="branch_desc_detail">Customized from MatsuriDayo/NekoBoxForAndroid. Powered by hardened sing-box 1.14.6 core with native Snell/AnyTLS, plus built-in mihomo 1.19.34+ and sing-juicity protocol adapters.</string>
+    <string name="branch_desc_detail">Customized from MatsuriDayo/NekoBoxForAndroid. Powered by hardened sing-box 1.14.8 core with native Snell/AnyTLS, plus built-in mihomo 1.19.34+ and sing-juicity protocol adapters.</string>
     <string name="supported_protocols">Supported Protocols</string>
     <string name="supported_protocols_detail" translatable="false">AnyTLS / VMess / VLESS / VLESS-XHTTP / REALITY / Trojan / Shadowsocks / ShadowTLS / Hysteria / Hysteria2 / TUIC / Juicity / MASQUE / Mieru / Snell v4-v6 / Naive / SSH / HTTP / SOCKS / WireGuard / Tor</string>
     <string name="route_mode_rule">Smart Routing (Rule)</string>
@@ -731,4 +731,19 @@
     <string name="copy_test_diagnostics">Copy diagnostics</string>
     <string name="test_failure_tls">TLS handshake failed</string>
     <string name="test_failure_speed_service">Speed test service unavailable</string>
+    <string name="connection_rule_create">Create rule from connection</string>
+    <string name="connection_rule_select">Choose an active connection</string>
+    <string name="connection_rule_addresses_hidden">Turn off Hide addresses to pick a connection</string>
+    <string name="connection_rule_unavailable">Could not load active connections</string>
+    <string name="connection_rule_empty">No active connections with a destination</string>
+    <string name="config_json_error_at">Invalid JSON object at line %1$d, column %2$d.</string>
+    <string name="config_json_reference_title">Outbound reference needs review</string>
+    <string name="config_json_reference_warning">No matching outbound or endpoint is declared in this JSON for %1$s. If the tag comes from the generated configuration, you can save anyway.</string>
+    <string name="config_json_save_anyway">Save anyway</string>
+    <string name="speed_test_download_latency">Latency during download: %1$d ms</string>
+    <string name="speed_test_upload_latency">Latency during upload: %1$d ms</string>
+    <string name="speed_test_loaded_details">Network quality</string>
+    <string name="test_diagnostics_protocol">Protocol: %1$s</string>
+    <string name="test_diagnostics_phase">Failed during: %1$s</string>
+    <string name="test_failure_protocol_handshake">Protocol handshake failed</string>
 </resources>

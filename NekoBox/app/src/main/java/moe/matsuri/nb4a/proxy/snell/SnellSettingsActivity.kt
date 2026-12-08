@@ -25,6 +25,7 @@ class SnellSettingsActivity : ProfileSettingsActivity<SnellBean>() {
     private val mode = pbm.add(PreferenceBinding(Type.Text, "mode"))
     private val obfsMode = pbm.add(PreferenceBinding(Type.Text, "obfsMode"))
     private val obfsHost = pbm.add(PreferenceBinding(Type.Text, "obfsHost"))
+    private val reuse = pbm.add(PreferenceBinding(Type.Bool, "reuse"))
 
     override fun SnellBean.init() {
         version = (version ?: 4).coerceIn(4, 6)

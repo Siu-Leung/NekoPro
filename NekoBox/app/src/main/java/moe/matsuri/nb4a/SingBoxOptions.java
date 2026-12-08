@@ -4762,6 +4762,8 @@ public class SingBoxOptions {
         public String uuid;
         public String flow;
         public String packet_encoding;
+        public String encryption;
+        public String network;
 
         public Boolean tls;
         public String server_name;

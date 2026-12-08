@@ -635,8 +635,9 @@ data class ProxyEntity(
                 speedTestMode = :mode,
                 speedTestDownloadBitsPerSecond = :downloadBitsPerSecond,
                 speedTestUploadBitsPerSecond = :uploadBitsPerSecond,
-                status = CASE WHEN status = 1 THEN 1 ELSE 0 END,
-                error = CASE WHEN status = 1 THEN error ELSE NULL END
+                ping = CASE WHEN :latencyMs > 0 THEN :latencyMs ELSE ping END,
+                status = CASE WHEN :latencyMs > 0 THEN 1 WHEN status = 1 THEN 1 ELSE 0 END,
+                error = CASE WHEN :latencyMs > 0 THEN NULL WHEN status = 1 THEN error ELSE NULL END
                 WHERE id = :proxyId"""
         )
         fun updateSpeedTestResult(
@@ -644,6 +645,7 @@ data class ProxyEntity(
             mode: String,
             downloadBitsPerSecond: Long,
             uploadBitsPerSecond: Long,
+            latencyMs: Int = 0,
         ): Int
 
         @Query(

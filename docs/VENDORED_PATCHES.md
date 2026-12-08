@@ -1,8 +1,8 @@
 # NekoPro Vendored Upstream Patch & Asset Inventory
 
-NekoPro vendors upstream `SagerNet/sing-box` (`v1.14.6`) and `MetaCubeX/mihomo` (`v1.19.34` merged with upstream `Alpha@5807ee08`) source trees directly in the repository (alongside offline web dashboard archives) for reproducible offline Android builds. This document tracks NekoPro-specific additions, patches, and bundled asset checksums so future upstream updates can be audited and merged cleanly.
+NekoPro vendors upstream `SagerNet/sing-box` (`v1.14.8`) and `MetaCubeX/mihomo` (`v1.19.34` merged with upstream `Alpha@5807ee08`) source trees directly in the repository (alongside offline web dashboard archives) for reproducible offline Android builds. This document tracks NekoPro-specific additions, patches, and bundled asset checksums so future upstream updates can be audited and merged cleanly.
 
-## `sing-box/` (based on `SagerNet/sing-box v1.14.6`)
+## `sing-box/` (based on `SagerNet/sing-box v1.14.8`)
 - `dns/`, `option/dns.go`, `dns/transport_fallback.go`, `dns/transport/multiplexer.go`:
   - Registers NekoPro's `fallback` DNS transport with explicit ordered member tags, shared by native/bridged node dialers and exact TUN DNS rules. Transport errors and transient DNS responses try the next configured member; successful replies and `NXDOMAIN` are terminal. Final-member timeout honors the caller's remaining deadline without artificial 1.2s truncation, and never adds a global/system fallback.
   - Implements `Upstream()` on `multiplexConn` so UoT UDP DNS stream desync errors are unwrapped and fall back cleanly to DNS-over-TCP.
@@ -21,6 +21,7 @@ NekoPro vendors upstream `SagerNet/sing-box` (`v1.14.6`) and `MetaCubeX/mihomo` 
   - Process-global Android VPN socket protection (`InstallProtectHook`), `installSingBoxResolverOnce()` wiring, strict DNS router bridge (`activeDNSRouter`, `strict: true` fail-closed lookup/exchange blocking both `SystemResolver` and non-test `dns-direct`/`dns-local` fallback), per-outbound `NewOutboundResolver` bridge for QUIC/ECH server resolution, per-instance `NewTargetResolver` for UDP/MASQUE target resolution (`IPVersion` honored), init-only `resolver.DisableIPv6 = false`, and UDP resolved packet wrapper.
 - `protocol/vless_xhttp/`:
   - VLESS-XHTTP (`splithttp`) outbound adapter backed by mihomo XHTTP transport (`DialerForAPI`, `BasicOption.Resolver`, UDP `TargetResolver`, REALITY, XMUX `extra`, ECH with per-outbound `Resolver`, uTLS).
+  - Also carries VLESS Encryption (`encryption`) and a `network: tcp` mode so VLESS Encryption nodes on raw TCP use the mihomo VLESS client; other networks are rejected.
 - `protocol/masque/`:
   - Cloudflare WARP / MASQUE (CONNECT-IP over HTTP/3) outbound adapter backed by mihomo MASQUE outbound (`DialerForAPI`, `BasicOption.Resolver` for QUIC server domain resolution, and `MasqueOption.TargetResolver` for instance-scoped remote/local DNS resolution).
 - `protocol/mieru/`:

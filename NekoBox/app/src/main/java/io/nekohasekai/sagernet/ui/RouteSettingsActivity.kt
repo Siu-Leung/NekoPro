@@ -223,6 +223,9 @@ class RouteSettingsActivity(
     companion object {
         const val EXTRA_ROUTE_ID = "id"
         const val EXTRA_PACKAGE_NAME = "pkg"
+        const val EXTRA_TARGET_HOST = "targetHost"
+        const val EXTRA_TARGET_IP = "targetIp"
+        const val EXTRA_TARGET_PORT = "targetPort"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -239,7 +242,21 @@ class RouteSettingsActivity(
             DataStore.editingId = editingId
             runOnDefaultDispatcher {
                 if (editingId == 0L) {
-                    init(intent.getStringExtra(EXTRA_PACKAGE_NAME))
+                    val draft = ConnectionRuleDraft.fromTarget(
+                        intent.getStringExtra(EXTRA_TARGET_HOST),
+                        intent.getStringExtra(EXTRA_TARGET_IP),
+                        intent.getIntExtra(EXTRA_TARGET_PORT, 0),
+                    )
+                    if (draft == null) {
+                        init(intent.getStringExtra(EXTRA_PACKAGE_NAME))
+                    } else {
+                        RuleEntity().apply {
+                            name = draft.displayName
+                            domains = draft.domain?.let { "full:$it" }.orEmpty()
+                            ip = draft.ip?.let { if (':' in it) "$it/128" else "$it/32" }.orEmpty()
+                            port = draft.port.toString()
+                        }.init()
+                    }
                 } else {
                     val ruleEntity = SagerDatabase.rulesDao.getById(editingId)
                     if (ruleEntity == null) {

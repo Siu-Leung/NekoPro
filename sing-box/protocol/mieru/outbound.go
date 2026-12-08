@@ -6,6 +6,8 @@ import (
 	"net/netip"
 	"os"
 	"strings"
+	"sync"
+	"time"
 
 	mierucommon "github.com/enfein/mieru/v3/apis/common"
 	"github.com/metacubex/mihomo/adapter/outbound"
@@ -25,15 +27,18 @@ import (
 	"github.com/sagernet/sing/service"
 )
 
+const mieruCloseTimeout = 1500 * time.Millisecond
+
 func RegisterOutbound(registry *outboundAdapter.Registry) {
 	outboundAdapter.Register[option.MieruOutboundOptions](registry, boxConstant.TypeMieru, NewOutbound)
 }
 
 type Outbound struct {
 	outboundAdapter.Adapter
-	proxy   C.ProxyAdapter
-	logger  log.ContextLogger
-	release func()
+	proxy     C.ProxyAdapter
+	logger    log.ContextLogger
+	release   func()
+	closeOnce sync.Once
 }
 
 // normalizeMieruPortRange normalizes whitespace and converts colon-delimited
@@ -223,8 +228,27 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 }
 
 func (h *Outbound) Close() error {
-	h.release()
-	return h.proxy.Close()
+	var closeErr error
+	h.closeOnce.Do(func() {
+		if h.release != nil {
+			h.release()
+		}
+		if h.proxy == nil {
+			return
+		}
+		done := make(chan error, 1)
+		go func() {
+			done <- h.proxy.Close()
+		}()
+		timer := time.NewTimer(mieruCloseTimeout)
+		defer timer.Stop()
+		select {
+		case closeErr = <-done:
+		case <-timer.C:
+			// Finish mieru client.Stop() in the background so VPN reload does not stall.
+		}
+	})
+	return closeErr
 }
 
 type singBoxMieruResolver struct {

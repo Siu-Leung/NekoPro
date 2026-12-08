@@ -39,21 +39,77 @@ fun StandardV2RayBean.setTLS(boolean: Boolean) {
     security = if (boolean) "tls" else ""
 }
 
-fun parseV2Ray(link: String): StandardV2RayBean {
-    // Try parse stupid formats first
+/** Returns the VLESS Encryption client string, or "" when the link/YAML says none. */
+internal fun normalizeVlessEncryption(value: String?): String {
+    val trimmed = value?.trim().orEmpty()
+    return if (trimmed.equals("none", ignoreCase = true)) "" else trimmed
+}
 
-    if (!link.contains("?")) {
-        try {
-            return parseV2RayN(link)
-        } catch (e: Exception) {
-            Logs.i("try v2rayN: " + e.readableMessage)
-        }
+/** Transports the Mihomo bridge can run VLESS Encryption over. */
+internal fun StandardV2RayBean.vlessEncryptionTransportSupported(): Boolean =
+    type == "tcp" || type == "xhttp" || type == "splithttp"
+
+private val SING_BOX_UTLS_FINGERPRINTS = setOf(
+    "chrome",
+    "chrome_psk",
+    "chrome_psk_shuffle",
+    "chrome_padding_psk_shuffle",
+    "chrome_pq",
+    "chrome_pq_psk",
+    "firefox",
+    "edge",
+    "safari",
+    "360",
+    "qq",
+    "ios",
+    "android",
+    "random",
+    "randomized",
+)
+
+internal fun isCertSha256Fingerprint(value: String?): Boolean {
+    val clean = value?.trim()?.replace(":", "").orEmpty()
+    return clean.length == 64 && clean.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+}
+
+/**
+ * Maps mihomo/share-link uTLS fingerprints to values accepted by sing-box's `uTLSClientHelloID`.
+ * Returns `""` for `"none"`, cert SHA-256 hashes, or unknown names so sing-box falls back to
+ * standard TLS instead of rejecting the whole outbound.
+ */
+internal fun normalizeUtlsFingerprint(value: String?): String {
+    val trimmed = value?.trim().orEmpty()
+    if (trimmed.isEmpty() || isCertSha256Fingerprint(trimmed)) return ""
+    val lower = trimmed.lowercase()
+    if (lower == "none") return ""
+    if (lower in SING_BOX_UTLS_FINGERPRINTS) return lower
+    return when {
+        lower.startsWith("chrome") -> "chrome"
+        lower.startsWith("firefox") -> "firefox"
+        lower.startsWith("safari") -> "safari"
+        lower.startsWith("edge") -> "edge"
+        lower.startsWith("ios") -> "ios"
+        lower.startsWith("android") -> "android"
+        else -> ""
     }
+}
 
-    try {
-        return tryResolveVmess4Kitsunebi(link)
-    } catch (e: Exception) {
-        Logs.i("try Kitsunebi: " + e.readableMessage)
+fun parseV2Ray(link: String): StandardV2RayBean {
+    // Legacy v2rayN and Kitsunebi formats encode VMess. VLESS uses the standard URI.
+    if (link.startsWith("vmess://")) {
+        if (!link.contains("?")) {
+            try {
+                return parseV2RayN(link)
+            } catch (e: Exception) {
+                Logs.i("try v2rayN: " + e.readableMessage)
+            }
+        }
+
+        try {
+            return tryResolveVmess4Kitsunebi(link)
+        } catch (e: Exception) {
+            Logs.i("try Kitsunebi: " + e.readableMessage)
+        }
     }
 
     // "std" format
@@ -95,6 +151,7 @@ fun parseV2Ray(link: String): StandardV2RayBean {
 //                }
 //            }
             "http" -> {
+                bean.httpMethod = url.queryParameter("method")
                 url.queryParameter("path")?.let {
                     bean.path = it
                 }
@@ -164,10 +221,10 @@ fun StandardV2RayBean.parseDuckSoft(url: HttpUrl) {
     when (security) {
         "tls", "reality" -> {
             security = "tls"
-            url.queryParameter("allowInsecure")?.let {
-                allowInsecure = it == "1" || it == "true"
+            (url.queryParameter("allowInsecure") ?: url.queryParameter("insecure"))?.let {
+                allowInsecure = it == "1" || it.equals("true", ignoreCase = true)
             }
-            url.queryParameter("sni")?.let {
+            (url.queryParameter("sni") ?: url.queryParameter("peer") ?: url.queryParameter("servername"))?.let {
                 sni = it
             }
             url.queryParameter("host")?.let {
@@ -190,6 +247,7 @@ fun StandardV2RayBean.parseDuckSoft(url: HttpUrl) {
 
     when (type) {
         "http" -> {
+            httpMethod = url.queryParameter("method")
             url.queryParameter("host")?.let {
                 host = it
             }
@@ -205,12 +263,10 @@ fun StandardV2RayBean.parseDuckSoft(url: HttpUrl) {
             url.queryParameter("path")?.let {
                 path = it
             }
-            url.queryParameter("ed")?.let { ed ->
-                wsMaxEarlyData = ed.toInt()
-
-                url.queryParameter("eh")?.let {
-                    earlyDataHeaderName = it
-                }
+            url.queryParameter("ed")?.trim()?.toIntOrNull()?.takeIf { it > 0 }?.let { ed ->
+                wsMaxEarlyData = ed
+                earlyDataHeaderName = url.queryParameter("eh")?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: "Sec-WebSocket-Protocol"
             }
         }
 
@@ -252,8 +308,14 @@ fun StandardV2RayBean.parseDuckSoft(url: HttpUrl) {
         }
     }
 
+    if (isVLESS) {
+        vlessEncryption = normalizeVlessEncryption(url.queryParameter("encryption"))
+        packetEncoding = 2 // match Clash YAML & mihomo default XUDP
+    }
+
     url.queryParameter("packetEncoding")?.let {
-        when (it) {
+        when (it.trim().lowercase()) {
+            "none" -> packetEncoding = 0
             "packet", "packetaddr" -> packetEncoding = 1
             "xudp" -> packetEncoding = 2
         }
@@ -265,8 +327,8 @@ fun StandardV2RayBean.parseDuckSoft(url: HttpUrl) {
         }
     }
 
-    url.queryParameter("fp")?.let {
-        utlsFingerprint = it
+    url.queryParameter("fp")?.trim()?.let { fp ->
+        utlsFingerprint = if (fp.equals("none", ignoreCase = true)) "" else fp
     }
 }
 
@@ -463,8 +525,8 @@ fun StandardV2RayBean.toUriVMessVLESSTrojan(isTrojan: Boolean): String {
         .addQueryParameter("type", normalizedType)
 
     if (isVLESS) {
-        builder.addQueryParameter("encryption", "none")
-        if (encryption != "auto") builder.addQueryParameter("flow", encryption)
+        builder.addQueryParameter("encryption", vlessEncryption?.trim()?.takeIf { it.isNotEmpty() } ?: "none")
+        if (!encryption.isNullOrBlank() && encryption != "auto") builder.addQueryParameter("flow", encryption)
     }
 
     when (normalizedType) {
@@ -483,9 +545,14 @@ fun StandardV2RayBean.toUriVMessVLESSTrojan(isTrojan: Boolean): String {
                         builder.addQueryParameter("eh", earlyDataHeaderName!!)
                     }
                 }
-            } else if (normalizedType == "http" && !isTLS()) {
-                builder.setQueryParameter("type", "tcp")
-                builder.addQueryParameter("headerType", "http")
+            } else if (normalizedType == "http") {
+                httpMethod?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                    builder.addQueryParameter("method", it)
+                }
+                if (!isTLS()) {
+                    builder.setQueryParameter("type", "tcp")
+                    builder.addQueryParameter("headerType", "http")
+                }
             }
         }
 
@@ -533,7 +600,9 @@ fun StandardV2RayBean.toUriVMessVLESSTrojan(isTrojan: Boolean): String {
                 if (realityPubKey!!.isNotBlank()) {
                     builder.setQueryParameter("security", "reality")
                     builder.addQueryParameter("pbk", realityPubKey!!)
-                    builder.addQueryParameter("sid", realityShortId)
+                    if (!realityShortId.isNullOrBlank()) {
+                        builder.addQueryParameter("sid", realityShortId)
+                    }
                 }
             }
         }
@@ -581,6 +650,9 @@ fun buildSingBoxOutboundStreamSettings(bean: StandardV2RayBean): V2RayTransportO
 
                 if (bean.wsMaxEarlyData!! > 0) {
                     max_early_data = bean.wsMaxEarlyData
+                    if (early_data_header_name.isNullOrBlank() && bean.earlyDataHeaderName.isNullOrBlank()) {
+                        early_data_header_name = "Sec-WebSocket-Protocol"
+                    }
                 }
 
                 if (bean.earlyDataHeaderName!!.isNotBlank()) {
@@ -592,9 +664,10 @@ fun buildSingBoxOutboundStreamSettings(bean: StandardV2RayBean): V2RayTransportO
         "http" -> {
             return V2RayTransportOptions_HTTPOptions().apply {
                 type = "http"
-                if (!bean.isTLS()) method = "GET" // v2ray tcp header
+                method = bean.httpMethod?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: if (!bean.isTLS()) "GET" else null // v2ray tcp header
                 if (bean.host!!.isNotBlank()) {
-                    host = bean.host!!.split(",")
+                    host = bean.host!!.listByLineOrComma()
                 }
                 path = bean.path!!.takeIf { it.isNotBlank() } ?: "/"
             }
@@ -625,24 +698,36 @@ fun buildSingBoxOutboundStreamSettings(bean: StandardV2RayBean): V2RayTransportO
     return null
 }
 
+/**
+ * Computes the ALPN list for sing-box TLS, matching mihomo by forcing HTTP/1.1 for
+ * WebSocket/HTTPUpgrade and H2 for gRPC/HTTP(H2) instead of passing subscription ALPN lists
+ * like `[h2, http/1.1]` that break WebSocket upgrade on CDNs.
+ */
+internal fun resolveSingBoxAlpn(bean: StandardV2RayBean): List<String>? =
+    when (bean.type?.lowercase()) {
+        "ws", "httpupgrade" -> listOf("http/1.1")
+        "grpc", "http", "h2" -> listOf("h2")
+        else -> bean.alpn?.takeIf { it.isNotBlank() }?.listByLineOrComma()
+    }
+
 fun buildSingBoxOutboundTLS(bean: StandardV2RayBean): OutboundTLSOptions? {
     if (bean.security != "tls") return null
     return OutboundTLSOptions().apply {
         enabled = true
         insecure = bean.allowInsecure!! || DataStore.globalAllowInsecure
         if (bean.sni!!.isNotBlank()) server_name = bean.sni!!
-        if (bean.alpn!!.isNotBlank()) alpn = bean.alpn!!.listByLineOrComma()
+        alpn = resolveSingBoxAlpn(bean)
         if (bean.certificates!!.isNotBlank()) certificate = bean.certificates!!
-        var fp = bean.utlsFingerprint
+        var fp = normalizeUtlsFingerprint(bean.utlsFingerprint)
         if (bean.realityPubKey!!.isNotBlank()) {
             reality = OutboundRealityOptions().apply {
                 enabled = true
                 public_key = bean.realityPubKey!!
                 short_id = bean.realityShortId
             }
-            if (fp.isNullOrBlank()) fp = "chrome"
+            if (fp.isEmpty()) fp = "chrome"
         }
-        if (fp!!.isNotBlank()) {
+        if (fp.isNotEmpty()) {
             utls = OutboundUTLSOptions().apply {
                 enabled = true
                 fingerprint = fp
@@ -674,7 +759,16 @@ fun buildSingBoxOutboundStandardV2RayBean(bean: StandardV2RayBean): Outbound {
 
         is VMessBean -> {
             if (bean.isVLESS) {
-                if (bean.type == "xhttp" || bean.type == "splithttp") {
+                val isXHTTP = bean.type == "xhttp" || bean.type == "splithttp"
+                val vlessEncryption = normalizeVlessEncryption(bean.vlessEncryption)
+                if (vlessEncryption.isNotEmpty() && !bean.vlessEncryptionTransportSupported()) {
+                    throw IllegalArgumentException(
+                        "VLESS Encryption 仅支持 TCP / XHTTP 传输，当前为 ${bean.type} " +
+                            "(VLESS Encryption requires TCP or XHTTP transport)"
+                    )
+                }
+                // sing-box VLESS has no VLESS Encryption; the Mihomo-backed bridge does.
+                if (isXHTTP || vlessEncryption.isNotEmpty()) {
                     return Outbound_VLESSXHTTPOptions().apply {
                         type = "vless_xhttp"
                         server = bean.serverAddress
@@ -683,6 +777,9 @@ fun buildSingBoxOutboundStandardV2RayBean(bean: StandardV2RayBean): Outbound {
                         if (bean.encryption!!.isNotBlank() && bean.encryption != "auto") {
                             flow = bean.encryption
                         }
+                        if (vlessEncryption.isNotEmpty()) {
+                            encryption = vlessEncryption
+                        }
                         when (bean.packetEncoding) {
                             0 -> packet_encoding = ""
                             1 -> packet_encoding = "packetaddr"
@@ -690,21 +787,22 @@ fun buildSingBoxOutboundStandardV2RayBean(bean: StandardV2RayBean): Outbound {
                         }
                         tls = bean.security == "tls"
                         server_name = bean.sni
-                        var fp = bean.utlsFingerprint?.trim()
+                        val rawFp = bean.utlsFingerprint?.trim().orEmpty()
                         if (!bean.realityPubKey.isNullOrBlank()) {
                             reality_public_key = bean.realityPubKey
                             reality_short_id = bean.realityShortId
-                            if (fp.isNullOrBlank()) fp = "chrome"
                         }
-                        if (!fp.isNullOrBlank()) {
-                            val isCertSha256Hex = fp.length == 64 && fp.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
-                            if (isCertSha256Hex) {
-                                fingerprint = fp
-                                if (!bean.realityPubKey.isNullOrBlank()) {
-                                    client_fingerprint = "chrome"
-                                }
-                            } else {
-                                client_fingerprint = fp
+                        if (isCertSha256Fingerprint(rawFp)) {
+                            fingerprint = rawFp
+                            if (!bean.realityPubKey.isNullOrBlank()) {
+                                client_fingerprint = "chrome"
+                            }
+                        } else {
+                            val normalizedFp = normalizeUtlsFingerprint(rawFp)
+                            if (normalizedFp.isNotEmpty()) {
+                                client_fingerprint = normalizedFp
+                            } else if (!bean.realityPubKey.isNullOrBlank()) {
+                                client_fingerprint = "chrome"
                             }
                         }
                         if (!bean.alpn.isNullOrBlank()) {
@@ -720,13 +818,17 @@ fun buildSingBoxOutboundStandardV2RayBean(bean: StandardV2RayBean): Outbound {
                             }
                         }
                         skip_cert_verify = bean.allowInsecure == true || DataStore.globalAllowInsecure
-                        xhttp_path = bean.path
-                        xhttp_host = bean.host
-                        if (!bean.xhttpMode.isNullOrBlank()) {
-                            xhttp_mode = bean.xhttpMode
-                        }
-                        if (!bean.xhttpExtra.isNullOrBlank()) {
-                            xhttp_extra = bean.xhttpExtra
+                        if (isXHTTP) {
+                            xhttp_path = bean.path
+                            xhttp_host = bean.host
+                            if (!bean.xhttpMode.isNullOrBlank()) {
+                                xhttp_mode = bean.xhttpMode
+                            }
+                            if (!bean.xhttpExtra.isNullOrBlank()) {
+                                xhttp_extra = bean.xhttpExtra
+                            }
+                        } else {
+                            network = "tcp"
                         }
                         udp = true
                     }

@@ -9,6 +9,13 @@ type VlessXHTTPOutboundOptions struct {
 	Flow           string `json:"flow,omitempty"`
 	PacketEncoding string `json:"packet_encoding,omitempty"`
 
+	// Encryption carries the VLESS Encryption client string
+	// (e.g. "mlkem768x25519plus.native.0rtt.<key>"); empty or "none" disables it.
+	Encryption string `json:"encryption,omitempty"`
+	// Network selects the Mihomo VLESS transport: "xhttp" (default) or "tcp".
+	// "tcp" exists so VLESS Encryption nodes on raw TCP can use this bridge.
+	Network string `json:"network,omitempty"`
+
 	// TLS & REALITY
 	TLS                  bool     `json:"tls,omitempty"`
 	ServerName           string   `json:"server_name,omitempty"`

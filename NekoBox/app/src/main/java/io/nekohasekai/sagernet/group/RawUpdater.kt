@@ -16,6 +16,7 @@ import io.nekohasekai.sagernet.fmt.tuic.TuicBean
 import io.nekohasekai.sagernet.fmt.v2ray.StandardV2RayBean
 import io.nekohasekai.sagernet.fmt.v2ray.VMessBean
 import io.nekohasekai.sagernet.fmt.v2ray.isTLS
+import io.nekohasekai.sagernet.fmt.v2ray.normalizeVlessEncryption
 import io.nekohasekai.sagernet.fmt.v2ray.setTLS
 import io.nekohasekai.sagernet.fmt.wireguard.WireGuardBean
 import io.nekohasekai.sagernet.ktx.*
@@ -708,7 +709,8 @@ object RawUpdater : GroupUpdater() {
                                     else -> error("impossible")
                                 }
 
-                                bean.serverAddress = proxy.optStr("server") ?: return@runCatching
+                                bean.serverAddress = proxy.optStr("server")?.trim()?.removeSurrounding("[", "]")
+                                    ?.takeIf { it.isNotEmpty() } ?: return@runCatching
                                 bean.serverPort = proxy.optInt("port") ?: return@runCatching
 
                                 // Pass 1: parse core scalar options before transport/reality sub-maps
@@ -728,6 +730,10 @@ object RawUpdater : GroupUpdater() {
 
                                         "cipher" -> if (bean is VMessBean && !bean.isVLESS) bean.encryption =
                                             rawVal?.toString()
+
+                                        "encryption" -> if (bean is VMessBean && bean.isVLESS) {
+                                            bean.vlessEncryption = normalizeVlessEncryption(rawVal?.toString())
+                                        }
 
                                         "flow" -> if (bean is VMessBean && bean.isVLESS) {
                                             rawVal?.toString()?.let {
@@ -761,8 +767,8 @@ object RawUpdater : GroupUpdater() {
                                         "skip-cert-verify" -> bean.allowInsecure =
                                             proxy.optBool("skip-cert-verify")
 
-                                        "client-fingerprint" -> rawVal?.toString()?.let {
-                                            bean.utlsFingerprint = it
+                                        "client-fingerprint" -> rawVal?.toString()?.trim()?.let { fp ->
+                                            bean.utlsFingerprint = if (fp.equals("none", ignoreCase = true)) "" else fp
                                         }
 
                                         "network" -> {
@@ -862,7 +868,7 @@ object RawUpdater : GroupUpdater() {
                                 (proxy["h2-opts"] as? Map<*, *>)?.also { h2 ->
                                     for ((hk, hv) in h2) {
                                         when (hk?.toString()) {
-                                            "host" -> bean.host = (hv as? List<*>)?.mapNotNull { it?.toString() }?.joinToString("\n")
+                                            "host" -> bean.host = (hv as? List<*>)?.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }?.joinToString(",")
                                                 ?: hv?.toString()
 
                                             "path" -> bean.path = hv?.toString()
@@ -873,14 +879,15 @@ object RawUpdater : GroupUpdater() {
                                 (proxy["http-opts"] as? Map<*, *>)?.also { http ->
                                     for ((hk, hv) in http) {
                                         when (hk?.toString()) {
-                                            "path" -> bean.path = (hv as? List<*>)?.mapNotNull { it?.toString() }?.joinToString("\n")
+                                            "method" -> bean.httpMethod = hv?.toString()
+                                            "path" -> bean.path = (hv as? List<*>)?.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }?.firstOrNull()
                                                 ?: hv?.toString()
 
                                             "headers" -> {
                                                 (hv as? Map<*, *>)?.forEach { (key, value) ->
                                                     if (key?.toString()?.lowercase() == "host") {
                                                         bean.host = when (value) {
-                                                            is List<*> -> value.mapNotNull { it?.toString() }.joinToString("\n")
+                                                            is List<*> -> value.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }.joinToString(",")
                                                             else -> value?.toString()
                                                         }
                                                     }
@@ -913,6 +920,7 @@ object RawUpdater : GroupUpdater() {
                                         "userkey", "user-key" -> bean.userkey = rawVal.toString()
                                         "version" -> bean.version = rawVal.toString().toIntOrNull() ?: 4
                                         "mode" -> bean.mode = rawVal.toString().trim().lowercase()
+                                        "reuse" -> bean.reuse = proxy.optBool(rawKey.toString())
                                         "obfs-opts" -> {
                                             (rawVal as? Map<*, *>)?.let { obfs ->
                                                 bean.obfsMode = obfs["mode"]?.toString()?.trim()?.lowercase() ?: "none"
@@ -942,12 +950,16 @@ object RawUpdater : GroupUpdater() {
                                         "transport" -> bean.protocol = rawVal.toString().trim().uppercase()
                                         "username" -> bean.username = rawVal.toString()
                                         "password" -> bean.password = rawVal.toString()
-                                        "mtu" -> bean.mtu = rawVal.toString().toIntOrNull() ?: 1400
-                                        "multiplexing" -> bean.multiplexing = rawVal.toString().trim().uppercase()
-                                        "handshake-mode" -> bean.handshakeMode = rawVal.toString().trim().uppercase()
+                                        "mtu" -> bean.mtu = (rawVal.toString().toIntOrNull() ?: 1400).coerceIn(1280, 1500)
+                                        "multiplexing" -> bean.multiplexing =
+                                            io.nekohasekai.sagernet.fmt.mieru.normalizeMieruMultiplexing(rawVal.toString())
+                                        "handshake-mode" -> bean.handshakeMode =
+                                            io.nekohasekai.sagernet.fmt.mieru.normalizeMieruHandshakeMode(rawVal.toString())
+                                        "traffic-pattern" -> bean.trafficPattern = rawVal.toString().trim()
                                     }
                                 }
                                 if (bean.serverAddress.isNullOrBlank()) return@runCatching
+                                if (bean.username.isNullOrBlank() || bean.password.isNullOrBlank()) return@runCatching
                                 if ((bean.serverPort ?: 0) <= 0 && bean.portRange.isNullOrBlank()) return@runCatching
                                 proxies.add(bean)
                             }
@@ -1246,14 +1258,21 @@ object RawUpdater : GroupUpdater() {
                 proxies.forEach {
                     it.initializeDefaultValues()
                     if (it is StandardV2RayBean) {
-                        // 1. SNI
-                        if (it.isTLS() && it.sni.isNullOrBlank() && !it.host.isNullOrBlank() && !it.host!!.isIpAddress()) {
-                            it.sni = it.host
+                        // 1. SNI: only take the first host if multi-host list was imported.
+                        if (it.isTLS() && it.sni.isNullOrBlank() && !it.host.isNullOrBlank()) {
+                            val firstHost = it.host!!.substringBefore(',').substringBefore('\n').trim()
+                            if (firstHost.isNotEmpty() && !firstHost.isIpAddress()) {
+                                it.sni = firstHost
+                            }
                         }
                         // 2. globalClientFingerprint
                         if (!it.realityPubKey.isNullOrBlank() && it.utlsFingerprint.isNullOrBlank()) {
-                            it.utlsFingerprint = globalClientFingerprint
-                            if (it.utlsFingerprint.isNullOrBlank()) it.utlsFingerprint = "chrome"
+                            val globalFp = globalClientFingerprint.trim()
+                            it.utlsFingerprint = if (globalFp.isEmpty() || globalFp.equals("none", ignoreCase = true)) {
+                                "chrome"
+                            } else {
+                                globalFp
+                            }
                         }
                     }
                 }
@@ -1294,6 +1313,7 @@ object RawUpdater : GroupUpdater() {
         val trimmedLower = trimmed.lowercase()
         val isExplicitPlainText = trimmedLower.startsWith("snell://") ||
                 trimmedLower.startsWith("mieru://") ||
+                trimmedLower.startsWith("mierus://") ||
                 trimmedLower.startsWith("vmess://") ||
                 trimmedLower.startsWith("vless://") ||
                 trimmedLower.startsWith("ss://") ||

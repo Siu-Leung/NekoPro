@@ -13,6 +13,16 @@ HTTPS_PORT = 18443
 
 
 class HealthHandler(http.server.BaseHTTPRequestHandler):
+    latency_probe = threading.Event()
+
+    def do_HEAD(self):
+        if self.path == "/download":
+            self.send_response(200)
+            self.end_headers()
+            self.latency_probe.set()
+        else:
+            self.send_error(404)
+
     def do_GET(self):
         if self.path == "/check":
             self.send_response(204)
@@ -22,7 +32,11 @@ class HealthHandler(http.server.BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            self.wfile.write(data)
+            self.wfile.write(data[:65536])
+            self.wfile.flush()
+            # Keep a real transfer open until the app's concurrent request reaches us.
+            self.latency_probe.wait(timeout=4)
+            self.wfile.write(data[65536:])
             print("served test download", flush=True)
         else:
             self.send_error(404)
