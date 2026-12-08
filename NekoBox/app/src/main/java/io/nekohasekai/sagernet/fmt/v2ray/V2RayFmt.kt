@@ -39,6 +39,16 @@ fun StandardV2RayBean.setTLS(boolean: Boolean) {
     security = if (boolean) "tls" else ""
 }
 
+/** Returns the VLESS Encryption client string, or "" when the link/YAML says none. */
+internal fun normalizeVlessEncryption(value: String?): String {
+    val trimmed = value?.trim().orEmpty()
+    return if (trimmed.equals("none", ignoreCase = true)) "" else trimmed
+}
+
+/** Transports the Mihomo bridge can run VLESS Encryption over. */
+internal fun StandardV2RayBean.vlessEncryptionTransportSupported(): Boolean =
+    type == "tcp" || type == "xhttp" || type == "splithttp"
+
 fun parseV2Ray(link: String): StandardV2RayBean {
     // Legacy v2rayN and Kitsunebi formats encode VMess. VLESS uses the standard URI.
     if (link.startsWith("vmess://")) {
@@ -166,8 +176,8 @@ fun StandardV2RayBean.parseDuckSoft(url: HttpUrl) {
     when (security) {
         "tls", "reality" -> {
             security = "tls"
-            url.queryParameter("allowInsecure")?.let {
-                allowInsecure = it == "1" || it == "true"
+            (url.queryParameter("allowInsecure") ?: url.queryParameter("insecure"))?.let {
+                allowInsecure = it == "1" || it.equals("true", ignoreCase = true)
             }
             url.queryParameter("sni")?.let {
                 sni = it
@@ -253,6 +263,10 @@ fun StandardV2RayBean.parseDuckSoft(url: HttpUrl) {
         url.queryParameter("encryption")?.let {
             encryption = it
         }
+    }
+
+    if (isVLESS) {
+        vlessEncryption = normalizeVlessEncryption(url.queryParameter("encryption"))
     }
 
     url.queryParameter("packetEncoding")?.let {
@@ -466,7 +480,7 @@ fun StandardV2RayBean.toUriVMessVLESSTrojan(isTrojan: Boolean): String {
         .addQueryParameter("type", normalizedType)
 
     if (isVLESS) {
-        builder.addQueryParameter("encryption", "none")
+        builder.addQueryParameter("encryption", vlessEncryption?.trim()?.takeIf { it.isNotEmpty() } ?: "none")
         if (encryption != "auto") builder.addQueryParameter("flow", encryption)
     }
 
@@ -683,7 +697,16 @@ fun buildSingBoxOutboundStandardV2RayBean(bean: StandardV2RayBean): Outbound {
 
         is VMessBean -> {
             if (bean.isVLESS) {
-                if (bean.type == "xhttp" || bean.type == "splithttp") {
+                val isXHTTP = bean.type == "xhttp" || bean.type == "splithttp"
+                val vlessEncryption = normalizeVlessEncryption(bean.vlessEncryption)
+                if (vlessEncryption.isNotEmpty() && !bean.vlessEncryptionTransportSupported()) {
+                    throw IllegalArgumentException(
+                        "VLESS Encryption 仅支持 TCP / XHTTP 传输，当前为 ${bean.type} " +
+                            "(VLESS Encryption requires TCP or XHTTP transport)"
+                    )
+                }
+                // sing-box VLESS has no VLESS Encryption; the Mihomo-backed bridge does.
+                if (isXHTTP || vlessEncryption.isNotEmpty()) {
                     return Outbound_VLESSXHTTPOptions().apply {
                         type = "vless_xhttp"
                         server = bean.serverAddress
@@ -691,6 +714,9 @@ fun buildSingBoxOutboundStandardV2RayBean(bean: StandardV2RayBean): Outbound {
                         uuid = bean.uuid
                         if (bean.encryption!!.isNotBlank() && bean.encryption != "auto") {
                             flow = bean.encryption
+                        }
+                        if (vlessEncryption.isNotEmpty()) {
+                            encryption = vlessEncryption
                         }
                         when (bean.packetEncoding) {
                             0 -> packet_encoding = ""
@@ -729,13 +755,17 @@ fun buildSingBoxOutboundStandardV2RayBean(bean: StandardV2RayBean): Outbound {
                             }
                         }
                         skip_cert_verify = bean.allowInsecure == true || DataStore.globalAllowInsecure
-                        xhttp_path = bean.path
-                        xhttp_host = bean.host
-                        if (!bean.xhttpMode.isNullOrBlank()) {
-                            xhttp_mode = bean.xhttpMode
-                        }
-                        if (!bean.xhttpExtra.isNullOrBlank()) {
-                            xhttp_extra = bean.xhttpExtra
+                        if (isXHTTP) {
+                            xhttp_path = bean.path
+                            xhttp_host = bean.host
+                            if (!bean.xhttpMode.isNullOrBlank()) {
+                                xhttp_mode = bean.xhttpMode
+                            }
+                            if (!bean.xhttpExtra.isNullOrBlank()) {
+                                xhttp_extra = bean.xhttpExtra
+                            }
+                        } else {
+                            network = "tcp"
                         }
                         udp = true
                     }

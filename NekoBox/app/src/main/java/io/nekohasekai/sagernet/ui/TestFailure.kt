@@ -59,7 +59,8 @@ internal fun ProxyEntity.diagnosticProtocol(): String? = when (val bean = requir
             "quic" -> "QUIC"
             else -> null
         }
-        listOfNotNull(if (bean.isVLESS) "VLESS" else "VMess", transport).joinToString(" / ")
+        val encryption = if (bean.isVLESS && !bean.vlessEncryption.isNullOrBlank()) "Encryption" else null
+        listOfNotNull(if (bean.isVLESS) "VLESS" else "VMess", transport, encryption).joinToString(" / ")
     }
     else -> null
 }

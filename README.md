@@ -53,6 +53,7 @@ NekoPro 是一个独立维护、面向 Android 的个人代理客户端开源派
 - 单节点测速可显示下载和上传期间的 HTTP 响应延迟。测试完成后点「网络质量」查看。
 - 仪表板可挑选活动连接，将目标域名或 IP 和端口带入规则编辑器，保存前可以修改。
 - JSON 编辑器保存前检查语法并指出行列。引用本 JSON 未声明的出站时，先提示检查。
+- 支持 VLESS Encryption（`encryption=mlkem768x25519plus…`，TCP / XHTTP 传输，经内置 Mihomo 桥接），链接与 Clash YAML 导入、导出保留该字段；其他传输会明确报错，不再静默丢弃加密参数。VLESS 链接兼容 `insecure=1`。（#17）
 
 ## 主要改动
 

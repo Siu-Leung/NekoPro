@@ -16,6 +16,7 @@ import io.nekohasekai.sagernet.fmt.tuic.TuicBean
 import io.nekohasekai.sagernet.fmt.v2ray.StandardV2RayBean
 import io.nekohasekai.sagernet.fmt.v2ray.VMessBean
 import io.nekohasekai.sagernet.fmt.v2ray.isTLS
+import io.nekohasekai.sagernet.fmt.v2ray.normalizeVlessEncryption
 import io.nekohasekai.sagernet.fmt.v2ray.setTLS
 import io.nekohasekai.sagernet.fmt.wireguard.WireGuardBean
 import io.nekohasekai.sagernet.ktx.*
@@ -728,6 +729,10 @@ object RawUpdater : GroupUpdater() {
 
                                         "cipher" -> if (bean is VMessBean && !bean.isVLESS) bean.encryption =
                                             rawVal?.toString()
+
+                                        "encryption" -> if (bean is VMessBean && bean.isVLESS) {
+                                            bean.vlessEncryption = normalizeVlessEncryption(rawVal?.toString())
+                                        }
 
                                         "flow" -> if (bean is VMessBean && bean.isVLESS) {
                                             rawVal?.toString()?.let {

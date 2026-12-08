@@ -57,6 +57,19 @@ func parseFingerprint(fp, clientFP string) (certFingerprint string, browserFinge
 	return
 }
 
+// resolveNetwork maps the configured transport to Mihomo's VLESS network.
+// Only xhttp and raw tcp are configured by this bridge.
+func resolveNetwork(network string) (string, error) {
+	switch n := strings.ToLower(strings.TrimSpace(network)); n {
+	case "", "xhttp", "splithttp":
+		return "xhttp", nil
+	case "tcp", "raw":
+		return "tcp", nil
+	default:
+		return "", fmt.Errorf("vless_xhttp: unsupported network %q (supported: xhttp, tcp)", network)
+	}
+}
+
 func applyXHTTPExtra(opts *outbound.XHTTPOptions, rawExtra string) error {
 	rawExtra = strings.TrimSpace(rawExtra)
 	if rawExtra == "" {
@@ -149,6 +162,11 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		browserFP = "chrome"
 	}
 
+	network, err := resolveNetwork(options.Network)
+	if err != nil {
+		return nil, err
+	}
+
 	vlessOption := &outbound.VlessOption{
 		BasicOption: outbound.BasicOption{
 			IPVersion:      mihomo_adapter.MapDomainStrategy(options.DialerOptions),
@@ -164,19 +182,14 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		TLS:               options.TLS || options.RealityPublicKey != "",
 		ALPN:              options.ALPN,
 		UDP:               options.UDP,
-		Network:           "xhttp",
+		Network:           network,
 		PacketEncoding:    options.PacketEncoding,
+		Encryption:        strings.TrimSpace(options.Encryption),
 		ServerName:        options.ServerName,
 		Fingerprint:       certFP,
 		Certificate:       strings.TrimSpace(options.Certificate),
 		ClientFingerprint: browserFP,
 		SkipCertVerify:    options.SkipCertVerify,
-		XHTTPOpts: outbound.XHTTPOptions{
-			Path:    options.XHTTPPath,
-			Host:    options.XHTTPHost,
-			Mode:    options.XHTTPMode,
-			Headers: options.XHTTPHeaders,
-		},
 	}
 	if options.ECHEnabled {
 		vlessOption.ECHOpts = outbound.ECHOptions{
@@ -191,15 +204,23 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 			ShortID:   strings.TrimSpace(options.RealityShortID),
 		}
 	}
-	if options.XHTTPReuse {
-		vlessOption.XHTTPOpts.ReuseSettings = &outbound.XHTTPReuseSettings{
-			MaxConnections: strconv.Itoa(options.XHTTPReuseMaxConns),
-			MaxConcurrency: "0",
-			CMaxReuseTimes: "0",
+	if network == "xhttp" {
+		vlessOption.XHTTPOpts = outbound.XHTTPOptions{
+			Path:    options.XHTTPPath,
+			Host:    options.XHTTPHost,
+			Mode:    options.XHTTPMode,
+			Headers: options.XHTTPHeaders,
 		}
-	}
-	if err := applyXHTTPExtra(&vlessOption.XHTTPOpts, options.XHTTPExtra); err != nil {
-		return nil, err
+		if options.XHTTPReuse {
+			vlessOption.XHTTPOpts.ReuseSettings = &outbound.XHTTPReuseSettings{
+				MaxConnections: strconv.Itoa(options.XHTTPReuseMaxConns),
+				MaxConcurrency: "0",
+				CMaxReuseTimes: "0",
+			}
+		}
+		if err := applyXHTTPExtra(&vlessOption.XHTTPOpts, options.XHTTPExtra); err != nil {
+			return nil, err
+		}
 	}
 
 	release := mihomo_adapter.InstallProtectHook(ctx)
