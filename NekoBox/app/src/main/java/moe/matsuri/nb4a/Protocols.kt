@@ -53,18 +53,36 @@ object Protocols {
 
     // Test
 
-    private val SENSITIVE_URL_REGEX = Regex("""(?i)\b((?:https?|h3|tls|quic)(?:\+local)?)://[^\s"'<>]+""")
+    private val SENSITIVE_URL_REGEX = Regex(
+        """(?i)\b((?:https?|h3|tls|quic)(?:\+local)?|vless|vmess|trojan(?:-go)?|ssr?|hy2|hysteria2?|tuic|mierus?|snell|anytls|juicity|naive\+(?:https|quic)|masque|wg|wireguard|socks(?:4a?|5)?|brook|sn|clash)://[^\s"'<>]+"""
+    )
+    private val BEARER_TOKEN_REGEX = Regex("""(?i)\b(Authorization\s*:\s*Bearer\s+)[^\s"',;]+""")
+    private val QUERY_SECRET_REGEX = Regex("""(?i)([?&](?:token|secret)=)[^&\s"'#]+""")
+    private val JSON_SECRET_REGEX = Regex("""(?i)("secret"\s*:\s*")([^"]*)(")""")
 
     /**
-     * Strips credentials, paths, and queries from URLs inside runtime error messages
-     * so single-endpoint private DoH/DoH3 URLs are never echoed into user-facing dialogs.
+     * Strips credentials, paths, queries, and Bearer/API tokens from URLs inside runtime error
+     * messages and exported logs so private DoH endpoints, proxy links, and Clash API secrets
+     * are never leaked.
      */
     fun sanitizeErrorMessage(msg: String): String {
-        return SENSITIVE_URL_REGEX.replace(msg) { match ->
+        var result = SENSITIVE_URL_REGEX.replace(msg) { match ->
             val scheme = match.groupValues[1]
             "$scheme://[REDACTED]"
         }
+        result = BEARER_TOKEN_REGEX.replace(result) { match ->
+            "${match.groupValues[1]}[REDACTED]"
+        }
+        result = QUERY_SECRET_REGEX.replace(result) { match ->
+            "${match.groupValues[1]}[REDACTED]"
+        }
+        result = JSON_SECRET_REGEX.replace(result) { match ->
+            "${match.groupValues[1]}[REDACTED]${match.groupValues[3]}"
+        }
+        return result
     }
+
+    fun sanitizeLogText(raw: String): String = sanitizeErrorMessage(raw)
 
     fun genFriendlyMsg(msg: String): String {
         val msgL = msg.lowercase()

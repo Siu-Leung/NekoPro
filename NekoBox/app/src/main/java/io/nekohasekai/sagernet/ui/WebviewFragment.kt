@@ -1,6 +1,7 @@
 package io.nekohasekai.sagernet.ui
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
@@ -13,8 +14,11 @@ import android.view.View
 import android.webkit.*
 import android.widget.EditText
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.widget.Toolbar
+import androidx.core.view.ViewCompat
 import androidx.core.view.isVisible
+import io.nekohasekai.sagernet.widget.ListListener
 import androidx.lifecycle.lifecycleScope
 import androidx.webkit.ScriptHandler
 import androidx.webkit.WebViewCompat
@@ -27,7 +31,9 @@ import io.nekohasekai.sagernet.bg.BaseService
 import io.nekohasekai.sagernet.bg.ReloadReason
 import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.databinding.LayoutWebviewBinding
+import io.nekohasekai.sagernet.fmt.customHttpsOriginOrNull
 import io.nekohasekai.sagernet.ktx.Logs
+import io.nekohasekai.sagernet.ktx.snackbar
 import io.nekohasekai.sagernet.security.ClashApiSecret
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -208,21 +214,22 @@ internal fun resolveLocalPanelTargetUrl(
 
 /**
  * Extracts `WebViewCompat.addDocumentStartJavaScript` origin rules (`scheme://host[:port]`)
- * covering the local Clash controller plus any explicitly configured `https://` custom panel.
+ * strictly restricted to the built-in local loopback Clash controller origins.
+ * Never auto-injects `ClashApiSecret` into external `https://` third-party `localStorage`.
  */
-internal fun buildDocumentStartOriginRules(configuredUrl: String): Set<String> = buildSet {
-    add(LOCAL_DASHBOARD_BASE_URL)
-    add(LOCAL_DASHBOARD_ALT_BASE_URL)
-    val trimmed = configuredUrl.trim()
-    if (!isLocalDashboardUrl(trimmed) && isAllowedDashboardUrl(trimmed)) {
-        val parsed = runCatching { URI(trimmed) }.getOrNull()
-        val host = parsed?.host?.lowercase(Locale.ROOT)
-        if (parsed != null && !host.isNullOrBlank()) {
-            val portSuffix = if (parsed.port > 0) ":${parsed.port}" else ""
-            add("https://$host$portSuffix")
-        }
-    }
-}
+internal fun buildDocumentStartOriginRules(
+    @Suppress("UNUSED_PARAMETER") configuredUrl: String = LOCAL_DASHBOARD_BASE_URL,
+): Set<String> = setOf(
+    LOCAL_DASHBOARD_BASE_URL,
+    LOCAL_DASHBOARD_ALT_BASE_URL,
+)
+
+/**
+ * Verifies that an active WebView page URL belongs strictly to the local loopback Clash UI
+ * without remote-hijack bootstrap query parameters before injecting `ClashApiSecret`.
+ */
+internal fun isTrustedActivePageUrl(pageUrl: String): Boolean =
+    isSameLocalDashboardOrigin(pageUrl) && !hasDisallowedLocalBootstrapParams(pageUrl)
 
 /**
  * Detects public hosted Clash WebUI demo URLs configured as a workaround in earlier versions so
@@ -513,7 +520,7 @@ internal fun buildLocalSecretSyncScript(
             } catch (_) {}
 
             // 4. Transparent loopback 127.0.0.1:9090 auth wrapper for fetch / XHR / WebSocket
-            window.__nekoLoopbackAuthSecret__ = secret;
+            // Keep `secret` strictly inside this IIFE closure; never expose it on `window`.
             if (!window.__nekoLoopbackAuthPatched__) {
                 window.__nekoLoopbackAuthPatched__ = true;
                 if (typeof window.fetch === 'function') {
@@ -521,13 +528,12 @@ internal fun buildLocalSecretSyncScript(
                     window.fetch = function(input, init) {
                         try {
                             if (isLoopbackControllerTarget(input)) {
-                                const activeSecret = window.__nekoLoopbackAuthSecret__;
-                                if (activeSecret) {
+                                if (secret) {
                                     const headers = new Headers(
                                         (init && init.headers) ||
                                         (typeof Request !== 'undefined' && input instanceof Request ? input.headers : undefined)
                                     );
-                                    headers.set('Authorization', 'Bearer ' + activeSecret);
+                                    headers.set('Authorization', 'Bearer ' + secret);
                                     return nativeFetch(input, Object.assign({}, init || {}, { headers: headers }));
                                 }
                             } else if (isLoopbackControllerTarget(window.location.href)) {
@@ -562,8 +568,8 @@ internal fun buildLocalSecretSyncScript(
                     };
                     window.XMLHttpRequest.prototype.send = function() {
                         try {
-                            if (this.__nekoIsLoopback && window.__nekoLoopbackAuthSecret__) {
-                                this.setRequestHeader('Authorization', 'Bearer ' + window.__nekoLoopbackAuthSecret__);
+                            if (this.__nekoIsLoopback && secret) {
+                                this.setRequestHeader('Authorization', 'Bearer ' + secret);
                             }
                         } catch (_) {}
                         return origSend.apply(this, arguments);
@@ -574,10 +580,10 @@ internal fun buildLocalSecretSyncScript(
                     window.WebSocket = new Proxy(NativeWebSocket, {
                         construct(Target, args, newTarget) {
                             try {
-                                if (args.length > 0 && isLoopbackControllerTarget(args[0]) && window.__nekoLoopbackAuthSecret__) {
+                                if (args.length > 0 && isLoopbackControllerTarget(args[0]) && secret) {
                                     const wsUrl = new URL(String(args[0]), window.location.href);
-                                    if (wsUrl.searchParams.get('token') !== window.__nekoLoopbackAuthSecret__) {
-                                        wsUrl.searchParams.set('token', window.__nekoLoopbackAuthSecret__);
+                                    if (wsUrl.searchParams.get('token') !== secret) {
+                                        wsUrl.searchParams.set('token', secret);
                                         const patchedArgs = [wsUrl.toString()].concat(Array.prototype.slice.call(args, 1));
                                         return Reflect.construct(Target, patchedArgs, newTarget);
                                     }
@@ -683,6 +689,25 @@ internal fun probeLocalControllerAuth(
     }
 }.getOrDefault(ControllerAuthState.UNREACHABLE)
 
+internal suspend fun awaitControllerReady(
+    maxAttempts: Int = CONTROLLER_STARTUP_MAX_ATTEMPTS,
+    stepDelayMs: Long = CONTROLLER_STARTUP_POLL_STEP_MS,
+    refreshSecret: suspend () -> String,
+    probeAuth: suspend (String) -> ControllerAuthState,
+): Pair<String, ControllerAuthState> {
+    var latestSecret = ""
+    var latestState = ControllerAuthState.UNREACHABLE
+    for (attempt in 0 until maxAttempts) {
+        delay(stepDelayMs)
+        latestSecret = refreshSecret()
+        latestState = probeAuth(latestSecret)
+        if (latestState == ControllerAuthState.READY) {
+            break
+        }
+    }
+    return latestSecret to latestState
+}
+
 /**
  * Embedded Clash API dashboard fragment (built-in MetaCubeXD / Yacd + optional custom HTTPS panel)
  * featuring 3-layer zero-password authentication:
@@ -697,6 +722,14 @@ class WebviewFragment : ToolbarFragment(R.layout.layout_webview), Toolbar.OnMenu
     private var viewBinding: LayoutWebviewBinding? = null
     private var loadJob: Job? = null
     private var documentStartScriptHandler: ScriptHandler? = null
+
+    private val connectionRuleLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK && isAdded) {
+            handleConnectionRuleSaved()
+        }
+    }
 
     @Volatile
     private var cachedSecret: String? = null
@@ -812,16 +845,18 @@ class WebviewFragment : ToolbarFragment(R.layout.layout_webview), Toolbar.OnMenu
     }
 
     /**
-     * Registers `DOCUMENT_START_SCRIPT` scoped strictly to local loopback and any user-configured
-     * `https://` dashboard origin so `localStorage` and loopback `fetch`/`WebSocket` wrappers run
-     * before the SPA's ES modules execute.
+     * Registers `DOCUMENT_START_SCRIPT` scoped strictly to local loopback controller origins so
+     * `localStorage` and loopback `fetch`/`WebSocket` wrappers run before the SPA's ES modules
+     * execute while never exposing `ClashApiSecret` to external `https://` third-party origins.
      */
     private fun installDocumentStartScript(configuredUrl: String, secret: String) {
         if (!::mWebView.isInitialized) return
         runCatching {
             documentStartScriptHandler?.remove()
             documentStartScriptHandler = null
-            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) &&
+                isLocalDashboardUrl(configuredUrl)
+            ) {
                 val origins = buildDocumentStartOriginRules(configuredUrl)
                 val script = buildLocalSecretSyncScript(secret, isPostFinishFallback = false)
                 documentStartScriptHandler = WebViewCompat.addDocumentStartJavaScript(
@@ -878,16 +913,20 @@ class WebviewFragment : ToolbarFragment(R.layout.layout_webview), Toolbar.OnMenu
                 isPollingControllerReload = true
                 try {
                     SagerNet.reloadService(ReloadReason.ClashApiChanged)
-                    repeat(CONTROLLER_STARTUP_MAX_ATTEMPTS) {
-                        delay(CONTROLLER_STARTUP_POLL_STEP_MS)
-                        secret = withContext(Dispatchers.IO) {
-                            ClashApiSecret.refresh().also { cachedSecret = it }
-                        }
-                        authState = withContext(Dispatchers.IO) { probeLocalControllerAuth(secret) }
-                        if (authState == ControllerAuthState.READY) {
-                            return@repeat
-                        }
+                    val (polledSecret, polledState) = awaitControllerReady(
+                        refreshSecret = {
+                            withContext(Dispatchers.IO) {
+                                ClashApiSecret.refresh().also { cachedSecret = it }
+                            }
+                        },
+                        probeAuth = { candidate ->
+                            withContext(Dispatchers.IO) { probeLocalControllerAuth(candidate) }
+                        },
+                    )
+                    if (polledSecret.isNotEmpty()) {
+                        secret = polledSecret
                     }
+                    authState = polledState
                 } finally {
                     lastControllerLoadDispatchedAtMs = SystemClock.elapsedRealtime()
                     isPollingControllerReload = false
@@ -919,18 +958,6 @@ class WebviewFragment : ToolbarFragment(R.layout.layout_webview), Toolbar.OnMenu
                 mWebView.loadUrl(buildDashboardUrl(effectiveUrl, secret, DataStore.dashboardPanel))
             }
         }
-    }
-
-    private fun isTrustedActivePageUrl(pageUrl: String): Boolean {
-        if (isSameLocalDashboardOrigin(pageUrl)) {
-            return !hasDisallowedLocalBootstrapParams(pageUrl)
-        }
-        val parsed = runCatching { URI(pageUrl.trim()) }.getOrNull() ?: return false
-        val scheme = parsed.scheme?.lowercase(Locale.ROOT) ?: return false
-        val host = parsed.host?.lowercase(Locale.ROOT) ?: return false
-        if (scheme != "https") return false
-        val origin = "https://$host${if (parsed.port > 0) ":${parsed.port}" else ""}"
-        return origin in buildDocumentStartOriginRules(DataStore.yacdURL)
     }
 
     private fun syncSecretIntoActivePage(
@@ -965,6 +992,7 @@ class WebviewFragment : ToolbarFragment(R.layout.layout_webview), Toolbar.OnMenu
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
 
+        ViewCompat.setOnApplyWindowInsetsListener(view, ListListener)
         toolbar.setTitle(R.string.menu_dashboard)
         toolbar.inflateMenu(R.menu.yacd_menu)
         toolbar.setOnMenuItemClickListener(this)
@@ -1124,6 +1152,7 @@ class WebviewFragment : ToolbarFragment(R.layout.layout_webview), Toolbar.OnMenu
     }
 
     private fun switchBuiltInPanel(panelKey: String, panelDisplayName: String) {
+        val hadExternalCustomOrigin = customHttpsOriginOrNull(DataStore.yacdURL) != null
         DataStore.dashboardPanel = panelKey
         val targetUrl = localPanelBaseUrl(panelKey)
         DataStore.yacdURL = targetUrl
@@ -1135,8 +1164,28 @@ class WebviewFragment : ToolbarFragment(R.layout.layout_webview), Toolbar.OnMenu
             ).show()
         }
         // WHY: Both `/panel/metacubexd/` and `/panel/yacd/` are mounted simultaneously by
-        // `clashapi`, so switching panels never needs to restart `:bg` or tear down the VPN.
-        loadDashboardUrl(targetUrl, forceControllerReload = false)
+        // `clashapi`, so switching between built-in panels never needs to restart `:bg`;
+        // only reload if moving away from an external HTTPS origin so CORS/PNA tightens immediately.
+        loadDashboardUrl(targetUrl, forceControllerReload = hadExternalCustomOrigin)
+    }
+
+    private fun handleConnectionRuleSaved() {
+        val action = evaluatePostRuleSaveAction(
+            routeMode = DataStore.routeMode,
+            canStopService = DataStore.serviceState.canStop,
+        )
+        if (action.notifyRequiresRuleMode) {
+            Toast.makeText(
+                requireContext(),
+                R.string.connection_rule_requires_rule_mode,
+                Toast.LENGTH_LONG,
+            ).show()
+        }
+        if (action.promptServiceReload) {
+            snackbar(getString(R.string.need_reload)).setAction(R.string.apply) {
+                SagerNet.reloadService()
+            }.show()
+        }
     }
 
     private fun openConnectionRulePicker() {
@@ -1165,7 +1214,7 @@ class WebviewFragment : ToolbarFragment(R.layout.layout_webview), Toolbar.OnMenu
                 .setTitle(R.string.connection_rule_select)
                 .setItems(labels) { _, selected ->
                     val draft = drafts[selected]
-                    startActivity(Intent(requireContext(), RouteSettingsActivity::class.java).apply {
+                    connectionRuleLauncher.launch(Intent(requireContext(), RouteSettingsActivity::class.java).apply {
                         putExtra(RouteSettingsActivity.EXTRA_TARGET_HOST, draft.domain)
                         putExtra(RouteSettingsActivity.EXTRA_TARGET_IP, draft.ip)
                         putExtra(RouteSettingsActivity.EXTRA_TARGET_PORT, draft.port)
@@ -1196,7 +1245,7 @@ class WebviewFragment : ToolbarFragment(R.layout.layout_webview), Toolbar.OnMenu
                         ClashApiSecret.refresh().also { cachedSecret = it }
                     }
                     if (!isAdded) return@launch
-                    val copied = SagerNet.trySetPrimaryClip(secret)
+                    val copied = SagerNet.trySetPrimaryClip(secret, sensitive = true)
                     Toast.makeText(
                         requireContext(),
                         if (copied) R.string.dashboard_api_secret_copied else R.string.copy_failed,
@@ -1238,8 +1287,13 @@ class WebviewFragment : ToolbarFragment(R.layout.layout_webview), Toolbar.OnMenu
                                 Toast.LENGTH_SHORT,
                             ).show()
                         }
+                        val previousCustomOrigin = customHttpsOriginOrNull(DataStore.yacdURL)
+                        val nextCustomOrigin = customHttpsOriginOrNull(newUrl)
                         DataStore.yacdURL = newUrl
-                        loadDashboardUrl(newUrl)
+                        loadDashboardUrl(
+                            newUrl,
+                            forceControllerReload = previousCustomOrigin != nextCustomOrigin,
+                        )
                     }
                     .setNegativeButton(android.R.string.cancel, null)
                     .show()

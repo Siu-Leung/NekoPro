@@ -650,7 +650,7 @@ data class ProxyEntity(
 
         @Query(
             """UPDATE proxy_entities SET
-                speedTestMode = '',
+                speedTestMode = 'failed',
                 speedTestDownloadBitsPerSecond = 0,
                 speedTestUploadBitsPerSecond = 0,
                 status = CASE WHEN status = 1 THEN 1 ELSE 2 END,
@@ -660,6 +660,20 @@ data class ProxyEntity(
         fun updateSpeedTestFailure(
             proxyId: Long,
             error: String,
+        ): Int
+
+        @Query(
+            """UPDATE proxy_entities SET
+                status = :status,
+                ping = :ping,
+                error = :error
+                WHERE id = :proxyId"""
+        )
+        fun updateConnectivityTestResult(
+            proxyId: Long,
+            status: Int,
+            ping: Int,
+            error: String?,
         ): Int
 
         @Query(
@@ -690,6 +704,9 @@ data class ProxyEntity(
             rx: Long,
         ): Int
 
+        @Query("UPDATE proxy_entities SET tx = 0, rx = 0 WHERE groupId = :groupId")
+        fun clearTrafficByGroup(groupId: Long): Int
+
         @Query(
             """UPDATE proxy_entities SET
                 status = 0,
@@ -701,6 +718,9 @@ data class ProxyEntity(
                 WHERE groupId = :groupId"""
         )
         fun clearTestResults(groupId: Long): Int
+
+        @Query("SELECT * FROM proxy_entities WHERE type = 8")
+        fun getChains(): List<ProxyEntity>
 
         @Query("SELECT * FROM proxy_entities WHERE id = :proxyId")
         fun getById(proxyId: Long): ProxyEntity?
@@ -739,6 +759,12 @@ data class ProxyEntity(
         fun reset()
 
     }
+
+    fun hasFailedSpeedTest(): Boolean =
+        io.nekohasekai.sagernet.SpeedTestOutcome.isFailedSpeedTest(speedTestMode)
+
+    fun endpointFingerprint(): String =
+        moe.matsuri.nb4a.Protocols.Deduplication(requireBean(), displayType()).hash()
 
     override fun describeContents(): Int {
         return 0

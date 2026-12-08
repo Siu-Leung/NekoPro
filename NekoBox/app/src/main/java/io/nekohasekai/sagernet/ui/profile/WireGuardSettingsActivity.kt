@@ -30,11 +30,13 @@ class WireGuardSettingsActivity : ProfileSettingsActivity<WireGuardBean>() {
     private val persistentKeepalive = pbm.add(PreferenceBinding(Type.TextToInt, "persistentKeepalive"))
 
     override fun WireGuardBean.init() {
+        if ((mtu ?: 0) <= 0) mtu = 1420
         pbm.writeToCacheAll(this)
     }
 
     override fun WireGuardBean.serialize() {
         pbm.fromCacheAll(this)
+        if ((mtu ?: 0) <= 0) mtu = 1420
         persistentKeepalive = (persistentKeepalive ?: 0).coerceIn(0, 65535)
     }
 

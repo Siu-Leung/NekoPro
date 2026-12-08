@@ -428,9 +428,9 @@
     </string-array>
 
     <string-array name="rules_dat_provider">
-        <item>官方 (SagerNet 规则库)</item>
-        <item>Loyalsoldier / Sukka 推荐 (v2ray-rules-dat)</item>
-        <item>MetaCubeX (Mihomo 优化规则库)</item>
+        <item>Official (SagerNet rules)</item>
+        <item>Loyalsoldier / Sukka (v2ray-rules-dat)</item>
+        <item>MetaCubeX (Mihomo rules)</item>
         <item>Chocolate4U/Iran-sing-box-rules</item>
         <item>L11R/Antizapret-sing-box-geo</item>
     </string-array>
@@ -580,6 +580,7 @@
     <string-array name="masque_network_entries" translatable="false">
         <item>h3</item>
         <item>h2</item>
+        <item>h3-l4proxy</item>
     </string-array>
 
     <string-array name="tuic_udp_relay_mode_value">

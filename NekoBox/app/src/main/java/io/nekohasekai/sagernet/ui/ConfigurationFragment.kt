@@ -192,6 +192,7 @@ class ConfigurationFragment @JvmOverloads constructor(
         private const val OWNER_PROBE_TIMEOUT_MS = 8_000
         private const val EXIT_PROBE_TIMEOUT_MS = 10_000
         private const val AUTO_PROBE_FAILURE_COOLDOWN_MS = 5 * 60_000L
+        private const val MAX_AUTO_PROBE_FAILURE_CACHE_SIZE = 512
         private val autoProbeFailureAt = java.util.concurrent.ConcurrentHashMap<Long, Long>()
     }
 
@@ -498,7 +499,7 @@ class ConfigurationFragment @JvmOverloads constructor(
     }
 
     override fun onDestroy() {
-        cancelAllTests()
+        cancelOwnActiveTest()
         DataStore.profileCacheStore.unregisterChangeListener(this)
 
         if (::adapter.isInitialized) {
@@ -859,17 +860,26 @@ class ConfigurationFragment @JvmOverloads constructor(
 
             R.id.action_clear_traffic_statistics -> {
                 runOnDefaultDispatcher {
-                    val profiles = SagerDatabase.proxyDao.getByGroup(DataStore.currentGroupId())
-                    val toClear = mutableListOf<ProxyEntity>()
-                    if (profiles.isNotEmpty()) for (profile in profiles) {
-                        if (profile.tx != 0L || profile.rx != 0L) {
-                            profile.tx = 0
-                            profile.rx = 0
-                            toClear.add(profile)
+                    val groupId = DataStore.currentGroupId()
+                    runCatching {
+                        (activity as? MainActivity)?.connection?.service?.resetTrafficStats(groupId)
+                    }.onFailure { Logs.w(it) }
+                    SagerDatabase.proxyDao.clearTrafficByGroup(groupId)
+                    onMainDispatcher {
+                        if (!isAdded || !::adapter.isInitialized) return@onMainDispatcher
+                        adapter.groupFragments.values.forEach { fragment ->
+                            fragment.adapter?.apply {
+                                var changed = false
+                                configurationList.values.forEach { profile ->
+                                    if (profile.groupId == groupId && (profile.tx != 0L || profile.rx != 0L)) {
+                                        profile.tx = 0L
+                                        profile.rx = 0L
+                                        changed = true
+                                    }
+                                }
+                                if (changed) notifyDataSetChanged()
+                            }
                         }
-                    }
-                    if (toClear.isNotEmpty()) {
-                        ProfileManager.updateProfile(toClear)
                     }
                 }
             }
@@ -902,8 +912,14 @@ class ConfigurationFragment @JvmOverloads constructor(
             R.id.action_connection_test_delete_unavailable -> {
                 runOnDefaultDispatcher {
                     val profiles = SagerDatabase.proxyDao.getByGroup(DataStore.currentGroupId())
+                    val serviceCanStop = DataStore.serviceState.canStop
+                    val selectedId = DataStore.selectedProxy
+                    val currentId = DataStore.currentProfile
                     val toClear = mutableListOf<ProxyEntity>()
                     if (profiles.isNotEmpty()) for (profile in profiles) {
+                        if (isProtectedActiveProfile(profile.id, serviceCanStop, selectedId, currentId)) {
+                            continue
+                        }
                         val hasSpeedResult = profile.speedTestDownloadBitsPerSecond > 0L || profile.speedTestUploadBitsPerSecond > 0L
                         if (profile.status != 0 && profile.status != 1 && !hasSpeedResult) {
                             toClear.add(profile)
@@ -916,8 +932,15 @@ class ConfigurationFragment @JvmOverloads constructor(
                             MaterialAlertDialogBuilder(ctx).setTitle(R.string.confirm)
                                 .setMessage(R.string.delete_confirm_prompt)
                                 .setPositiveButton(R.string.yes) { _, _ ->
+                                    val liveCanStop = DataStore.serviceState.canStop
+                                    val liveSelectedId = DataStore.selectedProxy
+                                    val liveCurrentId = DataStore.currentProfile
+                                    val deletable = toClear.filterNot { p ->
+                                        isProtectedActiveProfile(p.id, liveCanStop, liveSelectedId, liveCurrentId)
+                                    }
                                     if (::adapter.isInitialized) {
-                                        for (profile in toClear) {
+                                        for (profile in deletable) {
+                                            autoProbeFailureAt.remove(profile.id)
                                             adapter.groupFragments[DataStore.selectedGroup]?.adapter?.apply {
                                                 val index = configurationIdList.indexOf(profile.id)
                                                 if (index >= 0) {
@@ -929,7 +952,7 @@ class ConfigurationFragment @JvmOverloads constructor(
                                         }
                                     }
                                     runOnDefaultDispatcher {
-                                        for (profile in toClear) {
+                                        for (profile in deletable) {
                                             ProfileManager.deleteProfile2(
                                                 profile.groupId, profile.id
                                             )
@@ -1290,7 +1313,13 @@ class ConfigurationFragment @JvmOverloads constructor(
                 if (outcome?.hasVerifiedExit == true) {
                     autoProbeFailureAt.remove(id)
                 } else {
-                    autoProbeFailureAt[id] = System.currentTimeMillis()
+                    recordBoundedProbeFailure(
+                        cache = autoProbeFailureAt,
+                        profileId = id,
+                        nowMs = System.currentTimeMillis(),
+                        cooldownMs = AUTO_PROBE_FAILURE_COOLDOWN_MS,
+                        maxEntries = MAX_AUTO_PROBE_FAILURE_CACHE_SIZE,
+                    )
                 }
                 probingProxyId = null
                 withContext(Dispatchers.Main.immediate + NonCancellable) {
@@ -1641,6 +1670,18 @@ class ConfigurationFragment @JvmOverloads constructor(
     }
 
     /**
+     * Cancels only the test owned by *this* [ConfigurationFragment] instance without
+     * invalidating a global [DataStore] test token owned by another [ConfigurationFragment]
+     * (such as a minimized group test on the main screen when a `select = true` picker closes).
+     */
+    private fun cancelOwnActiveTest() {
+        val previous = activeTestHandle ?: return
+        activeTestHandle = null
+        previous.cancel(dismissDialog = true)
+        DataStore.releaseTestToken(previous.token)
+    }
+
+    /**
      * Cancels whichever group/node test (speedTest, pingTest, or urlTest) is currently
      * tracked by [activeTestHandle], dismisses its dialog, and clears its notification.
      *
@@ -1682,16 +1723,7 @@ class ConfigurationFragment @JvmOverloads constructor(
         val group = DataStore.currentGroup()
         runOnDefaultDispatcher {
             val allProfiles = SagerDatabase.proxyDao.getByGroup(group.id)
-            val groupHasSpeedResults = allProfiles.any {
-                it.speedTestDownloadBitsPerSecond > 0L || it.speedTestUploadBitsPerSecond > 0L
-            }
-            val failedProfiles = allProfiles.filter { p ->
-                val isErrorStatus = p.status != 0 && p.status != 1
-                val isFailedSpeed = groupHasSpeedResults &&
-                    p.speedTestDownloadBitsPerSecond <= 0L &&
-                    p.speedTestUploadBitsPerSecond <= 0L
-                isErrorStatus || isFailedSpeed
-            }
+            val failedProfiles = allProfiles.filter { p -> p.hasFailedSpeedTest() }
             onMainDispatcher {
                 if (!isAdded) {
                     DataStore.releaseTestToken(preToken)
@@ -1849,7 +1881,7 @@ class ConfigurationFragment @JvmOverloads constructor(
                             if (!DataStore.isTestTokenActive(testToken)) return@runOnMainDispatcher
                             adapter.groupFragments.values.forEach { fragment ->
                                 fragment.adapter?.configurationList?.get(sample.profileId)?.let { p ->
-                                    p.speedTestMode = ""
+                                    p.speedTestMode = SpeedTestOutcome.MODE_FAILED
                                     p.speedTestDownloadBitsPerSecond = 0L
                                     p.speedTestUploadBitsPerSecond = 0L
                                     if (p.status != 1) {
@@ -2286,9 +2318,14 @@ class ConfigurationFragment @JvmOverloads constructor(
         test.minimize = {
             if (DataStore.isTestTokenActive(testToken)) {
                 test.dialogStatus.set(1)
+                val safeGroupName = if (DataStore.hideNodeAddress) {
+                    AddressRedactor.scrub(group.displayName())
+                } else {
+                    group.displayName()
+                }
                 val notif = ConnectionTestNotification(
                     dialog.context,
-                    "[${group.displayName()}] ${getString(R.string.connection_test)}"
+                    "[$safeGroupName] ${getString(R.string.connection_test)}"
                 )
                 test.notification = notif
                 handle.notification = notif
@@ -2298,6 +2335,7 @@ class ConfigurationFragment @JvmOverloads constructor(
         }
 
         mainJob = runOnDefaultDispatcher {
+            var initialFingerprints: Map<Long, String> = emptyMap()
             try {
                 val profilesList = SagerDatabase.proxyDao.getByGroup(group.id).filter {
                     if (icmpPing) {
@@ -2306,6 +2344,7 @@ class ConfigurationFragment @JvmOverloads constructor(
                         it.requireBean().canTCPing()
                     }
                 }
+                initialFingerprints = profilesList.associate { it.id to it.endpointFingerprint() }
                 test.proxyN = profilesList.size
                 if (profilesList.isEmpty()) {
                     return@runOnDefaultDispatcher
@@ -2411,14 +2450,7 @@ class ConfigurationFragment @JvmOverloads constructor(
                 withContext(NonCancellable) {
                     // Persist results only if this test token was NOT superseded by a forced newer run.
                     if (DataStore.isTestTokenActive(testToken)) {
-                        test.results.forEach {
-                            try {
-                                ProfileManager.updateProfile(it)
-                            } catch (e: Exception) {
-                                Logs.w(e)
-                            }
-                        }
-                        GroupManager.postReload(group.id)
+                        persistBatchConnectivityResults(group, test.results, initialFingerprints)
                     }
                     withContext(Dispatchers.Main.immediate) {
                         test.dialogStatus.set(2)
@@ -2465,9 +2497,14 @@ class ConfigurationFragment @JvmOverloads constructor(
         test.minimize = {
             if (DataStore.isTestTokenActive(testToken)) {
                 test.dialogStatus.set(1)
+                val safeGroupName = if (DataStore.hideNodeAddress) {
+                    AddressRedactor.scrub(group.displayName())
+                } else {
+                    group.displayName()
+                }
                 val notif = ConnectionTestNotification(
                     dialog.context,
-                    "[${group.displayName()}] ${getString(R.string.connection_test)}"
+                    "[$safeGroupName] ${getString(R.string.connection_test)}"
                 )
                 test.notification = notif
                 handle.notification = notif
@@ -2477,8 +2514,10 @@ class ConfigurationFragment @JvmOverloads constructor(
         }
 
         mainJob = runOnDefaultDispatcher {
+            var initialFingerprints: Map<Long, String> = emptyMap()
             try {
                 val profilesList = SagerDatabase.proxyDao.getByGroup(group.id)
+                initialFingerprints = profilesList.associate { it.id to it.endpointFingerprint() }
                 test.proxyN = profilesList.size
                 if (profilesList.isEmpty()) {
                     return@runOnDefaultDispatcher
@@ -2524,14 +2563,7 @@ class ConfigurationFragment @JvmOverloads constructor(
                     // Only write back results when this run still owns the active token;
                     // superseded runs must never overwrite newer test results in Room.
                     if (DataStore.isTestTokenActive(testToken)) {
-                        test.results.forEach {
-                            try {
-                                ProfileManager.updateProfile(it)
-                            } catch (e: Exception) {
-                                Logs.w(e)
-                            }
-                        }
-                        GroupManager.postReload(group.id)
+                        persistBatchConnectivityResults(group, test.results, initialFingerprints)
                     }
                     withContext(Dispatchers.Main.immediate) {
                         test.dialogStatus.set(2)
@@ -2745,6 +2777,7 @@ class ConfigurationFragment @JvmOverloads constructor(
 
         override fun onResume() {
             super.onResume()
+            if (!::proxyGroup.isInitialized) return
 
             if (::configurationListView.isInitialized && configurationListView.size == 0) {
                 configurationListView.adapter = adapter
@@ -2752,8 +2785,9 @@ class ConfigurationFragment @JvmOverloads constructor(
                     adapter?.reloadProfiles()
                 }
             } else if (!::configurationListView.isInitialized) {
-                onViewCreated(requireView(), null)
+                view?.let { onViewCreated(it, null) }
             }
+            if (!::proxyGroup.isInitialized || !::configurationListView.isInitialized) return
             checkOrderMenu()
             configurationListView.requestFocus()
         }
@@ -3070,28 +3104,27 @@ class ConfigurationFragment @JvmOverloads constructor(
             }
 
             fun move(from: Int, to: Int) {
-                val first = getItemAt(from)
-                var previousOrder = first.userOrder
-                val (step, range) = if (from < to) Pair(1, from until to) else Pair(
-                    -1, to + 1 downTo from
-                )
-                for (i in range) {
-                    val next = getItemAt(i + step)
-                    val order = next.userOrder
-                    next.userOrder = previousOrder
-                    previousOrder = order
-                    configurationIdList[i] = next.id
-                    updated.add(next)
+                val moved = synchronized(updated) {
+                    reorderWithUserOrder(
+                        items = configurationIdList,
+                        fromIndex = from,
+                        toIndex = to,
+                        resolveEntity = ::getItem,
+                        getOrder = { it.userOrder },
+                        setOrder = { entity, order -> entity.userOrder = order },
+                        updated = updated,
+                    )
                 }
-                first.userOrder = previousOrder
-                configurationIdList[to] = first.id
-                updated.add(first)
-                notifyItemMoved(from, to)
+                if (moved) {
+                    notifyItemMoved(from, to)
+                }
             }
 
             fun commitMove() = runOnDefaultDispatcher {
-                updated.forEach { SagerDatabase.proxyDao.updateProxy(it) }
-                updated.clear()
+                val toSave = synchronized(updated) {
+                    updated.toList().also { updated.clear() }
+                }
+                toSave.forEach { SagerDatabase.proxyDao.updateProxy(it) }
             }
 
             fun remove(pos: Int) {
@@ -3316,10 +3349,15 @@ class ConfigurationFragment @JvmOverloads constructor(
                     view.setOnClickListener {
                         runOnDefaultDispatcher {
                             var update: Boolean
-                            var lastSelected: Long
+                            var deselectedIds: List<Long>
                             profileAccess.withLock {
-                                update = DataStore.selectedProxy != proxyEntity.id
-                                lastSelected = DataStore.selectedProxy
+                                val previousInStore = DataStore.selectedProxy
+                                val refreshIds = UiSelectedProfileTracker.onProfileSelected(
+                                    proxyEntity.id,
+                                    previousInStore,
+                                )
+                                deselectedIds = refreshIds.filter { it != proxyEntity.id }
+                                update = previousInStore != proxyEntity.id || deselectedIds.isNotEmpty()
                                 DataStore.selectedProxy = proxyEntity.id
                                 onMainDispatcher {
                                     if (!isAdded) return@onMainDispatcher
@@ -3332,7 +3370,9 @@ class ConfigurationFragment @JvmOverloads constructor(
                             }
 
                             if (update) {
-                                ProfileManager.postUpdate(lastSelected)
+                                deselectedIds.forEach { oldId ->
+                                    ProfileManager.postUpdate(oldId, true)
+                                }
                                 if (DataStore.serviceState.canStop && reloadAccess.tryLock()) {
                                     SagerNet.reloadService(io.nekohasekai.sagernet.bg.ReloadReason.SelectorOnly(proxyEntity.id))
                                     reloadAccess.unlock()
@@ -3491,6 +3531,9 @@ class ConfigurationFragment @JvmOverloads constructor(
                 val boundEntityId = proxyEntity.id
                 runOnDefaultDispatcher {
                     val selected = (selectedItem?.id ?: DataStore.selectedProxy) == boundEntityId
+                    if (!select && selected) {
+                        UiSelectedProfileTracker.seedIfUnset(boundEntityId)
+                    }
                     val started =
                         selected && DataStore.serviceState.started && DataStore.currentProfile == boundEntityId
                     onMainDispatcher {
@@ -3585,7 +3628,7 @@ class ConfigurationFragment @JvmOverloads constructor(
             }
 
             fun export(link: String) {
-                val success = SagerNet.trySetPrimaryClip(link)
+                val success = SagerNet.trySetPrimaryClip(link, sensitive = true)
                 (activity as? MainActivity)?.snackbar(
                     if (success) R.string.action_export_msg else R.string.action_export_err
                 )?.show()
@@ -3678,4 +3721,89 @@ class ConfigurationFragment @JvmOverloads constructor(
             }
         }
 
+    /**
+     * Persists batch TCP/URL connectivity test outcomes using targeted `status`/`ping`/`error`
+     * column updates inside a single Room transaction so concurrent node edits, subscription
+     * refreshes, speedtest metrics, IP topology, and traffic counters are never overwritten.
+     */
+    private suspend fun persistBatchConnectivityResults(
+        group: ProxyGroup,
+        results: Collection<ProxyEntity>,
+        initialFingerprints: Map<Long, String>,
+    ) {
+        if (results.isEmpty()) return
+        val snapshot = results.toList()
+        val appliedOutcomes = ArrayList<Triple<Long, Int, Pair<Int, String?>>>(snapshot.size)
+        runCatching {
+            SagerDatabase.instance.runInTransaction {
+                val latestById = SagerDatabase.proxyDao.getByGroup(group.id).associateBy { it.id }
+                for (tested in snapshot) {
+                    val current = latestById[tested.id] ?: continue
+                    val expectedFp = initialFingerprints[tested.id]
+                    if (expectedFp != null && current.endpointFingerprint() != expectedFp) {
+                        // Skip overwriting status on a node whose endpoint/credentials changed mid-test.
+                        continue
+                    }
+                    val finalPing = if (tested.status == 1) tested.ping else 0
+                    val finalError = if (tested.status == 1) null else tested.error
+                    SagerDatabase.proxyDao.updateConnectivityTestResult(
+                        proxyId = tested.id,
+                        status = tested.status,
+                        ping = finalPing,
+                        error = finalError,
+                    )
+                    appliedOutcomes.add(Triple(tested.id, tested.status, finalPing to finalError))
+                }
+            }
+        }.onFailure { Logs.w(it) }
+
+        if (group.order == GroupOrder.BY_DELAY) {
+            GroupManager.postReload(group.id)
+        } else if (appliedOutcomes.isNotEmpty()) {
+            onMainDispatcher {
+                if (!isAdded || !::adapter.isInitialized) return@onMainDispatcher
+                adapter.groupFragments.values.forEach { fragment ->
+                    val listAdapter = fragment.adapter ?: return@forEach
+                    for ((profileId, statusVal, pingAndError) in appliedOutcomes) {
+                        val item = listAdapter.configurationList[profileId] ?: continue
+                        item.status = statusVal
+                        item.ping = pingAndError.first
+                        item.error = pingAndError.second
+                        val idx = listAdapter.configurationIdList.indexOf(profileId)
+                        if (idx >= 0) listAdapter.notifyItemChanged(idx)
+                    }
+                }
+            }
+        }
+    }
+
+}
+
+internal fun isProtectedActiveProfile(
+    profileId: Long,
+    serviceCanStop: Boolean,
+    selectedProxyId: Long,
+    currentProfileId: Long,
+): Boolean = serviceCanStop && profileId > 0L && (profileId == selectedProxyId || profileId == currentProfileId)
+
+internal fun recordBoundedProbeFailure(
+    cache: MutableMap<Long, Long>,
+    profileId: Long,
+    nowMs: Long,
+    cooldownMs: Long,
+    maxEntries: Int = 512,
+) {
+    cache[profileId] = nowMs
+    if (cache.size <= maxEntries) return
+    val expiredKeys = cache.entries
+        .filter { (_, ts) -> nowMs - ts >= cooldownMs }
+        .map { it.key }
+    expiredKeys.forEach(cache::remove)
+    if (cache.size <= maxEntries) return
+    val excess = cache.size - maxEntries
+    cache.entries
+        .sortedBy { it.value }
+        .take(excess)
+        .map { it.key }
+        .forEach(cache::remove)
 }

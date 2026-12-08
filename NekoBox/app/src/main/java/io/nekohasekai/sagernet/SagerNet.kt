@@ -85,6 +85,7 @@ class SagerNet : Application(),
             runOnDefaultDispatcher {
                 runCatching {
                     java.io.File(cacheDir, "share_backup").listFiles()?.forEach { it.delete() }
+                    java.io.File(cacheDir, "pending_backup_export.json").delete()
                 }
                 DefaultNetworkListener.start(this) {
                     underlyingNetwork = it
@@ -157,8 +158,19 @@ class SagerNet : Application(),
             clipboard.primaryClip?.takeIf { it.itemCount > 0 }
                 ?.getItemAt(0)?.text?.toString().orEmpty()
 
-        fun trySetPrimaryClip(clip: String) = try {
-            clipboard.setPrimaryClip(ClipData.newPlainText(null, clip))
+        fun trySetPrimaryClip(clip: String, sensitive: Boolean = false) = try {
+            val clipData = ClipData.newPlainText(null, clip)
+            if (sensitive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                val extrasKey = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    android.content.ClipDescription.EXTRA_IS_SENSITIVE
+                } else {
+                    "android.content.extra.IS_SENSITIVE"
+                }
+                clipData.description.extras = android.os.PersistableBundle().apply {
+                    putBoolean(extrasKey, true)
+                }
+            }
+            clipboard.setPrimaryClip(clipData)
             true
         } catch (e: RuntimeException) {
             Logs.w(e)

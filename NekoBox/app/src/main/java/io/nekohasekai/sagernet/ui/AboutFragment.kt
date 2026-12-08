@@ -159,8 +159,14 @@ class AboutFragment : ToolbarFragment(R.layout.layout_about) {
                         .addItem(
                             MaterialAboutActionItem.Builder()
                                 .icon(R.drawable.ic_action_dns)
-                                .text(R.string.branch_desc)
-                                .subText(R.string.branch_desc_detail)
+                                .text("Neko-Pro-${SagerNet.appVersionNameForDisplay}")
+                                .subText(
+                                    activityContext.getString(
+                                        R.string.branch_desc_detail,
+                                        Libcore.versionBox(),
+                                        Libcore.mihomoVersion(),
+                                    )
+                                )
                                 .build())
                         .addItem(
                             MaterialAboutActionItem.Builder()

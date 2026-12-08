@@ -70,6 +70,7 @@ class TrafficLooper(
 
     fun selectMain(id: Long) {
         synchronized(stateLock) {
+            if (selectorNowId == id) return
             Logs.d("select traffic count $TAG_PROXY to $id, old id is $selectorNowId")
             val oldData = idMap[selectorNowId]
             val newData = idMap[id] ?: return
@@ -104,6 +105,29 @@ class TrafficLooper(
                 }
                 lastUpdate = SystemClock.elapsedRealtime()
                 ignore = false
+            }
+        }
+    }
+
+    /**
+     * Zeroes in-memory byte counters and session baselines for all tracked profiles in [groupId]
+     * so `selectMain` and `stop()` never write stale pre-clear totals back to Room.
+     */
+    fun clearGroupTraffic(groupId: Long) {
+        synchronized(stateLock) {
+            data.proxy?.config?.trafficMap?.values?.forEach { entities ->
+                for (ent in entities) {
+                    if (ent.groupId == groupId) {
+                        ent.tx = 0L
+                        ent.rx = 0L
+                        idMap[ent.id]?.apply {
+                            tx = 0L
+                            rx = 0L
+                            txBase = 0L
+                            rxBase = 0L
+                        }
+                    }
+                }
             }
         }
     }
@@ -157,7 +181,7 @@ class TrafficLooper(
                         }
                     }
                     if (proxy.config.selectorGroupId >= 0L) {
-                        selectMain(proxy.config.mainEntId)
+                        selectMain(proxy.activeProfileId)
                     }
                     TrafficUpdater(
                         box = proxy.box,

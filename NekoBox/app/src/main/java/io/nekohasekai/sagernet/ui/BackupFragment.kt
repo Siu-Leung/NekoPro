@@ -42,26 +42,56 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
     }
 
     var content = ""
+
+    private fun pendingExportFile(): File = File(app.cacheDir, "pending_backup_export.json")
+
+    private fun stagePendingExport(payload: String) {
+        content = payload
+        val file = pendingExportFile()
+        if (!file.exists()) {
+            runCatching { file.createNewFile() }
+        }
+        file.setReadable(false, false)
+        file.setWritable(false, false)
+        file.setReadable(true, true)
+        file.setWritable(true, true)
+        file.writeText(payload, Charsets.UTF_8)
+    }
+
     private val exportSettings =
         registerForActivityResult(ActivityResultContracts.CreateDocument()) { data ->
+            val stagedFile = pendingExportFile()
             if (data != null) {
                 runOnDefaultDispatcher {
                     try {
-                        requireActivity().contentResolver.openOutputStream(
-                            data
-                        )!!.bufferedWriter().use {
-                            it.write(content)
+                        val payload = content.takeIf { it.isNotBlank() }
+                            ?: stagedFile.takeIf { it.isFile }?.readText(Charsets.UTF_8).orEmpty()
+                        check(payload.isNotBlank()) { "Backup export payload was lost; please try again." }
+                        val stream = requireContext().contentResolver.openOutputStream(data)
+                            ?: throw java.io.IOException("Failed to open output stream")
+                        stream.bufferedWriter(Charsets.UTF_8).use {
+                            it.write(payload)
                         }
                         onMainDispatcher {
-                            snackbar(getString(R.string.action_export_msg)).show()
+                            if (isAdded) {
+                                snackbar(getString(R.string.action_export_msg)).show()
+                            }
                         }
                     } catch (e: Exception) {
                         Logs.w(e)
                         onMainDispatcher {
-                            snackbar(e.readableMessage).show()
+                            if (isAdded) {
+                                snackbar(e.readableMessage).show()
+                            }
                         }
+                    } finally {
+                        content = ""
+                        runCatching { stagedFile.delete() }
                     }
                 }
+            } else {
+                content = ""
+                runCatching { stagedFile.delete() }
             }
         }
 
@@ -83,15 +113,18 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
 
         binding.actionExport.setOnClickListener {
             runOnDefaultDispatcher {
-                content = doBackup(
+                val payload = doBackup(
                     binding.backupConfigurations.isChecked,
                     binding.backupRules.isChecked,
                     binding.backupSettings.isChecked
                 )
+                stagePendingExport(payload)
                 onMainDispatcher {
-                    startFilesForResult(
-                        exportSettings, backupFileName()
-                    )
+                    if (isAdded) {
+                        startFilesForResult(
+                            exportSettings, backupFileName()
+                        )
+                    }
                 }
             }
         }
@@ -339,7 +372,7 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
      * @throws IllegalArgumentException When any entry fails strict validation.
      * @throws com.esotericsoftware.kryo.KryoException When any Kryo payload is corrupted.
      */
-    fun finishImport(
+    suspend fun finishImport(
         content: JSONObject, profile: Boolean, rule: Boolean, setting: Boolean
     ) {
         val formatVersion = content.optInt("version", 0)
@@ -369,14 +402,15 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
             }
         } else null
 
+        var restoredProfilesAndGroups = false
         if (profiles != null || rules != null) {
             SagerDatabase.instance.runInTransaction {
                 if (profiles != null && groups != null) {
-                    io.nekohasekai.sagernet.group.SubscriptionConfigStore.deleteAll()
                     SagerDatabase.proxyDao.reset()
                     SagerDatabase.proxyDao.insert(profiles)
                     SagerDatabase.groupDao.reset()
                     SagerDatabase.groupDao.insert(groups)
+                    restoredProfilesAndGroups = true
                 }
                 if (rules != null) {
                     SagerDatabase.rulesDao.reset()
@@ -384,11 +418,23 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
                 }
             }
         }
+        // Delete old subscription snapshot files ONLY AFTER the Room transaction succeeds so a
+        // database failure rolls back cleanly without losing existing local subscription edits.
+        if (restoredProfilesAndGroups) {
+            runCatching {
+                io.nekohasekai.sagernet.group.SubscriptionConfigStore.deleteAll()
+            }.onFailure { Logs.w(it) }
+        }
         if (settings != null) {
             PublicDatabase.instance.runInTransaction {
                 PublicDatabase.kvPairDao.reset()
                 PublicDatabase.kvPairDao.insert(settings)
             }
+        }
+        if (restoredProfilesAndGroups || settings != null) {
+            runCatching {
+                io.nekohasekai.sagernet.bg.SubscriptionUpdater.reconfigureUpdater()
+            }.onFailure { Logs.w(it) }
         }
     }
 

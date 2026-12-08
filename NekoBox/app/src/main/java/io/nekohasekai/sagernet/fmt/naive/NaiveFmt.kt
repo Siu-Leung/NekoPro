@@ -7,8 +7,9 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
 
 fun parseNaive(link: String): NaiveBean {
-    val proto = link.substringAfter("+").substringBefore(":")
-    val url = ("https://" + link.substringAfter("://")).toHttpUrlOrNull()
+    val trimmed = link.trim()
+    val proto = trimmed.substringAfter("+").substringBefore("://").lowercase()
+    val url = ("https://" + trimmed.substringAfter("://")).toHttpUrlOrNull()
         ?: error("Invalid naive link: ${link.redactLink()}")
     return NaiveBean().also {
         it.proto = proto
@@ -19,7 +20,7 @@ fun parseNaive(link: String): NaiveBean {
         password = url.password
         sni = url.queryParameter("sni")
         certificates = url.queryParameter("cert")
-        extraHeaders = url.queryParameter("extra-headers")?.unUrlSafe()?.replace("\r\n", "\n")
+        extraHeaders = url.queryParameter("extra-headers")?.replace("\r\n", "\n")
         insecureConcurrency = url.queryParameter("insecure-concurrency")?.toIntOrNull()
         name = url.fragment
         initializeDefaultValues()

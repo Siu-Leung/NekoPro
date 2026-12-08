@@ -8,8 +8,10 @@ import io.nekohasekai.sagernet.ktx.urlSafe
 import moe.matsuri.nb4a.SingBoxOptions
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
+private val MASQUE_SCHEME_REGEX = Regex("^masque://", RegexOption.IGNORE_CASE)
+
 fun parseMasque(url: String): MASQUEBean {
-    val link = url.trim().replace("masque://", "https://").toHttpUrlOrNull()
+    val link = MASQUE_SCHEME_REGEX.replaceFirst(url.trim(), "https://").toHttpUrlOrNull()
         ?: error("invalid masque link ${url.redactLink()}")
     return MASQUEBean().apply {
         serverAddress = link.host.trim().removeSurrounding("[", "]")
@@ -104,7 +106,13 @@ fun MASQUEBean.toUri(): String {
     return builder.toLink("masque")
 }
 
-fun buildSingBoxOutboundMasqueBean(bean: MASQUEBean): SingBoxOptions.Outbound_MasqueOptions {
+fun buildSingBoxOutboundMasqueBean(bean: MASQUEBean): SingBoxOptions.Outbound_MasqueOptions =
+    buildSingBoxOutboundMasqueBean(bean, DataStore.globalAllowInsecure)
+
+internal fun buildSingBoxOutboundMasqueBean(
+    bean: MASQUEBean,
+    globalAllowInsecure: Boolean,
+): SingBoxOptions.Outbound_MasqueOptions {
     return SingBoxOptions.Outbound_MasqueOptions().apply {
         type = "masque"
         server = bean.serverAddress?.trim()?.removeSurrounding("[", "]")
@@ -116,10 +124,11 @@ fun buildSingBoxOutboundMasqueBean(bean: MASQUEBean): SingBoxOptions.Outbound_Ma
         uri = bean.uri?.takeIf { it.isNotBlank() }
         server_name = bean.sni?.takeIf { it.isNotBlank() }
         mtu = bean.mtu ?: 1280
-        udp = bean.udp != false
-        network = bean.network?.takeIf { it.isNotBlank() } ?: "h3"
+        val effectiveNetwork = bean.network?.trim()?.takeIf { it.isNotEmpty() } ?: "h3"
+        network = effectiveNetwork
+        udp = bean.udp != false && !effectiveNetwork.equals("h3-l4proxy", ignoreCase = true)
         congestion_controller = bean.congestionController?.takeIf { it.isNotBlank() }
-        skip_cert_verify = bean.allowInsecure == true || DataStore.globalAllowInsecure
+        skip_cert_verify = bean.allowInsecure == true || globalAllowInsecure
         remote_dns_resolve = bean.remoteDnsResolve == true
     }
 }

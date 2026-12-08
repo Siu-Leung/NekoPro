@@ -35,10 +35,20 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import moe.matsuri.nb4a.proxy.config.ConfigBean
+import moe.matsuri.nb4a.proxy.neko.NekoBean
 import moe.matsuri.nb4a.utils.Util
 import moe.matsuri.nb4a.utils.toBytesString
 import java.lang.NumberFormatException
 import java.util.*
+
+internal fun isExportableInGroupShare(node: ProxyEntity): Boolean {
+    if (!node.haveLink() || node.type == ProxyEntity.TYPE_NEKO) return false
+    val bean = runCatching { node.requireBean() }.getOrNull() ?: return false
+    if (bean is ConfigBean && bean.type == 0) return false
+    if (bean is NekoBean) return false
+    return true
+}
 
 class GroupFragment : ToolbarFragment(R.layout.layout_group),
     Toolbar.OnMenuItemClickListener {
@@ -100,6 +110,8 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
                 recyclerView: RecyclerView,
                 viewHolder: RecyclerView.ViewHolder, target: RecyclerView.ViewHolder,
             ): Boolean {
+                val targetGroup = (target as? GroupHolder)?.proxyGroup ?: return false
+                if (targetGroup.ungrouped || targetGroup.id in GroupUpdater.updating) return false
                 groupAdapter.move(viewHolder.bindingAdapterPosition, target.bindingAdapterPosition)
                 return true
             }
@@ -165,7 +177,13 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
             val links = mutableListOf<String>()
             for (node in SagerDatabase.proxyDao.getByGroup(groupId)) {
                 currentCoroutineContext().ensureActive()
-                links += snapshot.link(node)
+                if (!isExportableInGroupShare(node)) continue
+                val exported = runCatching { snapshot.link(node) }
+                    .onFailure { Logs.w(it) }
+                    .getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                    ?: continue
+                links += exported
             }
             links.joinToString("\n") to snapshot.unresolvedCount
         }
@@ -208,14 +226,17 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
         val groupList = ArrayList<ProxyGroup>()
 
         suspend fun reload() {
-            val groups = SagerDatabase.groupDao.allGroups().toMutableList()
-            val ungrouped = groups.find { it.ungrouped }
-            if (groups.size > 1 && ungrouped != null && SagerDatabase.proxyDao.countByGroup(ungrouped.id) == 0L) {
-                groups.removeAll { it.ungrouped }
+            val groups = withContext(Dispatchers.IO) {
+                val all = SagerDatabase.groupDao.allGroups().toMutableList()
+                val ungrouped = all.find { it.ungrouped }
+                if (all.size > 1 && ungrouped != null && SagerDatabase.proxyDao.countByGroup(ungrouped.id) == 0L) {
+                    all.removeAll { it.ungrouped }
+                }
+                all
             }
-            groupList.clear()
-            groupList.addAll(groups)
-            groupListView.post {
+            onMainDispatcher {
+                groupList.clear()
+                groupList.addAll(groups)
                 notifyDataSetChanged()
             }
         }
@@ -247,38 +268,38 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
         private val updated = HashSet<ProxyGroup>()
 
         fun move(from: Int, to: Int) {
-            val first = groupList[from]
-            var previousOrder = first.userOrder
-            val (step, range) = if (from < to) Pair(1, from until to) else Pair(
-                -1, to + 1 downTo from
-            )
-            for (i in range) {
-                val next = groupList[i + step]
-                val order = next.userOrder
-                next.userOrder = previousOrder
-                previousOrder = order
-                groupList[i] = next
-                updated.add(next)
+            val moved = synchronized(updated) {
+                reorderWithUserOrder(
+                    items = groupList,
+                    fromIndex = from,
+                    toIndex = to,
+                    resolveEntity = { it },
+                    getOrder = { it.userOrder },
+                    setOrder = { entity, order -> entity.userOrder = order },
+                    updated = updated,
+                )
             }
-            first.userOrder = previousOrder
-            groupList[to] = first
-            updated.add(first)
-            notifyItemMoved(from, to)
+            if (moved) {
+                notifyItemMoved(from, to)
+            }
         }
 
         fun commitMove() = runOnDefaultDispatcher {
-            updated.forEach { SagerDatabase.groupDao.updateGroup(it) }
-            updated.clear()
+            val toSave = synchronized(updated) {
+                updated.toList().also { updated.clear() }
+            }
+            toSave.forEach { SagerDatabase.groupDao.updateGroup(it) }
         }
 
         fun remove(index: Int) {
+            if (index !in groupList.indices) return
             groupList.removeAt(index)
             notifyItemRemoved(index)
         }
 
         override fun undo(actions: List<Pair<Int, ProxyGroup>>) {
             for ((index, item) in actions) {
-                groupList.add(index, item)
+                groupList.add(index.coerceIn(0, groupList.size), item)
                 notifyItemInserted(index)
             }
         }
@@ -292,12 +313,12 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
         }
 
         override suspend fun groupAdd(group: ProxyGroup) {
-            groupList.add(group)
             delay(300L)
 
             onMainDispatcher {
                 if (!isAdded) return@onMainDispatcher
                 undoManager.flush()
+                groupList.add(group)
                 notifyItemInserted(groupList.size - 1)
 
                 if (group.type == GroupType.SUBSCRIPTION) {
@@ -307,48 +328,52 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
         }
 
         override suspend fun groupRemoved(groupId: Long) {
-            val index = groupList.indexOfFirst { it.id == groupId }
-            if (index == -1) return
             val totalGroups = withContext(Dispatchers.IO) { SagerDatabase.groupDao.allGroups().size }
             onMainDispatcher {
                 if (!isAdded) return@onMainDispatcher
+                val latestIdx = groupList.indexOfFirst { it.id == groupId }
+                if (latestIdx == -1) return@onMainDispatcher
                 undoManager.flush()
                 if (totalGroups <= 2) {
                     runOnDefaultDispatcher {
                         reload()
                     }
                 } else {
-                    val latestIdx = groupList.indexOfFirst { it.id == groupId }
-                    if (latestIdx != -1) {
-                        groupList.removeAt(latestIdx)
-                        notifyItemRemoved(latestIdx)
-                    }
+                    groupList.removeAt(latestIdx)
+                    notifyItemRemoved(latestIdx)
                 }
             }
         }
 
         override suspend fun groupUpdated(group: ProxyGroup) {
-            val index = groupList.indexOfFirst { it.id == group.id }
-            if (index == -1) {
-                reload()
-                return
-            }
-            groupList[index] = group
+            var missing = false
             onMainDispatcher {
-                undoManager.flush()
-
-                notifyItemChanged(index)
+                val index = groupList.indexOfFirst { it.id == group.id }
+                if (index == -1) {
+                    missing = true
+                } else {
+                    undoManager.flush()
+                    groupList[index] = group
+                    notifyItemChanged(index)
+                }
+            }
+            if (missing) {
+                reload()
             }
         }
 
         override suspend fun groupUpdated(groupId: Long) {
-            val index = groupList.indexOfFirst { it.id == groupId }
-            if (index == -1) {
-                reload()
-                return
-            }
+            var missing = false
             onMainDispatcher {
-                notifyItemChanged(index)
+                val index = groupList.indexOfFirst { it.id == groupId }
+                if (index == -1) {
+                    missing = true
+                } else {
+                    notifyItemChanged(index)
+                }
+            }
+            if (missing) {
+                reload()
             }
         }
 
@@ -383,7 +408,7 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
         override fun onMenuItemClick(item: MenuItem): Boolean {
 
             fun export(link: String) {
-                val success = SagerNet.trySetPrimaryClip(link)
+                val success = SagerNet.trySetPrimaryClip(link, sensitive = true)
                 activity.snackbar(if (success) R.string.action_export_msg else R.string.action_export_err)
                     .show()
             }
@@ -416,7 +441,10 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
                     viewLifecycleOwner.lifecycleScope.launch {
                         try {
                             val (links, unresolved) = groupExport(groupId)
-                            if (isAdded) showGroupExportResult(SagerNet.trySetPrimaryClip(links), unresolved)
+                            if (isAdded) showGroupExportResult(
+                                SagerNet.trySetPrimaryClip(links, sensitive = true),
+                                unresolved,
+                            )
                         } catch (e: CancellationException) {
                             throw e
                         } catch (_: Exception) {

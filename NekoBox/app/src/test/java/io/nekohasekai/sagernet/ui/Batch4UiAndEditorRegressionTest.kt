@@ -1,0 +1,231 @@
+package io.nekohasekai.sagernet.ui
+
+import io.nekohasekai.sagernet.database.ProxyEntity
+import io.nekohasekai.sagernet.fmt.internal.ChainBean
+import io.nekohasekai.sagernet.fmt.socks.SOCKSBean
+import io.nekohasekai.sagernet.ui.profile.chainTransitivelyReaches
+import io.nekohasekai.sagernet.ui.profile.isChainHopCandidateAllowed
+import io.nekohasekai.sagernet.ui.profile.isVlessEncryptionCompatibleWithTransport
+import moe.matsuri.nb4a.proxy.config.ConfigBean
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class Batch4UiAndEditorRegressionTest {
+
+    private data class OrderedItem(val name: String, var userOrder: Long)
+
+    @Test
+    fun dragAndDropRemoveThenInsertProducesADBCWhenDraggingDAboveBAndPreservesMonotonicUserOrders() {
+        // Dragging D (index 3) UP above B (index 1) in [A, B, C, D] -> [A, D, B, C]
+        val itemsUp = mutableListOf(
+            OrderedItem("A", 10L),
+            OrderedItem("B", 20L),
+            OrderedItem("C", 30L),
+            OrderedItem("D", 40L),
+        )
+        val updatedUp = HashSet<OrderedItem>()
+        assertTrue(
+            reorderWithUserOrder(
+                items = itemsUp,
+                fromIndex = 3,
+                toIndex = 1,
+                resolveEntity = { it },
+                getOrder = { it.userOrder },
+                setOrder = { item, order -> item.userOrder = order },
+                updated = updatedUp,
+            )
+        )
+        assertEquals(listOf("A", "D", "B", "C"), itemsUp.map { it.name })
+        assertEquals(listOf(10L, 20L, 30L, 40L), itemsUp.map { it.userOrder })
+        assertEquals(setOf("D", "B", "C"), updatedUp.map { it.name }.toSet())
+
+        // Dragging B (index 1) DOWN to D (index 3) in [A, B, C, D] -> [A, C, D, B]
+        val itemsDown = mutableListOf(
+            OrderedItem("A", 10L),
+            OrderedItem("B", 20L),
+            OrderedItem("C", 30L),
+            OrderedItem("D", 40L),
+        )
+        val updatedDown = HashSet<OrderedItem>()
+        assertTrue(
+            reorderWithUserOrder(
+                items = itemsDown,
+                fromIndex = 1,
+                toIndex = 3,
+                resolveEntity = { it },
+                getOrder = { it.userOrder },
+                setOrder = { item, order -> item.userOrder = order },
+                updated = updatedDown,
+            )
+        )
+        assertEquals(listOf("A", "C", "D", "B"), itemsDown.map { it.name })
+        assertEquals(listOf(10L, 20L, 30L, 40L), itemsDown.map { it.userOrder })
+
+        // Duplicate/tied userOrders are repaired into strictly increasing order slots
+        val tiedItems = mutableListOf(
+            OrderedItem("A", 5L),
+            OrderedItem("B", 5L),
+            OrderedItem("C", 5L),
+        )
+        val updatedTied = HashSet<OrderedItem>()
+        assertTrue(
+            reorderWithUserOrder(
+                items = tiedItems,
+                fromIndex = 2,
+                toIndex = 0,
+                resolveEntity = { it },
+                getOrder = { it.userOrder },
+                setOrder = { item, order -> item.userOrder = order },
+                updated = updatedTied,
+            )
+        )
+        assertEquals(listOf("C", "A", "B"), tiedItems.map { it.name })
+        assertEquals(listOf(5L, 6L, 7L), tiedItems.map { it.userOrder })
+
+        // Out-of-bounds and equal indices are safe no-ops
+        val plain = mutableListOf("A", "B", "C", "D")
+        assertFalse(plain.reorderRemoveInsert(1, 1))
+        assertFalse(plain.reorderRemoveInsert(-1, 2))
+        assertFalse(plain.reorderRemoveInsert(0, 9))
+        assertEquals(listOf("A", "B", "C", "D"), plain)
+    }
+
+    @Test
+    fun chainCycleDetectionRejectsDirectAndTransitiveReverseCyclesSafely() {
+        // Graph:
+        // Chain 200 -> [Chain 300]
+        // Chain 300 -> [Chain 100, Socks 10]
+        // Malformed pre-existing cycle in DB: Chain 800 <-> Chain 801
+        val chainGraph = mapOf(
+            100L to listOf(10L),
+            200L to listOf(300L),
+            300L to listOf(100L, 10L),
+            400L to listOf(20L),
+            800L to listOf(801L),
+            801L to listOf(800L),
+        )
+
+        assertTrue(chainTransitivelyReaches(200L, 100L) { chainGraph[it] })
+        assertFalse(chainTransitivelyReaches(800L, 100L) { chainGraph[it] }) // terminates on cycle
+
+        // Editing Chain 100: adding self (100) is rejected
+        assertFalse(
+            isChainHopCandidateAllowed(
+                editingChainId = 100L,
+                currentHops = listOf(10L to ProxyEntity.TYPE_SOCKS),
+                replacingSlotIndex = -1,
+                candidateId = 100L,
+                candidateType = ProxyEntity.TYPE_CHAIN,
+                lookupChainHops = { chainGraph[it] },
+            )
+        )
+
+        // Editing Chain 100: adding Chain 200 (which reaches 100 via 200 -> 300 -> 100) is REJECTED!
+        assertFalse(
+            isChainHopCandidateAllowed(
+                editingChainId = 100L,
+                currentHops = listOf(10L to ProxyEntity.TYPE_SOCKS),
+                replacingSlotIndex = -1,
+                candidateId = 200L,
+                candidateType = ProxyEntity.TYPE_CHAIN,
+                lookupChainHops = { chainGraph[it] },
+            )
+        )
+
+        // Editing Chain 100: adding disjoint Chain 400 is ALLOWED
+        assertTrue(
+            isChainHopCandidateAllowed(
+                editingChainId = 100L,
+                currentHops = listOf(10L to ProxyEntity.TYPE_SOCKS),
+                replacingSlotIndex = -1,
+                candidateId = 400L,
+                candidateType = ProxyEntity.TYPE_CHAIN,
+                lookupChainHops = { chainGraph[it] },
+            )
+        )
+
+        // Replacing slot 0 (currently Chain 400) with Chain 400 itself is ALLOWED
+        assertTrue(
+            isChainHopCandidateAllowed(
+                editingChainId = 100L,
+                currentHops = listOf(400L to ProxyEntity.TYPE_CHAIN),
+                replacingSlotIndex = 0,
+                candidateId = 400L,
+                candidateType = ProxyEntity.TYPE_CHAIN,
+                lookupChainHops = { chainGraph[it] },
+            )
+        )
+    }
+
+    @Test
+    fun clipboardAppListParserValidatesHeaderAndPackageNamesStrictly() {
+        val valid = parseClipboardAppList("true\r\ncom.android.chrome\norg.mozilla.firefox\ncom.android.chrome\n")
+        assertNotNull(valid)
+        assertTrue(valid!!.bypass)
+        assertEquals(listOf("com.android.chrome", "org.mozilla.firefox"), valid.packages)
+
+        val emptyPackages = parseClipboardAppList("false\n")
+        assertNotNull(emptyPackages)
+        assertFalse(emptyPackages!!.bypass)
+        assertTrue(emptyPackages.packages.isEmpty())
+
+        // Reject unrelated clipboard contents without mutating settings
+        assertNull(parseClipboardAppList(null))
+        assertNull(parseClipboardAppList(""))
+        assertNull(parseClipboardAppList("vless://00000000-0000-0000-0000-000000000001@example.com:443"))
+        assertNull(parseClipboardAppList("com.android.chrome"))
+        assertNull(parseClipboardAppList("true\nnot a package"))
+        assertNull(parseClipboardAppList("true\nsinglesegment"))
+        assertNull(parseClipboardAppList("false\ncom.bad/pkg"))
+    }
+
+    @Test
+    fun vlessEncryptionTransportCompatibilityAllowsOnlyVlessOnTcpOrXhttp() {
+        assertTrue(isVlessEncryptionCompatibleWithTransport(isVless = true, transport = "tcp"))
+        assertTrue(isVlessEncryptionCompatibleWithTransport(isVless = true, transport = "xhttp"))
+        assertTrue(isVlessEncryptionCompatibleWithTransport(isVless = true, transport = "SPLITHTTP"))
+        assertTrue(isVlessEncryptionCompatibleWithTransport(isVless = true, transport = ""))
+
+        assertFalse(isVlessEncryptionCompatibleWithTransport(isVless = true, transport = "ws"))
+        assertFalse(isVlessEncryptionCompatibleWithTransport(isVless = true, transport = "grpc"))
+        assertFalse(isVlessEncryptionCompatibleWithTransport(isVless = true, transport = "httpupgrade"))
+        assertFalse(isVlessEncryptionCompatibleWithTransport(isVless = true, transport = "http"))
+        assertFalse(isVlessEncryptionCompatibleWithTransport(isVless = true, transport = "quic"))
+        assertFalse(isVlessEncryptionCompatibleWithTransport(isVless = false, transport = "tcp"))
+    }
+
+    @Test
+    fun groupShareExportSkipsChainsFullConfigsAndNekoBeansGracefully() {
+        val socks = ProxyEntity(type = ProxyEntity.TYPE_SOCKS).apply {
+            putBean(SOCKSBean().apply { initializeDefaultValues() })
+        }
+        val chain = ProxyEntity(type = ProxyEntity.TYPE_CHAIN).apply {
+            putBean(ChainBean().apply { initializeDefaultValues() })
+        }
+        val fullConfig = ProxyEntity(type = ProxyEntity.TYPE_CONFIG).apply {
+            putBean(ConfigBean().apply {
+                type = 0
+                config = "{}"
+                initializeDefaultValues()
+            })
+        }
+        val outboundConfig = ProxyEntity(type = ProxyEntity.TYPE_CONFIG).apply {
+            putBean(ConfigBean().apply {
+                type = 1
+                config = """{"type":"socks","server":"127.0.0.1","server_port":1080}"""
+                initializeDefaultValues()
+            })
+        }
+        val neko = ProxyEntity(type = ProxyEntity.TYPE_NEKO)
+
+        assertTrue(isExportableInGroupShare(socks))
+        assertTrue(isExportableInGroupShare(outboundConfig))
+        assertFalse(isExportableInGroupShare(chain))
+        assertFalse(isExportableInGroupShare(fullConfig))
+        assertFalse(isExportableInGroupShare(neko))
+    }
+}

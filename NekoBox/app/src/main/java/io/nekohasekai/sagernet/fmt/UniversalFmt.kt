@@ -43,15 +43,16 @@ private fun decodeUniversalPayload(encoded: String): ByteArray {
  * @throws IllegalStateException if the proxy type is unknown or payload cannot be decoded.
  */
 fun parseUniversal(link: String): AbstractBean {
-    return if (link.contains("?")) {
-        val type = link.substringAfter("sn://").substringBefore("?")
+    val body = link.trim().substringAfter("://")
+    return if (body.contains("?")) {
+        val type = body.substringBefore("?").lowercase()
         ProxyEntity(type = TypeMap[type] ?: error("Type $type not found")).apply {
-            putByteArray(Util.zlibDecompress(decodeUniversalPayload(link.substringAfter("?"))))
+            putByteArray(Util.zlibDecompress(decodeUniversalPayload(body.substringAfter("?"))))
         }.requireBean()
     } else {
-        val type = link.substringAfter("sn://").substringBefore(":")
+        val type = body.substringBefore(":").lowercase()
         ProxyEntity(type = TypeMap[type] ?: error("Type $type not found")).apply {
-            putByteArray(decodeUniversalPayload(link.substringAfter(":").substringAfter(":")))
+            putByteArray(decodeUniversalPayload(body.substringAfter(":")))
         }.requireBean()
     }
 }

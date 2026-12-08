@@ -20,6 +20,8 @@ class MASQUEBean : AbstractBean() {
     @JvmField var remoteDnsResolve: Boolean? = null
     @JvmField var udp: Boolean? = null
 
+    override fun network(): String =
+        if (udp == false || network.equals("h3-l4proxy", ignoreCase = true)) "tcp" else "tcp,udp"
     override fun canTCPing(): Boolean = false
 
     override fun initializeDefaultValues() {

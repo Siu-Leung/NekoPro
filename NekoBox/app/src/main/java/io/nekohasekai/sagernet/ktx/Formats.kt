@@ -17,6 +17,7 @@ import io.nekohasekai.sagernet.fmt.masque.parseMasque
 import io.nekohasekai.sagernet.fmt.mieru.parseMieruLinks
 import io.nekohasekai.sagernet.fmt.trojan_go.parseTrojanGo
 import io.nekohasekai.sagernet.fmt.v2ray.parseV2Ray
+import io.nekohasekai.sagernet.fmt.wireguard.parseWireGuardLink
 import moe.matsuri.nb4a.proxy.anytls.parseAnytls
 import moe.matsuri.nb4a.utils.JavaUtil.gson
 import moe.matsuri.nb4a.utils.Util
@@ -123,8 +124,74 @@ fun String.redactLink(): String {
 
 class SubscriptionFoundException(val link: String) : RuntimeException()
 
+class SubscriptionParseException(
+    message: String,
+    cause: Throwable? = null,
+) : IllegalStateException(message, cause)
+
 private val PROXY_SCHEME_PREFIX = Regex("^[a-z][a-z0-9+.-]*://", RegexOption.IGNORE_CASE)
 private val VALID_URI_CONTINUATION = Regex("^[A-Za-z0-9._~:/?#\\[\\]@!$&'()*+,;=%-]+$")
+private val MULTI_URI_SPLIT_REGEX = Regex("""\s+(?=[a-zA-Z][a-zA-Z0-9+.-]*://)""")
+
+private val RECOGNIZED_SUBSCRIPTION_PROXY_SCHEMES = setOf(
+    "sn",
+    "socks",
+    "socks4",
+    "socks4a",
+    "socks5",
+    "vmess",
+    "vless",
+    "trojan",
+    "trojan-go",
+    "ss",
+    "ssr",
+    "naive+https",
+    "naive+quic",
+    "hysteria",
+    "hysteria2",
+    "hy2",
+    "tuic",
+    "masque",
+    "juicity",
+    "anytls",
+    "snell",
+    "mieru",
+    "mierus",
+    "wg",
+    "wireguard",
+    "brook",
+)
+
+internal fun isIgnoredSubscriptionMetadataLine(rawLine: String): Boolean {
+    val trimmed = rawLine.trim()
+    if (trimmed.isEmpty()) return true
+    if (trimmed.startsWith("#") || trimmed.startsWith("//") || trimmed.startsWith(";")) return true
+    val upper = trimmed.uppercase()
+    return upper.startsWith("STATUS=") ||
+        upper.startsWith("REMARKS=") ||
+        upper.startsWith("SUBSCRIBED=") ||
+        upper.startsWith("EXPIRE=")
+}
+
+internal fun hasExplicitProxyPortOrCredentials(rawUri: String): Boolean {
+    val parsed = runCatching { java.net.URI(rawUri.trim()) }.getOrNull() ?: return false
+    return parsed.port in 1..65535 || !parsed.rawUserInfo.isNullOrBlank()
+}
+
+internal fun isRecognizedSubscriptionProxyUri(candidate: String): Boolean {
+    val trimmed = candidate.trim()
+    val schemeEnd = trimmed.indexOf("://")
+    if (schemeEnd <= 0) return false
+    val lower = trimmed.lowercase()
+    if (lower.startsWith("clash://install-config?") || lower.startsWith("sn://subscription?")) {
+        return false
+    }
+    val scheme = lower.substring(0, schemeEnd)
+    if (scheme == "http" || scheme == "https") {
+        return hasExplicitProxyPortOrCredentials(trimmed)
+    }
+    return scheme in RECOGNIZED_SUBSCRIPTION_PROXY_SCHEMES || scheme.startsWith("naive+")
+}
 
 /**
  * Stitches terminal-wrapped continuation lines back onto a preceding proxy URI (for example
@@ -144,7 +211,7 @@ internal fun joinWrappedProxyLines(text: String): List<String> {
             (
                 line.startsWith("&") ||
                     line.startsWith("?") ||
-                    line.startsWith("#") ||
+                    (line.startsWith("#") && '#' !in prev) ||
                     ('?' in prev && '#' !in prev && VALID_URI_CONTINUATION.matches(line))
                 )
         if (isContinuation) {
@@ -164,28 +231,32 @@ internal fun joinWrappedProxyLines(text: String): List<String> {
 
 suspend fun parseProxies(text: String, forSubscription: Boolean = false): List<AbstractBean> {
     val linksByLine = joinWrappedProxyLines(text)
-    val links = linksByLine.flatMap { it.split(' ') }.filter { it.isNotEmpty() }
-
-    val entities = ArrayList<AbstractBean>()
-    val entitiesByLine = ArrayList<AbstractBean>()
     var pendingSubscriptionLink: String? = null
 
-    fun String.hasExplicitProxyPortOrCredentials(): Boolean {
-        val parsed = runCatching { java.net.URI(this) }.getOrNull() ?: return false
-        return parsed.port in 1..65535 || !parsed.rawUserInfo.isNullOrBlank()
+    fun String.normalizeSchemePrefix(): String {
+        val idx = indexOf("://")
+        return if (idx > 0) substring(0, idx).lowercase() + substring(idx) else this
     }
 
-    fun String.parseLink(entities: ArrayList<AbstractBean>, allowHttpSubscription: Boolean) {
-        if (!forSubscription && (startsWith("clash://install-config?") || startsWith("sn://subscription?"))) {
-            throw SubscriptionFoundException(this)
+    fun String.parseLink(
+        entities: ArrayList<AbstractBean>,
+        allowHttpSubscription: Boolean,
+        strictSubscription: Boolean = false,
+    ) {
+        val normalized = normalizeSchemePrefix()
+        if (!forSubscription && (normalized.startsWith("clash://install-config?") || normalized.startsWith("sn://subscription?"))) {
+            throw SubscriptionFoundException(normalized)
         }
 
-        val lower = lowercase()
+        var failure: Throwable? = null
+        val beforeSize = entities.size
+        val lower = normalized.lowercase()
         if (lower.startsWith("sn://")) {
             Logs.d("Try parse universal link")
             runCatching {
-                entities.add(parseUniversal(this))
+                entities.add(parseUniversal(normalized))
             }.onFailure {
+                failure = it
                 Logs.w(it)
             }
         } else if (lower.startsWith("socks://") || lower.startsWith("socks4://") || lower.startsWith("socks4a://") || lower.startsWith(
@@ -194,27 +265,29 @@ suspend fun parseProxies(text: String, forSubscription: Boolean = false): List<A
         ) {
             Logs.d("Try parse socks link")
             runCatching {
-                entities.add(parseSOCKS(this))
+                entities.add(parseSOCKS(normalized))
             }.onFailure {
+                failure = it
                 Logs.w(it)
             }
         } else if (lower.startsWith("http://") || lower.startsWith("https://")) {
             // In subscription payloads, never treat a bare webpage URL (e.g. https://example.com
             // inside an HTTP 200 maintenance page) as an HTTP proxy node unless it declares an
             // explicit proxy port or credentials.
-            if (forSubscription && !hasExplicitProxyPortOrCredentials()) {
+            if (forSubscription && !hasExplicitProxyPortOrCredentials(normalized)) {
                 return
             }
             Logs.d("Try parse http link")
             runCatching {
-                entities.add(parseHttp(this))
+                entities.add(parseHttp(normalized))
             }.onFailure {
+                failure = it
                 Logs.w(it)
                 if (!forSubscription && allowHttpSubscription && pendingSubscriptionLink == null) {
                     pendingSubscriptionLink = HttpUrl.Builder()
                         .scheme("https")
                         .host("install-config")
-                        .addQueryParameter("url", this)
+                        .addQueryParameter("url", normalized)
                         .build()
                         .toString()
                         .replaceFirst("https://", "clash://")
@@ -223,103 +296,156 @@ suspend fun parseProxies(text: String, forSubscription: Boolean = false): List<A
         } else if (lower.startsWith("vmess://")) {
             Logs.d("Try parse v2ray link")
             runCatching {
-                entities.add(parseV2Ray(this))
+                entities.add(parseV2Ray(normalized))
             }.onFailure {
+                failure = it
                 Logs.w(it)
             }
         } else if (lower.startsWith("vless://")) {
             Logs.d("Try parse vless link")
             runCatching {
-                entities.add(parseV2Ray(this))
+                entities.add(parseV2Ray(normalized))
             }.onFailure {
+                failure = it
                 Logs.w(it)
             }
         } else if (lower.startsWith("trojan://")) {
             Logs.d("Try parse trojan link")
             runCatching {
-                entities.add(parseTrojan(this))
+                entities.add(parseTrojan(normalized))
             }.onFailure {
+                failure = it
                 Logs.w(it)
             }
         } else if (lower.startsWith("trojan-go://")) {
             Logs.d("Try parse trojan-go link")
             runCatching {
-                entities.add(parseTrojanGo(this))
+                entities.add(parseTrojanGo(normalized))
             }.onFailure {
+                failure = it
                 Logs.w(it)
             }
         } else if (lower.startsWith("ss://")) {
             Logs.d("Try parse shadowsocks link")
             runCatching {
-                entities.add(parseShadowsocks(this))
+                entities.add(parseShadowsocks(normalized))
             }.onFailure {
+                failure = it
                 Logs.w(it)
             }
         } else if (lower.startsWith("naive+")) {
             Logs.d("Try parse naive link")
             runCatching {
-                entities.add(parseNaive(this))
+                entities.add(parseNaive(normalized))
             }.onFailure {
+                failure = it
                 Logs.w(it)
             }
         } else if (lower.startsWith("hysteria://")) {
             Logs.d("Try parse hysteria1 link")
             runCatching {
-                entities.add(parseHysteria1(this))
+                entities.add(parseHysteria1(normalized))
             }.onFailure {
+                failure = it
                 Logs.w(it)
             }
         } else if (lower.startsWith("hysteria2://") || lower.startsWith("hy2://")) {
             Logs.d("Try parse hysteria2 link")
             runCatching {
-                entities.add(parseHysteria2(this))
+                entities.add(parseHysteria2(normalized))
             }.onFailure {
+                failure = it
                 Logs.w(it)
             }
         } else if (lower.startsWith("tuic://")) {
             Logs.d("Try parse TUIC link")
             runCatching {
-                entities.add(parseTuic(this))
+                entities.add(parseTuic(normalized))
             }.onFailure {
+                failure = it
                 Logs.w(it)
             }
         } else if (lower.startsWith("masque://")) {
             Logs.d("Try parse MASQUE link")
             runCatching {
-                entities.add(parseMasque(this))
+                entities.add(parseMasque(normalized))
             }.onFailure {
+                failure = it
                 Logs.w(it)
             }
         } else if (lower.startsWith("juicity://")) {
             Logs.d("Try parse Juicity link")
             runCatching {
-                entities.add(parseJuicity(this))
+                entities.add(parseJuicity(normalized))
             }.onFailure {
+                failure = it
                 Logs.w(it)
             }
         } else if (lower.startsWith("anytls://")) {
             Logs.d("Try parse anytls link")
             runCatching {
-                entities.add(parseAnytls(this))
+                entities.add(parseAnytls(normalized))
             }.onFailure {
+                failure = it
                 Logs.w(it)
             }
         } else if (lower.startsWith("snell://")) {
             Logs.d("Try parse snell link")
             runCatching {
-                entities.add(moe.matsuri.nb4a.proxy.snell.parseSnell(this))
+                entities.add(moe.matsuri.nb4a.proxy.snell.parseSnell(normalized))
             }.onFailure {
+                failure = it
                 Logs.w(it)
             }
         } else if (lower.startsWith("mieru://") || lower.startsWith("mierus://")) {
             Logs.d("Try parse mieru link")
             runCatching {
-                entities.addAll(parseMieruLinks(this))
+                entities.addAll(parseMieruLinks(normalized))
             }.onFailure {
+                failure = it
+                Logs.w(it)
+            }
+        } else if (lower.startsWith("wg://") || lower.startsWith("wireguard://")) {
+            Logs.d("Try parse wireguard link")
+            runCatching {
+                entities.add(parseWireGuardLink(normalized))
+            }.onFailure {
+                failure = it
                 Logs.w(it)
             }
         }
+
+        if (strictSubscription && isRecognizedSubscriptionProxyUri(this)) {
+            if (failure != null || entities.size == beforeSize) {
+                throw SubscriptionParseException(
+                    "Corrupt or unsupported proxy entry in subscription: ${redactLink()}",
+                )
+            }
+        }
     }
+
+    if (forSubscription) {
+        val strictEntities = ArrayList<AbstractBean>()
+        for (line in linksByLine) {
+            if (isIgnoredSubscriptionMetadataLine(line)) continue
+            val candidates = MULTI_URI_SPLIT_REGEX.split(line)
+            for (candidate in candidates) {
+                val trimmed = candidate.trim()
+                if (trimmed.isEmpty() || isIgnoredSubscriptionMetadataLine(trimmed)) continue
+                trimmed.parseLink(
+                    entities = strictEntities,
+                    allowHttpSubscription = false,
+                    strictSubscription = true,
+                )
+            }
+        }
+        strictEntities.forEach { it.initializeDefaultValues() }
+        return strictEntities
+    }
+
+    val links = linksByLine.flatMap { it.split(' ') }.filter { it.isNotEmpty() }
+    val entities = ArrayList<AbstractBean>()
+    val entitiesByLine = ArrayList<AbstractBean>()
 
     for (link in links) {
         link.parseLink(entities, allowHttpSubscription = false)

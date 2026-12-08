@@ -81,14 +81,43 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
     companion object {
         const val EXTRA_PROFILE_ID = "id"
         const val EXTRA_IS_SUBSCRIPTION = "sub"
+        private const val STATE_EDITING_ID = "state_editing_id"
+        private const val STATE_EDITING_GROUP = "state_editing_group"
+        private const val STATE_IS_SUBSCRIPTION = "state_is_subscription"
+        private const val STATE_DIRTY = "state_dirty"
+        private const val STATE_SESSION_TOKEN = "state_session_token"
+        private const val CACHE_SESSION_TOKEN_KEY = "__profile_editor_session_token"
     }
 
     abstract fun createEntity(): T
     abstract fun T.init()
     abstract fun T.serialize()
 
-    val proxyEntity by lazy { SagerDatabase.proxyDao.getById(DataStore.editingId) }
+    private var cachedProxyEntity: io.nekohasekai.sagernet.database.ProxyEntity? = null
+    private var cachedProxyEntityId: Long = 0L
+
+    val proxyEntity: io.nekohasekai.sagernet.database.ProxyEntity?
+        get() {
+            val id = DataStore.editingId
+            if (id <= 0L) return null
+            if (cachedProxyEntity == null || cachedProxyEntityId != id) {
+                cachedProxyEntity = SagerDatabase.proxyDao.getById(id)
+                cachedProxyEntityId = id
+            }
+            return cachedProxyEntity
+        }
+
     protected var isSubscription by Delegates.notNull<Boolean>()
+    private var editorSessionToken: String = ""
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putLong(STATE_EDITING_ID, DataStore.editingId)
+        outState.putLong(STATE_EDITING_GROUP, DataStore.editingGroup)
+        outState.putBoolean(STATE_IS_SUBSCRIPTION, isSubscription)
+        outState.putBoolean(STATE_DIRTY, DataStore.dirty)
+        outState.putString(STATE_SESSION_TOKEN, editorSessionToken)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -99,24 +128,54 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
             setHomeAsUpIndicator(R.drawable.ic_navigation_close)
         }
 
-        isSubscription = intent.getBooleanExtra(EXTRA_IS_SUBSCRIPTION, false)
-        if (savedInstanceState == null) {
-            val editingId = intent.getLongExtra(EXTRA_PROFILE_ID, 0L)
+        isSubscription = savedInstanceState?.getBoolean(
+            STATE_IS_SUBSCRIPTION,
+            intent.getBooleanExtra(EXTRA_IS_SUBSCRIPTION, false),
+        ) ?: intent.getBooleanExtra(EXTRA_IS_SUBSCRIPTION, false)
+
+        val editingId = savedInstanceState?.getLong(
+            STATE_EDITING_ID,
+            intent.getLongExtra(EXTRA_PROFILE_ID, 0L),
+        ) ?: intent.getLongExtra(EXTRA_PROFILE_ID, 0L)
+
+        val savedToken = savedInstanceState?.getString(STATE_SESSION_TOKEN).orEmpty()
+        val cacheAlive = savedInstanceState != null &&
+            savedToken.isNotEmpty() &&
+            DataStore.profileCacheStore.getString(CACHE_SESSION_TOKEN_KEY) == savedToken
+
+        if (cacheAlive) {
+            editorSessionToken = savedToken
             DataStore.editingId = editingId
+            val savedGroup = savedInstanceState!!.getLong(STATE_EDITING_GROUP, 0L)
+            if (savedGroup > 0L) {
+                DataStore.editingGroup = savedGroup
+            }
+            DataStore.dirty = savedInstanceState.getBoolean(STATE_DIRTY, DataStore.dirty)
+        } else {
+            editorSessionToken = java.util.UUID.randomUUID().toString()
+            DataStore.editingId = editingId
+            val restoredGroup = savedInstanceState?.getLong(STATE_EDITING_GROUP, 0L) ?: 0L
             runOnDefaultDispatcher {
                 if (editingId == 0L) {
-                    DataStore.editingGroup = DataStore.selectedGroupForImport()
+                    DataStore.editingGroup = if (restoredGroup > 0L) {
+                        restoredGroup
+                    } else {
+                        DataStore.selectedGroupForImport()
+                    }
                     createEntity().applyDefaultValues().init()
                 } else {
-                    if (proxyEntity == null) {
+                    val loaded = proxyEntity
+                    if (loaded == null) {
                         onMainDispatcher {
                             finish()
                         }
                         return@runOnDefaultDispatcher
                     }
-                    DataStore.editingGroup = proxyEntity!!.groupId
-                    (proxyEntity!!.requireBean() as T).init()
+                    DataStore.editingGroup = loaded.groupId
+                    (loaded.requireBean() as T).init()
                 }
+                DataStore.profileCacheStore.putString(CACHE_SESSION_TOKEN_KEY, editorSessionToken)
+                DataStore.dirty = false
 
                 onMainDispatcher {
                     if (isFinishing || isDestroyed || supportFragmentManager.isStateSaved) {
@@ -127,10 +186,7 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
                         .commit()
                 }
             }
-
-
         }
-
     }
 
     open suspend fun saveAndExit() {
@@ -219,7 +275,7 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
     }
 
     override fun onPreferenceDataStoreChanged(store: PreferenceDataStore, key: String) {
-        if (key != Key.PROFILE_DIRTY) {
+        if (key != Key.PROFILE_DIRTY && key != CACHE_SESSION_TOKEN_KEY) {
             DataStore.dirty = true
         }
     }

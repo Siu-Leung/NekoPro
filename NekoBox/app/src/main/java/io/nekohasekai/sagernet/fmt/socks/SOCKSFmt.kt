@@ -12,13 +12,14 @@ import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 fun parseSOCKS(link: String): SOCKSBean {
-    val url = ("http://" + link.substringAfter("://")).toHttpUrlOrNull()
+    val trimmed = link.trim()
+    val url = ("http://" + trimmed.substringAfter("://")).toHttpUrlOrNull()
         ?: error("Not supported: ${link.redactLink()}")
 
     return SOCKSBean().apply {
         protocol = when {
-            link.startsWith("socks4://") -> SOCKSBean.PROTOCOL_SOCKS4
-            link.startsWith("socks4a://") -> SOCKSBean.PROTOCOL_SOCKS4A
+            trimmed.startsWith("socks4://", ignoreCase = true) -> SOCKSBean.PROTOCOL_SOCKS4
+            trimmed.startsWith("socks4a://", ignoreCase = true) -> SOCKSBean.PROTOCOL_SOCKS4A
             else -> SOCKSBean.PROTOCOL_SOCKS5
         }
         name = url.fragment

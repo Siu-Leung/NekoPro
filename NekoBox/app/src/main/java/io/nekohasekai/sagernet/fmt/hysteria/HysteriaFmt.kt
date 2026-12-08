@@ -10,9 +10,12 @@ import org.json.JSONObject
 import java.io.File
 
 
+private val HYSTERIA1_SCHEME_REGEX = Regex("^hysteria://", RegexOption.IGNORE_CASE)
+private val HYSTERIA2_SCHEME_REGEX = Regex("^(?:hysteria2|hy2)://", RegexOption.IGNORE_CASE)
+
 // hysteria://host:port?auth=123456&peer=sni.domain&insecure=1|0&upmbps=100&downmbps=100&alpn=hysteria&obfs=xplus&obfsParam=123456#remarks
 fun parseHysteria1(url: String): HysteriaBean {
-    val link = url.replace("hysteria://", "https://").toHttpUrlOrNull() ?: error(
+    val link = HYSTERIA1_SCHEME_REGEX.replaceFirst(url.trim(), "https://").toHttpUrlOrNull() ?: error(
         "invalid hysteria link ${url.redactLink()}"
     )
     return HysteriaBean().apply {
@@ -62,9 +65,7 @@ fun parseHysteria1(url: String): HysteriaBean {
 
 // hysteria2://[auth@]hostname[:port]/?[key=value]&[key=value]...
 fun parseHysteria2(url: String): HysteriaBean {
-    val link = url
-        .replace("hysteria2://", "https://")
-        .replace("hy2://", "https://")
+    val link = HYSTERIA2_SCHEME_REGEX.replaceFirst(url.trim(), "https://")
         .toHttpUrlOrNull() ?: error("invalid hysteria link ${url.redactLink()}")
     return HysteriaBean().apply {
         protocolVersion = 2
@@ -118,8 +119,9 @@ fun HysteriaBean.toUri(): String {
         .port(getFirstPort(serverPorts!!))
         .username(un)
         .password(pw)
-    if (isMultiPort(displayAddress())) {
-        builder.addQueryParameter("mport", serverPorts)
+    val ports = serverPorts.orEmpty()
+    if ('-' in ports || ',' in ports || ':' in ports) {
+        builder.addQueryParameter("mport", ports)
     }
     if (name!!.isNotBlank()) {
         builder.encodedFragment(name!!.urlSafe())
@@ -137,7 +139,7 @@ fun HysteriaBean.toUri(): String {
         builder.addQueryParameter("upmbps", "$uploadMbps")
         builder.addQueryParameter("downmbps", "$downloadMbps")
         if (alpn!!.isNotBlank()) {
-            builder.addQueryParameter("alpn", alpn)
+            builder.addQueryParameter("alpn", alpn!!.listByLineOrComma().joinToString(","))
         }
         if (obfuscation!!.isNotBlank()) {
             builder.addQueryParameter("obfs", "xplus")
@@ -258,9 +260,9 @@ fun HysteriaBean.buildHysteria1Config(port: Int, cacheFile: (() -> File)?): Stri
 
 fun isMultiPort(hyAddr: String): Boolean {
     if (!hyAddr.contains(":")) return false
-    val p = hyAddr.substringAfterLast(":")
-    if (p.contains("-") || p.contains(",")) return true
-    return false
+    val hostSplit = if (hyAddr.startsWith("[")) hyAddr.substringAfter("]:", "") else hyAddr.substringAfter(":")
+    if (hostSplit.isEmpty()) return false
+    return hostSplit.contains("-") || hostSplit.contains(",") || hostSplit.contains(":")
 }
 
 fun getFirstPort(portStr: String): Int {

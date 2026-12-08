@@ -1,11 +1,17 @@
 package io.nekohasekai.sagernet.group
 
+import android.annotation.SuppressLint
 import io.nekohasekai.sagernet.SagerNet
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.io.StringReader
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.Properties
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Metadata and raw body of a locally persisted subscription configuration snapshot,
@@ -15,15 +21,27 @@ import java.util.Properties
  * @property content Raw downloaded or user-edited subscription configuration text.
  * @property userAgent HTTP `User-Agent` that produced this snapshot (or `"local-edit"`).
  * @property updatedAtMs Epoch timestamp in milliseconds when the snapshot was written.
+ * @property revision Monotonically increasing revision counter guarding concurrent edits.
  */
 data class StoredSubscriptionConfig(
     val groupId: Long,
     val content: String,
     val userAgent: String,
     val updatedAtMs: Long,
+    val revision: Long = 0L,
 ) {
     val sizeBytes: Int get() = content.toByteArray(Charsets.UTF_8).size
 }
+
+/**
+ * Compare-and-swap token captured before an asynchronous subscription download begins so an
+ * in-flight refresh can detect and refuse to overwrite a newer local edit saved concurrently.
+ */
+data class SubscriptionSnapshotToken(
+    val revision: Long,
+    val updatedAtMs: Long,
+    val isLocalEdit: Boolean,
+)
 
 /**
  * Manages owner-only (`0600`) local storage of downloaded subscription configuration files
@@ -33,7 +51,7 @@ data class StoredSubscriptionConfig(
 class SubscriptionConfigFileStore(private val baseDirectory: File) {
 
     /**
-     * Atomically writes [content] and its metadata for [groupId].
+     * Atomically writes [content] and its metadata for [groupId], incrementing its revision.
      *
      * @throws IllegalArgumentException if [groupId] is non-positive or [content] exceeds [MAX_CONFIG_BYTES].
      */
@@ -44,44 +62,99 @@ class SubscriptionConfigFileStore(private val baseDirectory: File) {
         updatedAtMs: Long = System.currentTimeMillis(),
     ) {
         require(groupId > 0L) { "groupId must be positive" }
-        val encoded = content.toByteArray(Charsets.UTF_8)
-        require(encoded.size <= MAX_CONFIG_BYTES) {
-            "Subscription configuration exceeds 8 MiB limit"
-        }
+        val encoded = validateAndEncode(content)
         ensureDirectory()
-        writeAtomically(configFile(groupId), encoded)
-        val props = Properties().apply {
-            setProperty("userAgent", userAgent)
-            setProperty("updatedAtMs", updatedAtMs.toString())
+        withGroupLock(groupId) {
+            val currentToken = readTokenUnlocked(groupId)
+            writeSnapshotUnlocked(
+                groupId = groupId,
+                encoded = encoded,
+                userAgent = userAgent,
+                updatedAtMs = updatedAtMs,
+                nextRevision = currentToken.revision + 1L,
+            )
         }
-        val metaBytes = ByteArrayOutputStream().also { out ->
-            props.store(out, null)
-        }.toByteArray()
-        writeAtomically(metaFile(groupId), metaBytes)
+    }
+
+    /**
+     * Atomically writes [content] for [groupId] ONLY if the persisted revision/edit token still
+     * matches [expectedToken] (i.e., no concurrent local edit or save occurred while downloading).
+     *
+     * @return `true` if the snapshot was saved, or `false` if a newer edit superseded [expectedToken].
+     */
+    fun saveIfUnchanged(
+        groupId: Long,
+        expectedToken: SubscriptionSnapshotToken,
+        content: String,
+        userAgent: String,
+        updatedAtMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        require(groupId > 0L) { "groupId must be positive" }
+        val encoded = validateAndEncode(content)
+        ensureDirectory()
+        return withGroupLock(groupId) {
+            val currentToken = readTokenUnlocked(groupId)
+            if (!isTokenUnchanged(expectedToken, currentToken)) {
+                return@withGroupLock false
+            }
+            writeSnapshotUnlocked(
+                groupId = groupId,
+                encoded = encoded,
+                userAgent = userAgent,
+                updatedAtMs = updatedAtMs,
+                nextRevision = currentToken.revision + 1L,
+            )
+            true
+        }
+    }
+
+    /**
+     * Captures the current revision/edit token for [groupId] before starting an async refresh.
+     */
+    fun snapshotToken(groupId: Long): SubscriptionSnapshotToken {
+        if (groupId <= 0L) return SubscriptionSnapshotToken(0L, 0L, false)
+        ensureDirectory()
+        return withGroupLock(groupId) {
+            readTokenUnlocked(groupId)
+        }
+    }
+
+    /**
+     * Returns `true` if the current persisted revision/edit token for [groupId] still matches [expectedToken].
+     */
+    fun matchesToken(groupId: Long, expectedToken: SubscriptionSnapshotToken): Boolean {
+        if (groupId <= 0L) return true
+        if (!baseDirectory.isDirectory) {
+            return expectedToken.revision == 0L && !expectedToken.isLocalEdit
+        }
+        return withGroupLock(groupId) {
+            isTokenUnchanged(expectedToken, readTokenUnlocked(groupId))
+        }
     }
 
     /**
      * Reads the persisted subscription configuration for [groupId], or returns `null` if none exists.
      */
     fun read(groupId: Long): StoredSubscriptionConfig? {
-        if (groupId <= 0L) return null
-        val file = configFile(groupId)
-        if (!file.isFile || file.length() > MAX_CONFIG_BYTES) return null
-        val content = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: return null
-        val props = metaFile(groupId).takeIf { it.isFile }?.let { mf ->
-            runCatching {
-                Properties().apply { load(StringReader(mf.readText(Charsets.UTF_8))) }
-            }.getOrNull()
+        if (groupId <= 0L || !baseDirectory.isDirectory) return null
+        return withGroupLock(groupId) {
+            val file = configFile(groupId)
+            if (!file.isFile || file.length() > MAX_CONFIG_BYTES) return@withGroupLock null
+            val content = runCatching { file.readText(Charsets.UTF_8) }.getOrNull()
+                ?: return@withGroupLock null
+            val props = readMetaPropertiesUnlocked(groupId)
+            val userAgent = props?.getProperty("userAgent").orEmpty()
+            val updatedAtMs = props?.getProperty("updatedAtMs")?.toLongOrNull()?.takeIf { it > 0L }
+                ?: file.lastModified()
+            val revision = props?.getProperty("revision")?.toLongOrNull()?.takeIf { it >= 0L } ?: 0L
+            StoredSubscriptionConfig(
+                groupId = groupId,
+                content = content,
+                userAgent = userAgent,
+                updatedAtMs = updatedAtMs,
+                revision = revision,
+            )
         }
-        val userAgent = props?.getProperty("userAgent").orEmpty()
-        val updatedAtMs = props?.getProperty("updatedAtMs")?.toLongOrNull()?.takeIf { it > 0L }
-            ?: file.lastModified()
-        return StoredSubscriptionConfig(
-            groupId = groupId,
-            content = content,
-            userAgent = userAgent,
-            updatedAtMs = updatedAtMs,
-        )
     }
 
     /**
@@ -99,9 +172,11 @@ class SubscriptionConfigFileStore(private val baseDirectory: File) {
      * Deletes any persisted configuration and metadata files for [groupId].
      */
     fun delete(groupId: Long) {
-        if (groupId <= 0L) return
-        runCatching { configFile(groupId).delete() }
-        runCatching { metaFile(groupId).delete() }
+        if (groupId <= 0L || !baseDirectory.isDirectory) return
+        withGroupLock(groupId) {
+            runCatching { configFile(groupId).delete() }
+            runCatching { metaFile(groupId).delete() }
+        }
     }
 
     /**
@@ -111,8 +186,91 @@ class SubscriptionConfigFileStore(private val baseDirectory: File) {
     fun deleteAll() {
         if (!baseDirectory.isDirectory) return
         baseDirectory.listFiles()?.forEach { file ->
-            if (file.isFile && (file.name.startsWith("group_") || file.name.startsWith(".group_"))) {
+            if (file.isFile &&
+                !file.name.endsWith(".lock") &&
+                (file.name.startsWith("group_") || file.name.startsWith(".group_"))
+            ) {
                 runCatching { file.delete() }
+            }
+        }
+    }
+
+    private fun validateAndEncode(content: String): ByteArray {
+        val encoded = content.toByteArray(Charsets.UTF_8)
+        require(encoded.size <= MAX_CONFIG_BYTES) {
+            "Subscription configuration exceeds 8 MiB limit"
+        }
+        return encoded
+    }
+
+    private fun isTokenUnchanged(
+        expected: SubscriptionSnapshotToken,
+        current: SubscriptionSnapshotToken,
+    ): Boolean {
+        if (current.revision != expected.revision) return false
+        if (current.isLocalEdit && !expected.isLocalEdit) return false
+        if (current.isLocalEdit && current.updatedAtMs != expected.updatedAtMs) return false
+        return true
+    }
+
+    private fun readMetaPropertiesUnlocked(groupId: Long): Properties? {
+        val mf = metaFile(groupId)
+        if (!mf.isFile) return null
+        return runCatching {
+            Properties().apply { load(StringReader(mf.readText(Charsets.UTF_8))) }
+        }.getOrNull()
+    }
+
+    private fun readTokenUnlocked(groupId: Long): SubscriptionSnapshotToken {
+        val cf = configFile(groupId)
+        val props = readMetaPropertiesUnlocked(groupId)
+        if (!cf.isFile && props == null) {
+            return SubscriptionSnapshotToken(revision = 0L, updatedAtMs = 0L, isLocalEdit = false)
+        }
+        val userAgent = props?.getProperty("userAgent").orEmpty()
+        val updatedAtMs = props?.getProperty("updatedAtMs")?.toLongOrNull()?.takeIf { it > 0L }
+            ?: (if (cf.isFile) cf.lastModified() else 0L)
+        val revision = props?.getProperty("revision")?.toLongOrNull()?.takeIf { it > 0L }
+            ?: (if (cf.isFile) 1L else 0L)
+        return SubscriptionSnapshotToken(
+            revision = revision,
+            updatedAtMs = updatedAtMs,
+            isLocalEdit = userAgent == LOCAL_EDIT_USER_AGENT,
+        )
+    }
+
+    private fun writeSnapshotUnlocked(
+        groupId: Long,
+        encoded: ByteArray,
+        userAgent: String,
+        updatedAtMs: Long,
+        nextRevision: Long,
+    ) {
+        writeAtomically(configFile(groupId), encoded)
+        val props = Properties().apply {
+            setProperty("userAgent", userAgent)
+            setProperty("updatedAtMs", updatedAtMs.toString())
+            setProperty("revision", nextRevision.toString())
+        }
+        val metaBytes = ByteArrayOutputStream().also { out ->
+            props.store(out, null)
+        }.toByteArray()
+        writeAtomically(metaFile(groupId), metaBytes)
+    }
+
+    private inline fun <T> withGroupLock(groupId: Long, block: () -> T): T {
+        val jvmMutex = JVM_GROUP_LOCKS.getOrPut(groupId) { Any() }
+        return synchronized(jvmMutex) {
+            ensureDirectory()
+            val lf = lockFile(groupId)
+            if (!lf.exists()) {
+                runCatching { lf.createNewFile() }
+            }
+            restrictToOwner(lf, allowExecute = false)
+            RandomAccessFile(lf, "rw").use { raf ->
+                raf.channel.lock().use {
+                    block()
+                }
             }
         }
     }
@@ -121,6 +279,8 @@ class SubscriptionConfigFileStore(private val baseDirectory: File) {
 
     private fun metaFile(groupId: Long): File = File(baseDirectory, "group_${groupId}.meta.json")
 
+    private fun lockFile(groupId: Long): File = File(baseDirectory, ".group_${groupId}.lock")
+
     private fun ensureDirectory() {
         check(baseDirectory.isDirectory || baseDirectory.mkdirs()) {
             "Unable to create subscription_configs directory"
@@ -128,18 +288,30 @@ class SubscriptionConfigFileStore(private val baseDirectory: File) {
         restrictToOwner(baseDirectory, allowExecute = true)
     }
 
+    @SuppressLint("NewApi")
     private fun writeAtomically(target: File, bytes: ByteArray) {
         val tempFile = File.createTempFile(".${target.name}.", ".tmp", baseDirectory)
         try {
+            // Set 0600 BEFORE writing any plaintext bytes to disk.
+            restrictToOwner(tempFile, allowExecute = false)
             FileOutputStream(tempFile).use { stream ->
                 stream.write(bytes)
                 stream.fd.sync()
             }
-            restrictToOwner(tempFile, allowExecute = false)
-            if (target.exists() && !target.delete()) {
-                error("Unable to overwrite ${target.name}")
+            try {
+                Files.move(
+                    tempFile.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(
+                    tempFile.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
             }
-            check(tempFile.renameTo(target)) { "Unable to commit ${target.name}" }
             restrictToOwner(target, allowExecute = false)
         } finally {
             if (tempFile.exists()) tempFile.delete()
@@ -161,6 +333,7 @@ class SubscriptionConfigFileStore(private val baseDirectory: File) {
     companion object {
         const val MAX_CONFIG_BYTES = 8 * 1024 * 1024
         const val LOCAL_EDIT_USER_AGENT = "local-edit"
+        private val JVM_GROUP_LOCKS = ConcurrentHashMap<Long, Any>()
     }
 }
 
@@ -180,6 +353,18 @@ object SubscriptionConfigStore {
     fun save(groupId: Long, content: String, userAgent: String) {
         delegate.save(groupId, content, userAgent)
     }
+
+    fun saveIfUnchanged(
+        groupId: Long,
+        expectedToken: SubscriptionSnapshotToken,
+        content: String,
+        userAgent: String,
+    ): Boolean = delegate.saveIfUnchanged(groupId, expectedToken, content, userAgent)
+
+    fun snapshotToken(groupId: Long): SubscriptionSnapshotToken = delegate.snapshotToken(groupId)
+
+    fun matchesToken(groupId: Long, expectedToken: SubscriptionSnapshotToken): Boolean =
+        delegate.matchesToken(groupId, expectedToken)
 
     fun read(groupId: Long): StoredSubscriptionConfig? = delegate.read(groupId)
 

@@ -38,7 +38,7 @@ class ShadowsocksBean : AbstractBean(), UdpOverTcpConfigurable {
         method = input.readString()
         password = input.readString()
         plugin = input.readString()
-        sUoT = input.readBoolean()
+        sUoT = if (version >= 2) input.readBoolean() else false
     }
 
     override fun clone(): ShadowsocksBean =

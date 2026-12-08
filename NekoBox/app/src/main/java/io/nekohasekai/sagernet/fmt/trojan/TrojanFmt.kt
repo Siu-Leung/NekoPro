@@ -4,15 +4,22 @@ import io.nekohasekai.sagernet.fmt.v2ray.parseDuckSoft
 import io.nekohasekai.sagernet.ktx.redactLink
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
-fun parseTrojan(server: String): TrojanBean {
+private val TROJAN_SCHEME_REGEX = Regex("^trojan://", RegexOption.IGNORE_CASE)
 
-    val link = server.replace("trojan://", "https://").toHttpUrlOrNull()
+fun parseTrojan(server: String): TrojanBean {
+    val replaced = TROJAN_SCHEME_REGEX.replaceFirst(server.trim(), "https://")
+    val link = replaced.toHttpUrlOrNull()
         ?: error("invalid trojan link ${server.redactLink()}")
+    val rawAuthority = replaced.substringAfter("://").substringBefore('/').substringBefore('?').substringBefore('#')
+    val hasUserInfoColon = rawAuthority.contains('@') && rawAuthority.substringBeforeLast('@').contains(':')
 
     return TrojanBean().apply {
         parseDuckSoft(link)
+        if (hasUserInfoColon && link.encodedPassword.isEmpty()) {
+            password = "${link.username}:"
+        }
         link.queryParameter("allowInsecure")
-            ?.apply { if (this == "1" || this == "true") allowInsecure = true }
+            ?.apply { if (this == "1" || this.equals("true", ignoreCase = true)) allowInsecure = true }
         link.queryParameter("peer")?.apply { if (this.isNotBlank()) sni = this }
     }
 

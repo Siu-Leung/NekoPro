@@ -9,6 +9,12 @@ sealed interface ReloadReason {
     data object ClashApiChanged : ReloadReason
 }
 
+enum class SelectorReloadAction {
+    SKIP_ALREADY_ACTIVE,
+    FAST_SWITCH,
+    FULL_RELOAD,
+}
+
 object ReloadDecision {
     fun requiresFullRebuild(reason: ReloadReason): Boolean {
         return when (reason) {
@@ -20,4 +26,42 @@ object ReloadDecision {
     fun shouldSelectOnly(reason: ReloadReason, currentFingerprint: String, targetFingerprint: String): Boolean {
         return reason is ReloadReason.SelectorOnly && currentFingerprint == targetFingerprint
     }
+
+    fun resolveSelectorAction(
+        reason: ReloadReason,
+        activeProfileId: Long,
+        isConnectingOrConnected: Boolean,
+        isConnectedAndInitialized: Boolean,
+        runningSelectorGroupId: Long,
+        targetGroupId: Long?,
+        targetTag: String?,
+    ): SelectorReloadAction {
+        if (requiresFullRebuild(reason) || reason !is ReloadReason.SelectorOnly) {
+            return SelectorReloadAction.FULL_RELOAD
+        }
+        if (activeProfileId > 0L && activeProfileId == reason.profileId && isConnectingOrConnected) {
+            return SelectorReloadAction.SKIP_ALREADY_ACTIVE
+        }
+        if (isConnectedAndInitialized &&
+            runningSelectorGroupId >= 0L &&
+            targetGroupId != null &&
+            shouldSelectOnly(reason, runningSelectorGroupId.toString(), targetGroupId.toString()) &&
+            !targetTag.isNullOrBlank()
+        ) {
+            return SelectorReloadAction.FAST_SWITCH
+        }
+        return SelectorReloadAction.FULL_RELOAD
+    }
+
+    fun shouldFallbackToFullReload(fastSwitchSucceeded: Boolean): Boolean = !fastSwitchSucceeded
 }
+
+internal fun shouldResetConnectionsForInterfaceTransition(
+    previousConnectedInterface: String?,
+    newInterfaceName: String?,
+): Boolean {
+    val prev = previousConnectedInterface?.takeIf { it.isNotEmpty() } ?: return false
+    val next = newInterfaceName?.takeIf { it.isNotEmpty() } ?: return false
+    return prev != next
+}
+

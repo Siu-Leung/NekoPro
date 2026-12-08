@@ -62,11 +62,20 @@ class SettingsPreferenceFragment : PreferenceFragmentCompat() {
                     val certs = CertificateFactory.getInstance("X.509")
                         .generateCertificates(ByteArrayInputStream(bytes))
                     require(certs.isNotEmpty()) { "No valid X.509 PEM certificate found" }
+                    check(Libcore.updateRootCACerts(bytes)) { "Core rejected PEM certificates" }
                     val target = customRootCaFile()
                     val tmp = File(target.parentFile, "ca.pem.tmp")
-                    tmp.writeBytes(bytes)
-                    check(tmp.renameTo(target)) { "Failed to save ca.pem" }
-                    check(Libcore.updateRootCACerts(bytes)) { "Core rejected PEM certificates" }
+                    try {
+                        tmp.writeBytes(bytes)
+                        @android.annotation.SuppressLint("NewApi")
+                        java.nio.file.Files.move(
+                            tmp.toPath(),
+                            target.toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                        )
+                    } finally {
+                        if (tmp.exists()) tmp.delete()
+                    }
                     onMainDispatcher {
                         if (!isAdded) return@onMainDispatcher
                         updateCustomRootCaSummary()

@@ -56,6 +56,10 @@ class GroupSettingsActivity(
     private var savedSubscriptionLink: String = ""
     private var loadingDnsCandidates = false
     private var dnsCandidatesDialog: AlertDialog? = null
+    private var editorSessionToken: String = ""
+    private var awaitingSubConfigSync: Boolean = false
+    private var preSubConfigManualDns: String = ""
+    private var isSyncingExternalDns: Boolean = false
 
     /** Populate the editor from Room, including manual DNS saved by older releases. */
     fun ProxyGroup.init() {
@@ -249,6 +253,8 @@ class GroupSettingsActivity(
                     Toast.LENGTH_SHORT,
                 ).show()
             } else {
+                awaitingSubConfigSync = true
+                preSubConfigManualDns = DataStore.subscriptionNodeDns
                 startActivity(
                     Intent(this@GroupSettingsActivity, SubscriptionConfigActivity::class.java).apply {
                         putExtra(SubscriptionConfigActivity.EXTRA_GROUP_ID, currentGroupId)
@@ -514,6 +520,60 @@ class GroupSettingsActivity(
 
     companion object {
         const val EXTRA_GROUP_ID = "id"
+        private const val STATE_EDITING_ID = "state_group_editing_id"
+        private const val STATE_DIRTY = "state_group_dirty"
+        private const val STATE_SESSION_TOKEN = "state_group_session_token"
+        private const val STATE_AWAITING_SUB_CONFIG_SYNC = "state_awaiting_sub_config_sync"
+        private const val STATE_PRE_SUB_CONFIG_MANUAL_DNS = "state_pre_sub_config_manual_dns"
+        private const val CACHE_SESSION_TOKEN_KEY = "__group_editor_session_token"
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putLong(STATE_EDITING_ID, DataStore.editingId)
+        outState.putBoolean(STATE_DIRTY, DataStore.dirty)
+        outState.putString(STATE_SESSION_TOKEN, editorSessionToken)
+        outState.putBoolean(STATE_AWAITING_SUB_CONFIG_SYNC, awaitingSubConfigSync)
+        outState.putString(STATE_PRE_SUB_CONFIG_MANUAL_DNS, preSubConfigManualDns)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (awaitingSubConfigSync) {
+            awaitingSubConfigSync = false
+            syncDnsAfterSubscriptionConfigReturn()
+        }
+    }
+
+    private fun syncDnsAfterSubscriptionConfigReturn() {
+        val currentGroupId = DataStore.editingId
+        if (currentGroupId <= 0L) return
+        val snapshotBefore = preSubConfigManualDns
+        lifecycleScope.launch {
+            val freshGroup = withContext(Dispatchers.IO) {
+                SagerDatabase.groupDao.getById(currentGroupId)
+            } ?: return@launch
+            if (isFinishing || isDestroyed) return@launch
+            val freshSub = freshGroup.subscription
+            savedAdoptedDns = !freshSub?.adoptedNodeDns.isNullOrBlank()
+            savedSubscriptionLink = freshSub?.link.orEmpty()
+            val roomManualDns = freshGroup.manualNodeDns().orEmpty()
+            val fragment = supportFragmentManager.findFragmentById(R.id.settings) as? PreferenceFragmentCompat
+            if (roomManualDns != snapshotBefore || DataStore.subscriptionNodeDns == snapshotBefore) {
+                val wasDirty = DataStore.dirty
+                isSyncingExternalDns = true
+                try {
+                    DataStore.subscriptionNodeDns = roomManualDns
+                    fragment?.findPreference<EditTextPreference>(Key.SUBSCRIPTION_NODE_DNS)?.text = roomManualDns
+                    if (fragment != null) updateNodeDnsStatus(fragment)
+                } finally {
+                    isSyncingExternalDns = false
+                }
+                DataStore.dirty = wasDirty
+            } else if (fragment != null) {
+                updateNodeDnsStatus(fragment)
+            }
+        }
     }
 
     @SuppressLint("CommitTransaction")
@@ -526,8 +586,21 @@ class GroupSettingsActivity(
             setHomeAsUpIndicator(R.drawable.ic_navigation_close)
         }
 
-        if (savedInstanceState == null) {
-            val editingId = intent.getLongExtra(EXTRA_GROUP_ID, 0L)
+        awaitingSubConfigSync = savedInstanceState?.getBoolean(STATE_AWAITING_SUB_CONFIG_SYNC, false) ?: false
+        preSubConfigManualDns = savedInstanceState?.getString(STATE_PRE_SUB_CONFIG_MANUAL_DNS).orEmpty()
+
+        val editingId = savedInstanceState?.getLong(
+            STATE_EDITING_ID,
+            intent.getLongExtra(EXTRA_GROUP_ID, 0L),
+        ) ?: intent.getLongExtra(EXTRA_GROUP_ID, 0L)
+
+        val savedToken = savedInstanceState?.getString(STATE_SESSION_TOKEN).orEmpty()
+        val cacheAlive = savedInstanceState != null &&
+            savedToken.isNotEmpty() &&
+            DataStore.profileCacheStore.getString(CACHE_SESSION_TOKEN_KEY) == savedToken
+
+        if (!cacheAlive) {
+            editorSessionToken = java.util.UUID.randomUUID().toString()
             DataStore.editingId = editingId
             runOnDefaultDispatcher {
                 if (editingId == 0L) {
@@ -542,6 +615,7 @@ class GroupSettingsActivity(
                     }
                     entity.init()
                 }
+                DataStore.profileCacheStore.putString(CACHE_SESSION_TOKEN_KEY, editorSessionToken)
 
                 onMainDispatcher {
                     if (isFinishing || isDestroyed || supportFragmentManager.isStateSaved) {
@@ -557,6 +631,9 @@ class GroupSettingsActivity(
             }
 
         } else {
+            editorSessionToken = savedToken
+            DataStore.editingId = editingId
+            DataStore.dirty = savedInstanceState!!.getBoolean(STATE_DIRTY, DataStore.dirty)
             DataStore.profileCacheStore.registerChangeListener(this)
             runOnDefaultDispatcher {
                 val sub = SagerDatabase.groupDao.getById(DataStore.editingId)?.subscription
@@ -627,7 +704,7 @@ class GroupSettingsActivity(
     }
 
     override fun onPreferenceDataStoreChanged(store: PreferenceDataStore, key: String) {
-        if (key != Key.PROFILE_DIRTY) {
+        if (key != Key.PROFILE_DIRTY && key != CACHE_SESSION_TOKEN_KEY && !isSyncingExternalDns) {
             DataStore.dirty = true
         }
         if (key == Key.SUBSCRIPTION_LINK) {

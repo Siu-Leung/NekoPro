@@ -9,14 +9,23 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 
+private val TROJAN_GO_SCHEME_REGEX = Regex("^trojan-go://", RegexOption.IGNORE_CASE)
+
 fun parseTrojanGo(server: String): TrojanGoBean {
-    val link = server.replace("trojan-go://", "https://").toHttpUrlOrNull() ?: error(
+    val replaced = TROJAN_GO_SCHEME_REGEX.replaceFirst(server.trim(), "https://")
+    val link = replaced.toHttpUrlOrNull() ?: error(
         "invalid trojan-go link ${server.redactLink()}"
     )
+    val rawAuthority = replaced.substringAfter("://").substringBefore('/').substringBefore('?').substringBefore('#')
+    val hasUserInfoColon = rawAuthority.contains('@') && rawAuthority.substringBeforeLast('@').contains(':')
     return TrojanGoBean().apply {
         serverAddress = link.host
         serverPort = link.port
-        password = link.username
+        password = if (hasUserInfoColon || link.encodedPassword.isNotEmpty()) {
+            "${link.username}:${link.password}"
+        } else {
+            link.username
+        }
         link.queryParameter("sni")?.let {
             sni = it
         }

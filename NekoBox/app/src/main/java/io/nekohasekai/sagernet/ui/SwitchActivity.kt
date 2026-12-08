@@ -25,11 +25,12 @@ class SwitchActivity : ThemedActivity(R.layout.layout_empty),
     }
 
     override fun returnProfile(profileId: Long) {
-        val old = DataStore.selectedProxy
+        val refreshIds = UiSelectedProfileTracker.onProfileSelected(profileId, DataStore.selectedProxy)
         DataStore.selectedProxy = profileId
         runOnMainDispatcher {
-            ProfileManager.postUpdate(old, true)
-            ProfileManager.postUpdate(profileId, true)
+            refreshIds.forEach { id ->
+                ProfileManager.postUpdate(id, true)
+            }
         }
         SagerNet.reloadService(ReloadReason.SelectorOnly(profileId))
         finish()

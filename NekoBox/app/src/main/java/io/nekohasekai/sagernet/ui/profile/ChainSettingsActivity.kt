@@ -27,23 +27,91 @@ import io.nekohasekai.sagernet.databinding.LayoutProfileBinding
 import io.nekohasekai.sagernet.fmt.internal.ChainBean
 import io.nekohasekai.sagernet.ktx.*
 import io.nekohasekai.sagernet.ui.ProfileSelectActivity
+import io.nekohasekai.sagernet.ui.reorderRemoveInsert
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import moe.matsuri.nb4a.Protocols.getProtocolColor
 
+internal fun chainTransitivelyReaches(
+    startChainId: Long,
+    targetProfileId: Long,
+    lookupChainHops: (Long) -> List<Long>?,
+    visited: MutableSet<Long> = HashSet(),
+): Boolean {
+    if (startChainId <= 0L || targetProfileId <= 0L) return false
+    if (startChainId == targetProfileId) return true
+    if (!visited.add(startChainId)) return false
+    val hops = lookupChainHops(startChainId) ?: return false
+    if (targetProfileId in hops) return true
+    for (hopId in hops) {
+        if (chainTransitivelyReaches(hopId, targetProfileId, lookupChainHops, visited)) {
+            return true
+        }
+    }
+    return false
+}
+
+internal fun isChainHopCandidateAllowed(
+    editingChainId: Long,
+    currentHops: List<Pair<Long, Int>>,
+    replacingSlotIndex: Int,
+    candidateId: Long,
+    candidateType: Int,
+    lookupChainHops: (Long) -> List<Long>?,
+): Boolean {
+    if (editingChainId > 0L && candidateId == editingChainId) return false
+    if (candidateType == ProxyEntity.TYPE_CHAIN && editingChainId > 0L) {
+        if (chainTransitivelyReaches(candidateId, editingChainId, lookupChainHops)) {
+            return false
+        }
+    }
+    for ((index, existing) in currentHops.withIndex()) {
+        if (replacingSlotIndex >= 0 && index == replacingSlotIndex) continue
+        val (existingId, existingType) = existing
+        if (existingType == ProxyEntity.TYPE_CHAIN && candidateType == ProxyEntity.TYPE_CHAIN) {
+            if (existingId == candidateId) return false
+            if (chainTransitivelyReaches(existingId, candidateId, lookupChainHops)) return false
+            if (chainTransitivelyReaches(candidateId, existingId, lookupChainHops)) return false
+        }
+    }
+    return true
+}
+
 class ChainSettingsActivity : ProfileSettingsActivity<ChainBean>(R.layout.layout_chain_settings) {
+
+    companion object {
+        private const val STATE_CHAIN_PROXY_IDS = "state_chain_proxy_ids"
+        private const val STATE_REPLACING = "state_chain_replacing"
+    }
 
     override fun createEntity() = ChainBean()
 
     val proxyList = ArrayList<ProxyEntity>()
+    @Volatile
+    private var initialLoadCompleted = false
+    private val initialLoadDone = CompletableDeferred<Unit>()
+    private var pendingRestoredIds: LongArray? = null
+
+    private fun syncProxyIdsToCache() {
+        DataStore.serverProtocol = proxyList.joinToString(",") { it.id.toString() }
+    }
 
     override fun ChainBean.init() {
         DataStore.profileName = name!!
-        DataStore.serverProtocol = proxies!!.joinToString(",")
+        val idsToLoad = pendingRestoredIds?.toList() ?: proxies.orEmpty()
+        DataStore.serverProtocol = idsToLoad.joinToString(",")
     }
 
     override fun ChainBean.serialize() {
         name = DataStore.profileName
         proxies = proxyList.map { it.id }.toMutableList()
         initializeDefaultValues()
+    }
+
+    override suspend fun saveAndExit() {
+        initialLoadDone.await()
+        super.saveAndExit()
     }
 
     override fun PreferenceFragmentCompat.createPreferences(
@@ -57,8 +125,28 @@ class ChainSettingsActivity : ProfileSettingsActivity<ChainBean>(R.layout.layout
     lateinit var configurationAdapter: ProxiesAdapter
     lateinit var layoutManager: LinearLayoutManager
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        val snapshotIds = if (initialLoadCompleted) {
+            proxyList.map { it.id }.toLongArray()
+        } else {
+            pendingRestoredIds ?: DataStore.serverProtocol.split(",")
+                .mapNotNull { it.trim().takeIf(String::isNotEmpty)?.toLongOrNull() }
+                .toLongArray()
+        }
+        outState.putLongArray(STATE_CHAIN_PROXY_IDS, snapshotIds)
+        outState.putInt(STATE_REPLACING, replacing)
+        super.onSaveInstanceState(outState)
+    }
+
     @SuppressLint("InlinedApi")
     override fun onCreate(savedInstanceState: Bundle?) {
+        if (savedInstanceState != null) {
+            replacing = savedInstanceState.getInt(STATE_REPLACING, 0)
+            pendingRestoredIds = savedInstanceState.getLongArray(STATE_CHAIN_PROXY_IDS)
+            pendingRestoredIds?.let { ids ->
+                DataStore.serverProtocol = ids.joinToString(",")
+            }
+        }
         super.onCreate(savedInstanceState)
 
         supportActionBar!!.setTitle(R.string.chain_settings)
@@ -121,29 +209,40 @@ class ChainSettingsActivity : ProfileSettingsActivity<ChainBean>(R.layout.layout
     inner class ProxiesAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
         suspend fun reload() {
-            val idList = DataStore.serverProtocol.split(",")
-                .mapNotNull { it.takeIf { it.isNotBlank() }?.toLong() }
-            if (idList.isNotEmpty()) {
-                val profiles = ProfileManager.getProfiles(idList).map { it.id to it }.toMap()
-                for (id in idList) {
-                    proxyList.add(profiles[id] ?: continue)
+            val idList = (pendingRestoredIds?.toList()
+                ?: DataStore.serverProtocol.split(",")
+                    .mapNotNull { it.trim().takeIf(String::isNotEmpty)?.toLongOrNull() })
+            val loaded = withContext(Dispatchers.IO) {
+                if (idList.isEmpty()) {
+                    emptyList()
+                } else {
+                    val profiles = ProfileManager.getProfiles(idList).associateBy { it.id }
+                    idList.mapNotNull { profiles[it] }
                 }
             }
             onMainDispatcher {
+                proxyList.clear()
+                proxyList.addAll(loaded)
+                pendingRestoredIds = null
+                initialLoadCompleted = true
+                initialLoadDone.complete(Unit)
                 notifyDataSetChanged()
             }
         }
 
         fun move(from: Int, to: Int) {
-            val toMove = proxyList[to - 1]
-            proxyList[to - 1] = proxyList[from - 1]
-            proxyList[from - 1] = toMove
-            notifyItemMoved(from, to)
-            DataStore.dirty = true
+            if (proxyList.reorderRemoveInsert(from - 1, to - 1)) {
+                syncProxyIdsToCache()
+                notifyItemMoved(from, to)
+                DataStore.dirty = true
+            }
         }
 
         fun remove(index: Int) {
-            proxyList.removeAt(index - 1)
+            val listIndex = index - 1
+            if (listIndex !in proxyList.indices) return
+            proxyList.removeAt(listIndex)
+            syncProxyIdsToCache()
             notifyItemRemoved(index)
             DataStore.dirty = true
         }
@@ -178,29 +277,18 @@ class ChainSettingsActivity : ProfileSettingsActivity<ChainBean>(R.layout.layout
 
     }
 
-    fun testProfileAllowed(profile: ProxyEntity): Boolean {
-        if (profile.id == DataStore.editingId) return false
-
-        for (entity in proxyList) {
-            if (testProfileContains(entity, profile)) return false
-        }
-
-        return true
-    }
-
-    fun testProfileContains(profile: ProxyEntity, anotherProfile: ProxyEntity): Boolean {
-        if (profile.type != 8 || anotherProfile.type != 8) return false
-        if (profile.id == anotherProfile.id) return true
-        val proxies = profile.chainBean!!.proxies!!
-        if (proxies.contains(anotherProfile.id)) return true
-        if (proxies.isNotEmpty()) {
-            for (entity in ProfileManager.getProfiles(proxies)) {
-                if (testProfileContains(entity, anotherProfile)) {
-                    return true
-                }
-            }
-        }
-        return false
+    fun testProfileAllowed(profile: ProxyEntity, currentHopsSnapshot: List<Pair<Long, Int>>): Boolean {
+        return isChainHopCandidateAllowed(
+            editingChainId = DataStore.editingId,
+            currentHops = currentHopsSnapshot,
+            replacingSlotIndex = replacing - 1,
+            candidateId = profile.id,
+            candidateType = profile.type,
+            lookupChainHops = { chainId ->
+                val ent = ProfileManager.getProfile(chainId)
+                if (ent?.type == ProxyEntity.TYPE_CHAIN) ent.chainBean?.proxies else null
+            },
+        )
     }
 
     var replacing = 0
@@ -208,29 +296,35 @@ class ChainSettingsActivity : ProfileSettingsActivity<ChainBean>(R.layout.layout
     val selectProfileForAdd =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { (resultCode, data) ->
             if (resultCode == Activity.RESULT_OK) runOnDefaultDispatcher {
-                DataStore.dirty = true
-
+                initialLoadDone.await()
+                val currentSnapshot = onMainDispatcher {
+                    proxyList.map { it.id to it.type }
+                }
                 val profile = ProfileManager.getProfile(
                     data!!.getLongExtra(
                         ProfileSelectActivity.EXTRA_PROFILE_ID, 0
                     )
-                )!!
+                ) ?: return@runOnDefaultDispatcher
 
-                if (!testProfileAllowed(profile)) {
+                if (!testProfileAllowed(profile, currentSnapshot)) {
                     onMainDispatcher {
                         MaterialAlertDialogBuilder(this@ChainSettingsActivity).setTitle(R.string.circular_reference)
                             .setMessage(R.string.circular_reference_sum)
                             .setPositiveButton(android.R.string.ok, null).show()
                     }
                 } else {
-                    configurationList.post {
-                        if (replacing != 0) {
+                    onMainDispatcher {
+                        DataStore.dirty = true
+                        if (replacing > 0 && replacing - 1 in proxyList.indices) {
                             proxyList[replacing - 1] = profile
+                            syncProxyIdsToCache()
                             configurationAdapter.notifyItemChanged(replacing)
                         } else {
                             proxyList.add(profile)
+                            syncProxyIdsToCache()
                             configurationAdapter.notifyItemInserted(proxyList.size)
                         }
+                        replacing = 0
                     }
                 }
             }

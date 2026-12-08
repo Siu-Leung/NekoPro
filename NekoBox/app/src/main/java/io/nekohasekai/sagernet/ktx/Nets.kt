@@ -12,16 +12,21 @@ import java.net.Socket
 fun linkBuilder() = HttpUrl.Builder().scheme("https")
 
 fun HttpUrl.Builder.toLink(scheme: String, appendDefaultPort: Boolean = true): String {
-    var url = build()
+    val url = build()
     val defaultPort = HttpUrl.defaultPort(url.scheme)
-    var replace = false
+    val afterScheme = url.toString().substring(url.scheme.length + 3)
     if (appendDefaultPort && url.port == defaultPort) {
-        url = url.newBuilder().port(14514).build()
-        replace = true
+        val authorityEnd = afterScheme.indexOfAny(charArrayOf('/', '?', '#')).let {
+            if (it == -1) afterScheme.length else it
+        }
+        val authorityHostPart = afterScheme.substring(0, authorityEnd)
+            .substringAfterLast(']')
+            .substringAfterLast('@')
+        if (!authorityHostPart.contains(':')) {
+            return "$scheme://${afterScheme.substring(0, authorityEnd)}:$defaultPort${afterScheme.substring(authorityEnd)}"
+        }
     }
-    return url.toString().replace("${url.scheme}://", "$scheme://").let {
-        if (replace) it.replace(":14514", ":$defaultPort") else it
-    }
+    return "$scheme://$afterScheme"
 }
 
 fun String.isIpAddress(): Boolean {

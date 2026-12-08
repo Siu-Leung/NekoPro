@@ -101,11 +101,12 @@ object SingBoxDnsServerParser {
                 val rawPath = uriForParse.rawPath.orEmpty()
                 val rawQuery = uriForParse.rawQuery.orEmpty()
                 val fullPath = buildString {
-                    if (rawPath.isNotEmpty() && rawPath != "/") {
+                    if (rawPath.isNotEmpty()) {
                         append(rawPath)
+                    } else if (rawQuery.isNotEmpty()) {
+                        append("/dns-query")
                     }
                     if (rawQuery.isNotEmpty()) {
-                        if (isEmpty()) append("/dns-query")
                         append('?')
                         append(rawQuery)
                     }

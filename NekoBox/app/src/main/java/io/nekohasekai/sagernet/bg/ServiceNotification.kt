@@ -69,7 +69,10 @@ class ServiceNotification(
         val updatedTitle = if (currentHide != lastHideNodeAddress) {
             lastHideNodeAddress = currentHide
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                service.data.proxy?.profile?.let { genTitle(it) }
+                service.data.proxy?.let { proxy ->
+                    val activeEntity = SagerDatabase.proxyDao.getById(proxy.activeProfileId) ?: proxy.profile
+                    genTitle(activeEntity)
+                }
             }
         } else {
             null
@@ -214,16 +217,28 @@ class ServiceNotification(
                 } else {
                     FOREGROUND_SERVICE_TYPE_SPECIAL_USE
                 }
-                (service as Service).startForeground(notificationId, built, fgsType)
+                try {
+                    (service as Service).startForeground(notificationId, built, fgsType)
+                } catch (se: SecurityException) {
+                    // WHY: On Android 14+, starting VpnService with `systemExempted` before VPN
+                    // consent is granted throws SecurityException; fall back to `specialUse` /
+                    // untyped startForeground so immediate shutdown never triggers FGS timeout crash.
+                    Logs.w(se)
+                    runCatching {
+                        (service as Service).startForeground(
+                            notificationId,
+                            built,
+                            FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+                        )
+                    }.recoverCatching {
+                        (service as Service).startForeground(notificationId, built)
+                    }
+                }
             } else {
                 (service as Service).startForeground(notificationId, built)
             }
         } catch (e: Exception) {
-            Toast.makeText(
-                SagerNet.application,
-                "startForeground: $e",
-                Toast.LENGTH_LONG
-            ).show()
+            Logs.w(e)
         }
     }
 
@@ -241,13 +256,23 @@ class ServiceNotification(
         NotificationManagerCompat.from(service as Service).notify(notificationId, it.build())
     }
 
+    @Volatile
+    private var destroyed = false
+
     fun destroy() {
+        if (destroyed) return
+        destroyed = true
         listenPostSpeed = false
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            (service as Service).stopForeground(Service.STOP_FOREGROUND_REMOVE)
-        } else {
-            (service as Service).stopForeground(true)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                (service as Service).stopForeground(Service.STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                (service as Service).stopForeground(true)
+            }
         }
-        service.unregisterReceiver(this)
+        runCatching {
+            service.unregisterReceiver(this)
+        }
     }
 }

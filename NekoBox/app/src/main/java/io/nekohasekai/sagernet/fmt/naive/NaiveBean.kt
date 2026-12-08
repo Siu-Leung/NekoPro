@@ -17,6 +17,8 @@ class NaiveBean : AbstractBean(), UdpOverTcpConfigurable {
     @JvmField var insecureConcurrency: Int? = null
     override var sUoT: Boolean? = null
 
+    override fun canTCPing(): Boolean = !proto.equals("quic", ignoreCase = true)
+
     override fun initializeDefaultValues() {
         if (serverPort == null) serverPort = 443
         super.initializeDefaultValues()

@@ -70,12 +70,15 @@ class NativeInterface : BoxPlatformInterface, NB4AInterface {
         return PackageCache[packageName] ?: 0
     }
 
-    // TODO: 'getter for connectionInfo: WifiInfo!' is deprecated
     override fun wifiState(): String {
-        val wifiManager =
-            app.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        val connectionInfo = wifiManager.connectionInfo
-        return "${connectionInfo.ssid},${connectionInfo.bssid}"
+        return runCatching {
+            val wifiManager =
+                app.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                    ?: return@runCatching ","
+            @Suppress("DEPRECATION")
+            val connectionInfo = wifiManager.connectionInfo ?: return@runCatching ","
+            formatWifiState(connectionInfo.ssid, connectionInfo.bssid)
+        }.getOrDefault(",")
     }
 
     // nb4a interface
@@ -99,6 +102,7 @@ class NativeInterface : BoxPlatformInterface, NB4AInterface {
                 val ent = SagerDatabase.proxyDao.getById(id) ?: return@runOnDefaultDispatcher
                 // WHY: Persist active profile directly in `:bg` so SwitchActivity and Clash API
                 // outbound switches stay consistent even when MainActivity is unbound.
+                proxy.activeProfileId = id
                 DataStore.selectedProxy = id
                 DataStore.currentProfile = id
                 // traffic & title
@@ -115,4 +119,23 @@ class NativeInterface : BoxPlatformInterface, NB4AInterface {
         }
     }
 
+}
+
+internal fun formatWifiState(rawSsid: String?, rawBssid: String?): String {
+    val cleanedSsid = rawSsid
+        ?.trim()
+        ?.takeUnless { it.equals("<unknown ssid>", ignoreCase = true) }
+        ?.let { s ->
+            if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+                s.substring(1, s.length - 1)
+            } else {
+                s
+            }
+        }
+        .orEmpty()
+    val cleanedBssid = rawBssid
+        ?.trim()
+        ?.takeUnless { it.equals("02:00:00:00:00:00", ignoreCase = true) }
+        .orEmpty()
+    return "$cleanedSsid,$cleanedBssid"
 }

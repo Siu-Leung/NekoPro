@@ -24,7 +24,7 @@ class WireGuardBean : AbstractBean() {
         if (privateKey == null) privateKey = ""
         if (peerPublicKey == null) peerPublicKey = ""
         if (peerPreSharedKey == null) peerPreSharedKey = ""
-        if (mtu == null) mtu = 1420
+        if (mtu == null || mtu!! <= 0) mtu = 1420
         if (reserved == null) reserved = ""
         if (allowedIps == null) allowedIps = ""
         if (persistentKeepalive == null) persistentKeepalive = 0

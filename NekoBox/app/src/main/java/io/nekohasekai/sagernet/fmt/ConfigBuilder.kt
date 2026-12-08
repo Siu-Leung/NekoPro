@@ -92,7 +92,12 @@ fun buildConfig(
     val globalOutbounds = HashMap<Long, String>()
     val groupDirectOutbounds = LinkedHashMap<Long, String>()
     val groupNodeDnsPlan = GroupNodeDnsPlan(Logs::w)
-    val selectorNames = ArrayList<String>()
+    val selectorTagAllocator = SelectorTagAllocator(
+        extractCustomOutboundTags(
+            if (!forTest) DataStore.globalCustomConfig else null,
+            proxy.requireBean().customConfigJson,
+        )
+    )
     val group = SagerDatabase.groupDao.getById(proxy.groupId)
 
     /**
@@ -117,49 +122,18 @@ fun buildConfig(
         }.getOrDefault(emptyList())
     }
 
-    fun ProxyEntity.resolveChainInternal(visited: MutableSet<Long> = hashSetOf()): MutableList<ProxyEntity> {
-        if (!visited.add(id)) {
-            Logs.w("Detected proxy chain cycle at profile $id, breaking cycle")
-            return mutableListOf()
-        }
-        val bean = requireBean()
-        if (bean is ChainBean) {
-            val beans = SagerDatabase.proxyDao.getEntities(bean.proxies!!)
-            val beansMap = beans.associateBy { it.id }
-            val beanList = ArrayList<ProxyEntity>()
-            for (proxyId in bean.proxies!!) {
-                val item = beansMap[proxyId] ?: continue
-                beanList.addAll(item.resolveChainInternal(HashSet(visited)))
-            }
-            return beanList.asReversed()
-        }
-        return mutableListOf(this)
-    }
-
-    fun selectorName(name_: String): String {
-        var name = name_
-        var count = 0
-        while (selectorNames.contains(name)) {
-            count++
-            name = "$name_-$count"
-        }
-        selectorNames.add(name)
-        return name
-    }
+    fun selectorName(name_: String): String = selectorTagAllocator.allocate(name_)
 
     fun ProxyEntity.resolveChain(): MutableList<ProxyEntity> {
         val thisGroup = SagerDatabase.groupDao.getById(groupId)
         val frontProxy = thisGroup?.frontProxy?.takeIf { it > 0 && it != id }?.let { SagerDatabase.proxyDao.getById(it) }
         val landingProxy = thisGroup?.landingProxy?.takeIf { it > 0 && it != id }?.let { SagerDatabase.proxyDao.getById(it) }
-        val visited = hashSetOf<Long>()
-        val list = resolveChainInternal(visited)
-        if (frontProxy != null) {
-            list.addAll(frontProxy.resolveChainInternal(HashSet(visited)))
-        }
-        if (landingProxy != null) {
-            list.addAll(0, landingProxy.resolveChainInternal(HashSet(visited)))
-        }
-        return list
+        return resolveChainHops(
+            root = this,
+            lookupEntities = { ids -> SagerDatabase.proxyDao.getEntities(ids).associateBy { it.id } },
+            frontProxy = frontProxy,
+            landingProxy = landingProxy,
+        )
     }
 
     val isGlobalMode = DataStore.routeMode == 1
@@ -199,12 +173,13 @@ fun buildConfig(
         val enableClashApi = DataStore.enableClashAPI && !forExport
         val needCacheFile = !forExport && (DataStore.enableCacheFile || useFakeDns)
         if (!forTest && (enableClashApi || needCacheFile)) experimental = ExperimentalOptions().apply {
-            if (enableClashApi) clash_api = ClashAPIOptions().apply {
-                external_controller = "127.0.0.1:9090"
-                secret = ClashApiSecret.value
+            if (enableClashApi) {
                 val uiDirName = if (DataStore.dashboardPanel == "yacd") "yacd" else "metacubexd"
-                external_ui = java.io.File(SagerNet.application.filesDir, uiDirName).absolutePath
-                access_control_allow_private_network = true
+                clash_api = buildClashApiOptions(
+                    secretValue = ClashApiSecret.value,
+                    externalUiPath = java.io.File(SagerNet.application.filesDir, uiDirName).absolutePath,
+                    yacdUrl = DataStore.yacdURL,
+                )
             }
             if (needCacheFile) cache_file = CacheFile().apply {
                 enabled = true
@@ -302,13 +277,7 @@ fun buildConfig(
         // sing-box 1.11+ 迁移: sniff / domain_strategy 从 inbound 顶层
         // 移到 route rule actions (legacy inbound fields 在 1.13 已移除)
         if (needSniff) {
-            route.rules.add(Rule_DefaultOptions().apply {
-                // Preserve the legacy inbound scope. Internal mapping
-                // inbounds carry proxy handshakes and must not be sniffed.
-                inbound = listOf("tun-in", TAG_MIXED)
-                action = "sniff"
-                sniff_override_destination = needSniffOverride
-            })
+            route.rules.add(buildSniffRouteRule(needSniffOverride = needSniffOverride, forExport = forExport))
         }
         if (DataStore.resolveDestination) {
             route.rules.add(Rule_DefaultOptions().apply {
@@ -421,6 +390,7 @@ fun buildConfig(
                 }
 
                 // now tagOut is determined
+                selectorTagAllocator.reserve(tagOut)
                 if (needGlobal) {
                     if (existingGlobalTag != null) {
                         return@forEachIndexed
@@ -484,8 +454,10 @@ fun buildConfig(
                         else -> throw IllegalStateException("can't reach")
                     }
 
-                    // internal mux
-                    if (!muxApplied) {
+                    val earlyCustomType = ((currentOutbound as? CustomSingBoxOption)
+                        ?.getBasicMap()?.get("type") as? String)?.lowercase()
+                    // internal mux (skip vless_xhttp since it delegates to Mihomo and ignores sing-box smux)
+                    if (!muxApplied && shouldAttachMultiplex(currentOutbound, earlyCustomType)) {
                         val muxObj = proxyEntity.singMux()
                         if (muxObj != null && muxObj.enabled) {
                             muxApplied = true
@@ -599,6 +571,7 @@ fun buildConfig(
                                 val mappingOutbound = if (externalGroupResolverTag != null) {
                                     groupDirectOutbounds.getOrPut(proxyEntity.groupId) {
                                         val directTag = "direct-group-${proxyEntity.groupId}"
+                                        selectorTagAllocator.reserve(directTag)
                                         outbounds.add(Outbound().apply {
                                             this.tag = directTag
                                             type = "direct"
@@ -643,7 +616,15 @@ fun buildConfig(
                 if (it.type == TYPE_CONFIG && (it.requireBean() as? ConfigBean)?.type == 0) {
                     return@forEach
                 }
-                tagMap[it.id] = buildChain(it.id, it)
+                if (it.type == ProxyEntity.TYPE_CHAIN && it.id != proxy.id) {
+                    runCatching { buildChain(it.id, it) }
+                        .onSuccess { builtTag -> tagMap[it.id] = builtTag }
+                        .onFailure { err ->
+                            Logs.w("Skipping broken non-selected chain '${it.displayName()}' in selector group: ${err.message}")
+                        }
+                } else {
+                    tagMap[it.id] = buildChain(it.id, it)
+                }
             }
             outbounds.add(0, Outbound_SelectorOptions().apply {
                 type = "selector"
@@ -654,14 +635,14 @@ fun buildConfig(
         } else {
             buildChain(0, proxy)
         }
-        // build outbounds from route item
-        extraProxies.forEach { (key, p) ->
-            tagMap[key] = buildChain(key, p)
+        // build outbounds from route item (reuse existing tag if already built in selector group)
+        populateExtraProxyTags(extraProxies.keys, tagMap) { key ->
+            buildChain(key, extraProxies.getValue(key))
         }
 
         // apply user rules
         for (rule in extraRules) {
-            if (rule.packages.isNotEmpty()) {
+            val uidList = if (rule.packages.isNotEmpty()) {
                 PackageCache.awaitLoadSync()
                 if (!isVPN) {
                     runOnMainDispatcher {
@@ -672,15 +653,18 @@ fun buildConfig(
                         ).show()
                     }
                 }
+                val resolvedUids = resolvePackageUids(rule.packages) { pkg -> PackageCache[pkg] }
+                if (shouldSkipPackageScopedRule(rule.packages, isVPN, resolvedUids)) {
+                    continue
+                }
+                resolvedUids
+            } else {
+                emptyList()
             }
-            val uidList = rule.packages.map {
-                PackageCache[it]?.takeIf { uid -> uid >= 1000 }
-            }.toHashSet().filterNotNull()
             val ruleSets = mutableListOf<RuleSet>()
 
             val ruleObj = Rule_DefaultOptions().apply {
                 if (uidList.isNotEmpty()) {
-                    PackageCache.awaitLoadSync()
                     user_id = uidList
                 }
                 var domainList: List<String>? = null
@@ -742,49 +726,23 @@ fun buildConfig(
                         rule.protocol.isNotBlank() ||
                         rule.config.isNotBlank()
 
+                val resolvedOutboundTag = resolveRuleOutboundTag(
+                    outId = rule.outbound,
+                    mainProxyId = proxy.id,
+                    buildSelector = buildSelector,
+                    tagMap = tagMap,
+                )
+
                 if (!hasNonDnsConditions) {
-                    when (val outId = rule.outbound) {
-                        -1L -> {
-                            userDNSRuleList += makeDnsRuleObj().apply { server = "dns-direct" }
-                        }
-
-                        0L -> {
-                            if (useFakeDns) userDNSRuleList += makeDnsRuleObj().apply {
-                                server = "dns-fake"
-                                inbound = listOf("tun-in")
-                                query_type = listOf("A", "AAAA")
-                            }
-                            userDNSRuleList += makeDnsRuleObj().apply {
-                                server = "dns-remote"
-                            }
-                        }
-
-                        -2L -> {
-                            userDNSRuleList += makeDnsRuleObj().apply {
-                                action = "predefined"
-                                rcode = "NOERROR"
-                            }
-                        }
-
-                        else -> if (outId > 0L && (outId == proxy.id || tagMap.containsKey(outId))) {
-                            if (useFakeDns) userDNSRuleList += makeDnsRuleObj().apply {
-                                server = "dns-fake"
-                                inbound = listOf("tun-in")
-                                query_type = listOf("A", "AAAA")
-                            }
-                            userDNSRuleList += makeDnsRuleObj().apply {
-                                server = "dns-remote"
-                            }
-                        }
-                    }
+                    userDNSRuleList += buildUserRuleDnsRules(
+                        outId = rule.outbound,
+                        resolvedOutboundTag = resolvedOutboundTag,
+                        useFakeDns = useFakeDns,
+                        makeBaseRule = ::makeDnsRuleObj,
+                    )
                 }
 
-                outbound = when (val outId = rule.outbound) {
-                    0L -> TAG_PROXY
-                    -1L -> TAG_BYPASS
-                    -2L -> TAG_BLOCK
-                    else -> if (outId == proxy.id) TAG_PROXY else tagMap[outId] ?: ""
-                }
+                outbound = resolvedOutboundTag
 
                 _hack_custom_config = rule.config
             }
@@ -862,60 +820,13 @@ fun buildConfig(
             tag = "dns-local"
         })
 
-        if (directDNS.isEmpty()) {
-            throw Exception("No direct DNS, check your settings!")
-        }
-        if (forExport) {
-            // Upstream sing-box 1.14 does not implement NekoPro's private `type: "fallback"` transport.
-            dns.servers.add(
-                SingBoxDnsServerParser.parse(
-                    rawAddress = directDNS.first(),
-                    tag = "dns-direct",
-                    defaultDetour = null,
-                    domainResolver = "dns-local",
-                )
+        dns.servers.addAll(
+            buildDirectDnsServers(
+                directDNS = directDNS,
+                forExport = forExport,
+                allowSystemFallbackForEncrypted = DataStore.directDnsSystemFallback,
             )
-        } else {
-            val directMemberTags = ArrayList<String>()
-            val directSubServers = ArrayList<DNSServerOptions>()
-            var hasLocalFallback = false
-            directDNS.distinct().forEach { addr ->
-                val parsed = SingBoxDnsServerParser.parse(
-                    rawAddress = addr,
-                    tag = "dns-direct-${directSubServers.size + 1}",
-                    defaultDetour = null,
-                    domainResolver = "dns-local",
-                )
-                if (parsed.type == "local") {
-                    if (!hasLocalFallback) {
-                        directMemberTags.add("dns-local")
-                        hasLocalFallback = true
-                    }
-                } else {
-                    directSubServers.add(parsed)
-                    directMemberTags.add(parsed.tag)
-                }
-            }
-            // WHY: Public direct resolvers (e.g., AliDNS 223.5.5.5) periodically return SERVFAIL for
-            // private/newer airport TLDs (e.g., .sbs/.top) that carrier/Wi-Fi DNS (`dns-local`) resolves cleanly.
-            // Automatic failover to `dns-local` preserves primary speed while eliminating single-resolver SERVFAIL.
-            if (!hasLocalFallback) {
-                directMemberTags.add("dns-local")
-            }
-            if (directSubServers.isEmpty()) {
-                dns.servers.add(DNSServerOptions().apply {
-                    type = "local"
-                    tag = "dns-direct"
-                })
-            } else {
-                dns.servers.addAll(directSubServers)
-                dns.servers.add(DNSServerOptions().apply {
-                    type = "fallback"
-                    tag = "dns-direct"
-                    servers = directMemberTags
-                })
-            }
-        }
+        )
 
         val hasProxyTarget = outbounds.any {
             (it as? Outbound)?.tag == TAG_PROXY ||
@@ -957,13 +868,6 @@ fun buildConfig(
             SingBoxOptionsUtil.domainStrategy(if (forTest) "dns-direct" else "dns-remote")
         )
         dns.final_ = if (forTest) "dns-direct" else "dns-remote"
-
-        // dns object user rules
-        if (enableDnsRouting && !isGlobalMode) {
-            userDNSRuleList.forEach {
-                if (!it.checkEmpty()) dns.rules.add(it)
-            }
-        }
 
         if (forTest) {
             // WHY: Ephemeral test instances (SpeedTest, URLTest, topology exit probe) must still honor
@@ -1014,63 +918,15 @@ fun buildConfig(
                         inet6_range = "fc00::/18"
                     }
                 })
-                dns.rules.add(DNSRule_DefaultOptions().apply {
-                    inbound = listOf("tun-in")
-                    query_type = listOf("A", "AAAA")
-                    server = "dns-fake"
-                    disable_cache = true
-                })
-                dns.rules.add(DNSRule_DefaultOptions().apply {
-                    inbound = listOf("tun-in")
-                    query_type = listOf("HTTPS", "SVCB")
-                    action = "predefined"
-                    rcode = "NOERROR"
-                })
             }
-            // Answer RFC1918/link-local/ULA reverse DNS locally instead of waiting for remote DNS timeouts.
-            dns.rules.add(0, DNSRule_DefaultOptions().apply {
-                domain_suffix = listOf(
-                    "10.in-addr.arpa",
-                    "127.in-addr.arpa",
-                    "168.192.in-addr.arpa",
-                    "18.198.in-addr.arpa",
-                    "19.198.in-addr.arpa",
-                    "254.169.in-addr.arpa",
-                    "16.172.in-addr.arpa",
-                    "17.172.in-addr.arpa",
-                    "18.172.in-addr.arpa",
-                    "19.172.in-addr.arpa",
-                    "20.172.in-addr.arpa",
-                    "21.172.in-addr.arpa",
-                    "22.172.in-addr.arpa",
-                    "23.172.in-addr.arpa",
-                    "24.172.in-addr.arpa",
-                    "25.172.in-addr.arpa",
-                    "26.172.in-addr.arpa",
-                    "27.172.in-addr.arpa",
-                    "28.172.in-addr.arpa",
-                    "29.172.in-addr.arpa",
-                    "30.172.in-addr.arpa",
-                    "31.172.in-addr.arpa",
-                    "d.f.ip6.arpa",
-                    "c.f.ip6.arpa",
-                    "8.e.f.ip6.arpa",
-                    "9.e.f.ip6.arpa",
-                    "a.e.f.ip6.arpa",
-                    "b.e.f.ip6.arpa",
-                )
-                action = "predefined"
-                rcode = "NXDOMAIN"
-            })
-            // Bootstrap and legacy direct targets keep their priority over ordinary DNS rules.
-            if (domainListDNSDirectForce.isNotEmpty()) {
-                dns.rules.add(0, DNSRule_DefaultOptions().apply {
-                    makeSingBoxRule(domainListDNSDirectForce.toHashSet().toList())
-                    server = "dns-direct"
-                })
-            }
-            // Only exact node-hostname requests are covered. Normal website and FakeIP rules stay intact.
-            dns.rules.addAll(0, groupNodeDnsRules)
+            dns.rules = assembleRuntimeDnsRules(
+                groupNodeDnsRules = groupNodeDnsRules,
+                directForceDomains = domainListDNSDirectForce,
+                userDnsRules = userDNSRuleList,
+                enableDnsRouting = enableDnsRouting,
+                isGlobalMode = isGlobalMode,
+                useFakeDns = useFakeDns,
+            )
         }
 
         if (!forTest) _hack_custom_config = DataStore.globalCustomConfig
@@ -1088,6 +944,400 @@ fun buildConfig(
         )
     }
 
+}
+
+internal val RESERVED_OUTBOUND_TAGS: Set<String> = setOf(
+    TAG_PROXY,
+    TAG_DIRECT,
+    TAG_BYPASS,
+    TAG_BLOCK,
+    "dns-out",
+)
+
+internal val ENCRYPTED_DNS_SERVER_TYPES: Set<String> = setOf("https", "h3", "tls", "quic")
+
+internal fun customHttpsOriginOrNull(rawUrl: String?): String? {
+    val trimmed = rawUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val parsed = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return null
+    val scheme = parsed.scheme?.lowercase(java.util.Locale.ROOT) ?: return null
+    if (scheme != "https") return null
+    val host = parsed.host?.lowercase(java.util.Locale.ROOT)?.takeIf { it.isNotBlank() } ?: return null
+    val portSuffix = if (parsed.port > 0 && parsed.port != 443) ":${parsed.port}" else ""
+    return "https://$host$portSuffix"
+}
+
+internal fun buildClashApiOptions(
+    secretValue: String,
+    externalUiPath: String,
+    yacdUrl: String?,
+): ClashAPIOptions = ClashAPIOptions().apply {
+    val customHttpsOrigin = customHttpsOriginOrNull(yacdUrl)
+    external_controller = "127.0.0.1:9090"
+    secret = secretValue
+    external_ui = externalUiPath
+    access_control_allow_origin = buildList {
+        add("http://127.0.0.1:9090")
+        add("http://localhost:9090")
+        customHttpsOrigin?.let(::add)
+    }
+    access_control_allow_private_network = customHttpsOrigin != null
+}
+
+internal fun buildSniffRouteRule(
+    needSniffOverride: Boolean,
+    forExport: Boolean,
+): Rule_DefaultOptions = Rule_DefaultOptions().apply {
+    // Preserve the legacy inbound scope. Internal mapping
+    // inbounds carry proxy handshakes and must not be sniffed.
+    inbound = listOf("tun-in", TAG_MIXED)
+    action = "sniff"
+    if (!forExport) {
+        sniff_override_destination = needSniffOverride
+    }
+}
+
+internal fun extractCustomOutboundTags(vararg configJsons: String?): Set<String> {
+    val tags = LinkedHashSet<String>()
+    for (raw in configJsons) {
+        if (raw.isNullOrBlank()) continue
+        runCatching {
+            val map = gson.fromJson(raw, Map::class.java) ?: return@runCatching
+            for (section in listOf("outbounds", "endpoints")) {
+                val entries = map[section] as? List<*> ?: continue
+                for (entry in entries) {
+                    val tag = ((entry as? Map<*, *>)?.get("tag") as? String)?.trim()
+                    if (!tag.isNullOrEmpty()) {
+                        tags.add(tag)
+                    }
+                }
+            }
+        }
+    }
+    return tags
+}
+
+internal class SelectorTagAllocator(extraReservedTags: Iterable<String> = emptyList()) {
+    private val usedTags = HashSet<String>(RESERVED_OUTBOUND_TAGS).apply {
+        extraReservedTags.forEach { tag ->
+            val trimmed = tag.trim()
+            if (trimmed.isNotEmpty()) add(trimmed)
+        }
+    }
+
+    fun reserve(tag: String) {
+        if (tag.isNotEmpty()) {
+            usedTags.add(tag)
+        }
+    }
+
+    fun allocate(rawName: String): String {
+        val base = rawName.ifBlank { "node" }
+        var candidate = base
+        var count = 0
+        while (!usedTags.add(candidate)) {
+            count++
+            candidate = "$base-$count"
+        }
+        return candidate
+    }
+}
+
+internal fun shouldAttachMultiplex(
+    outbound: SingBoxOption,
+    customType: String? = null,
+): Boolean = outbound !is Outbound_VLESSXHTTPOptions && customType?.lowercase() != "vless_xhttp"
+
+internal fun populateExtraProxyTags(
+    extraProxyIds: Iterable<Long>,
+    tagMap: MutableMap<Long, String>,
+    build: (Long) -> String,
+) {
+    for (key in extraProxyIds) {
+        if (!tagMap.containsKey(key)) {
+            tagMap[key] = build(key)
+        }
+    }
+}
+
+internal fun resolveChainHops(
+    root: ProxyEntity,
+    lookupEntities: (List<Long>) -> Map<Long, ProxyEntity>,
+    frontProxy: ProxyEntity? = null,
+    landingProxy: ProxyEntity? = null,
+    onWarning: (String) -> Unit = Logs::w,
+): MutableList<ProxyEntity> {
+    fun resolveInternal(entity: ProxyEntity, visited: MutableSet<Long>): MutableList<ProxyEntity> {
+        if (!visited.add(entity.id)) {
+            onWarning("Detected proxy chain cycle at profile ${entity.id}, breaking cycle")
+            return mutableListOf()
+        }
+        val bean = entity.requireBean()
+        if (bean is ChainBean) {
+            val proxyIds = bean.proxies.orEmpty()
+            if (proxyIds.isEmpty()) {
+                throw IllegalStateException(
+                    "Chain '${entity.displayName()}' has no configured hops; please reconfigure it"
+                )
+            }
+            val beansMap = lookupEntities(proxyIds)
+            val beanList = ArrayList<ProxyEntity>()
+            for (proxyId in proxyIds) {
+                val item = beansMap[proxyId]
+                    ?: throw IllegalStateException(
+                        "Chain '${entity.displayName()}' is missing hop #$proxyId; please reconfigure it"
+                    )
+                val resolvedHop = resolveInternal(item, HashSet(visited))
+                if (resolvedHop.isEmpty()) {
+                    throw IllegalStateException(
+                        "Chain '${entity.displayName()}' hop #$proxyId resolved to empty; please reconfigure it"
+                    )
+                }
+                beanList.addAll(resolvedHop)
+            }
+            return beanList.asReversed()
+        }
+        return mutableListOf(entity)
+    }
+
+    val visited = hashSetOf<Long>()
+    val list = resolveInternal(root, visited)
+    if (frontProxy != null) {
+        list.addAll(resolveInternal(frontProxy, HashSet(visited)))
+    }
+    if (landingProxy != null) {
+        list.addAll(0, resolveInternal(landingProxy, HashSet(visited)))
+    }
+    return list
+}
+
+internal fun resolvePackageUids(
+    packages: Collection<String>,
+    lookupUid: (String) -> Int?,
+): List<Int> = packages.mapNotNull { pkg ->
+    lookupUid(pkg)?.takeIf { uid -> uid >= 1000 }
+}.distinct()
+
+internal fun shouldSkipPackageScopedRule(
+    packages: Set<String>,
+    isVPN: Boolean,
+    resolvedUids: List<Int>,
+): Boolean {
+    if (packages.isEmpty()) return false
+    return !isVPN || resolvedUids.isEmpty()
+}
+
+internal fun resolveRuleOutboundTag(
+    outId: Long,
+    mainProxyId: Long,
+    buildSelector: Boolean,
+    tagMap: Map<Long, String>,
+): String = when (outId) {
+    0L -> TAG_PROXY
+    -1L -> TAG_BYPASS
+    -2L -> TAG_BLOCK
+    else -> if (buildSelector) {
+        tagMap[outId] ?: ""
+    } else if (outId == mainProxyId) {
+        TAG_PROXY
+    } else {
+        tagMap[outId] ?: ""
+    }
+}
+
+internal fun buildUserRuleDnsRules(
+    outId: Long,
+    resolvedOutboundTag: String,
+    useFakeDns: Boolean,
+    makeBaseRule: () -> DNSRule_DefaultOptions,
+): List<DNSRule_DefaultOptions> = when (outId) {
+    -1L -> listOf(makeBaseRule().apply { server = "dns-direct" })
+    0L -> buildProxyTargetDnsRules(useFakeDns, makeBaseRule)
+    -2L -> listOf(
+        makeBaseRule().apply {
+            action = "predefined"
+            rcode = "NOERROR"
+        }
+    )
+    else -> if (outId > 0L && resolvedOutboundTag.isNotEmpty()) {
+        buildProxyTargetDnsRules(useFakeDns, makeBaseRule)
+    } else {
+        emptyList()
+    }
+}
+
+private fun buildProxyTargetDnsRules(
+    useFakeDns: Boolean,
+    makeBaseRule: () -> DNSRule_DefaultOptions,
+): List<DNSRule_DefaultOptions> = buildList {
+    if (useFakeDns) {
+        add(makeBaseRule().apply {
+            server = "dns-fake"
+            inbound = listOf("tun-in")
+            query_type = listOf("A", "AAAA")
+        })
+        add(makeBaseRule().apply {
+            inbound = listOf("tun-in")
+            query_type = listOf("HTTPS", "SVCB")
+            action = "predefined"
+            rcode = "NOERROR"
+        })
+    }
+    add(makeBaseRule().apply {
+        server = "dns-remote"
+    })
+}
+
+internal fun buildPrivatePtrDnsRule(): DNSRule_DefaultOptions = DNSRule_DefaultOptions().apply {
+    query_type = listOf("PTR")
+    domain_suffix = listOf(
+        "10.in-addr.arpa",
+        "127.in-addr.arpa",
+        "168.192.in-addr.arpa",
+        "18.198.in-addr.arpa",
+        "19.198.in-addr.arpa",
+        "254.169.in-addr.arpa",
+        "16.172.in-addr.arpa",
+        "17.172.in-addr.arpa",
+        "18.172.in-addr.arpa",
+        "19.172.in-addr.arpa",
+        "20.172.in-addr.arpa",
+        "21.172.in-addr.arpa",
+        "22.172.in-addr.arpa",
+        "23.172.in-addr.arpa",
+        "24.172.in-addr.arpa",
+        "25.172.in-addr.arpa",
+        "26.172.in-addr.arpa",
+        "27.172.in-addr.arpa",
+        "28.172.in-addr.arpa",
+        "29.172.in-addr.arpa",
+        "30.172.in-addr.arpa",
+        "31.172.in-addr.arpa",
+        "d.f.ip6.arpa",
+        "c.f.ip6.arpa",
+        "8.e.f.ip6.arpa",
+        "9.e.f.ip6.arpa",
+        "a.e.f.ip6.arpa",
+        "b.e.f.ip6.arpa",
+    )
+    action = "predefined"
+    rcode = "NXDOMAIN"
+}
+
+internal fun assembleRuntimeDnsRules(
+    groupNodeDnsRules: List<DNSRule_DefaultOptions>,
+    directForceDomains: Collection<String>,
+    userDnsRules: List<DNSRule_DefaultOptions>,
+    enableDnsRouting: Boolean,
+    isGlobalMode: Boolean,
+    useFakeDns: Boolean,
+): MutableList<DNSRule_DefaultOptions> {
+    val rules = mutableListOf<DNSRule_DefaultOptions>()
+    // Only exact node-hostname requests are covered. Normal website and FakeIP rules stay intact.
+    if (groupNodeDnsRules.isNotEmpty()) {
+        rules.addAll(groupNodeDnsRules)
+    }
+    // Bootstrap and legacy direct targets keep their priority over ordinary DNS rules.
+    if (directForceDomains.isNotEmpty()) {
+        rules.add(DNSRule_DefaultOptions().apply {
+            makeSingBoxRule(directForceDomains.toHashSet().toList())
+            server = "dns-direct"
+        })
+    }
+    if (enableDnsRouting && !isGlobalMode) {
+        userDnsRules.forEach {
+            if (!it.checkEmpty()) rules.add(it)
+        }
+    }
+    // Answer RFC1918/link-local/ULA/FakeIP reverse DNS locally AFTER user rules so user-configured
+    // LAN reverse lookup rules take precedence, instead of waiting for remote DNS timeouts.
+    rules.add(buildPrivatePtrDnsRule())
+    if (useFakeDns) {
+        rules.add(DNSRule_DefaultOptions().apply {
+            inbound = listOf("tun-in")
+            query_type = listOf("A", "AAAA")
+            server = "dns-fake"
+            disable_cache = true
+        })
+        rules.add(DNSRule_DefaultOptions().apply {
+            inbound = listOf("tun-in")
+            query_type = listOf("HTTPS", "SVCB")
+            action = "predefined"
+            rcode = "NOERROR"
+        })
+    }
+    return rules
+}
+
+internal fun buildDirectDnsServers(
+    directDNS: List<String>,
+    forExport: Boolean,
+    allowSystemFallbackForEncrypted: Boolean = false,
+): List<DNSServerOptions> {
+    if (directDNS.isEmpty()) {
+        throw Exception("No direct DNS, check your settings!")
+    }
+    if (forExport) {
+        // Upstream sing-box 1.14 does not implement NekoPro's private `type: "fallback"` transport.
+        return listOf(
+            SingBoxDnsServerParser.parse(
+                rawAddress = directDNS.first(),
+                tag = "dns-direct",
+                defaultDetour = null,
+                domainResolver = "dns-local",
+            )
+        )
+    }
+    val directMemberTags = ArrayList<String>()
+    val directSubServers = ArrayList<DNSServerOptions>()
+    var hasLocalFallback = false
+    var hasCleartextResolver = false
+    directDNS.distinct().forEach { addr ->
+        val parsed = SingBoxDnsServerParser.parse(
+            rawAddress = addr,
+            tag = "dns-direct-${directSubServers.size + 1}",
+            defaultDetour = null,
+            domainResolver = "dns-local",
+        )
+        if (parsed.type == "local") {
+            hasCleartextResolver = true
+            if (!hasLocalFallback) {
+                directMemberTags.add("dns-local")
+                hasLocalFallback = true
+            }
+        } else {
+            if (parsed.type !in ENCRYPTED_DNS_SERVER_TYPES) {
+                hasCleartextResolver = true
+            }
+            directSubServers.add(parsed)
+            directMemberTags.add(parsed.tag)
+        }
+    }
+    // Only auto-append cleartext `dns-local` fallback when cleartext/system resolvers are in use or
+    // explicitly opted in; never silently downgrade encrypted-only direct DNS (`https`/`h3`/`tls`/`quic`).
+    if (!hasLocalFallback && (hasCleartextResolver || allowSystemFallbackForEncrypted)) {
+        directMemberTags.add("dns-local")
+    }
+    return when {
+        directSubServers.isEmpty() -> listOf(
+            DNSServerOptions().apply {
+                type = "local"
+                tag = "dns-direct"
+            }
+        )
+        directMemberTags.size == 1 && directSubServers.size == 1 -> listOf(
+            directSubServers.single().apply {
+                tag = "dns-direct"
+            }
+        )
+        else -> buildList {
+            addAll(directSubServers)
+            add(DNSServerOptions().apply {
+                type = "fallback"
+                tag = "dns-direct"
+                servers = directMemberTags
+            })
+        }
+    }
 }
 
 @Suppress("UNCHECKED_CAST")

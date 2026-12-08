@@ -231,19 +231,23 @@ abstract class BoxInstance(
 
     @Suppress("EXPERIMENTAL_API_USAGE")
     override fun close() {
+        if (::box.isInitialized) {
+            box.close()
+        }
+
         for (instance in externalInstances.values) {
             runCatching {
                 instance.close()
             }
         }
 
-        deleteCacheFiles()
-
-        if (::processes.isInitialized) processes.close(GlobalScope + Dispatchers.IO)
-
-        if (::box.isInitialized) {
-            box.close()
+        if (::processes.isInitialized) {
+            runBlocking {
+                processes.closeAndJoin()
+            }
         }
+
+        deleteCacheFiles()
     }
 
 }

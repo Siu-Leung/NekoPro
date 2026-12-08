@@ -28,6 +28,7 @@ class VpnService : BaseVpnService(),
         const val FAKEDNS_VLAN4_CLIENT = "198.18.0.0"
         const val PRIVATE_VLAN6_CLIENT = "fdfe:dcba:9876::1"
         const val PRIVATE_VLAN6_ROUTER = "fdfe:dcba:9876::2"
+        const val FAKEDNS_VLAN6_CLIENT = "fc00::"
 
     }
 
@@ -36,6 +37,7 @@ class VpnService : BaseVpnService(),
     private var metered = false
 
     override var upstreamInterfaceName: String? = null
+    override var lastConnectedInterfaceName: String? = null
 
     override suspend fun startProcesses() {
         DataStore.vpnService = this
@@ -72,16 +74,25 @@ class VpnService : BaseVpnService(),
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (DataStore.serviceMode == Key.MODE_VPN) {
             if (prepare(this) != null) {
-                startActivity(
-                    Intent(
-                        this, VpnRequestActivity::class.java
-                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                )
+                runCatching {
+                    startActivity(
+                        Intent(
+                            this, VpnRequestActivity::class.java
+                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                }.onFailure { Logs.w(it) }
             } else return super<BaseService.Interface>.onStartCommand(intent, flags, startId)
         }
-        // We were started via startForegroundService(): we must call startForeground()
-        // before stopping, otherwise Android 8+ crashes the process.
-        if (data.notification == null) data.notification = createNotification("").apply { showImmediate() }
+        // We were started via startForegroundService(): satisfy startForeground() safely
+        // before stopping so Android 8+/14+ neither throws ForegroundServiceDidNotStartInTimeException
+        // nor leaks a ServiceNotification BroadcastReceiver.
+        runCatching {
+            if (data.notification == null) {
+                data.notification = createNotification("").apply { showImmediate() }
+            } else {
+                data.notification?.showImmediate()
+            }
+        }.onFailure { Logs.w(it) }
         stopRunner()
         return Service.START_NOT_STICKY
     }
@@ -113,26 +124,20 @@ class VpnService : BaseVpnService(),
         }
 
         // route
-        if (DataStore.bypassLan) {
-            if (ipv6Mode != IPv6Mode.ONLY) {
-                resources.getStringArray(R.array.bypass_private_route).forEach {
-                    val subnet = Subnet.fromString(it)!!
-                    builder.addRoute(subnet.address.hostAddress!!, subnet.prefixSize)
-                }
-                builder.addRoute(PRIVATE_VLAN4_ROUTER, 32)
-                builder.addRoute(FAKEDNS_VLAN4_CLIENT, 15)
-            }
-            // https://issuetracker.google.com/issues/149636790
-            if (ipv6Mode != IPv6Mode.DISABLE) {
-                builder.addRoute("2000::", 3)
+        val ipv4BypassSubnets = if (DataStore.bypassLan && ipv6Mode != IPv6Mode.ONLY) {
+            resources.getStringArray(R.array.bypass_private_route).map {
+                val subnet = Subnet.fromString(it)!!
+                VpnRouteSpec(subnet.address.hostAddress!!, subnet.prefixSize)
             }
         } else {
-            if (ipv6Mode != IPv6Mode.ONLY) {
-                builder.addRoute("0.0.0.0", 0)
-            }
-            if (ipv6Mode != IPv6Mode.DISABLE) {
-                builder.addRoute("::", 0)
-            }
+            emptyList()
+        }
+        computeVpnRoutes(
+            ipv6Mode = ipv6Mode,
+            bypassLan = DataStore.bypassLan,
+            ipv4BypassSubnets = ipv4BypassSubnets,
+        ).forEach { routeSpec ->
+            builder.addRoute(routeSpec.address, routeSpec.prefixLength)
         }
 
         updateUnderlyingNetwork(builder)
@@ -234,10 +239,46 @@ class VpnService : BaseVpnService(),
     override fun onRevoke() = stopRunner()
 
     override fun onDestroy() {
+        data.notification?.destroy()
+        data.notification = null
         libcore.Libcore.stopProtectServer()
         DataStore.vpnService = null
         data.close()
         data.binder.close()
         super.onDestroy()
+    }
+}
+
+internal data class VpnRouteSpec(
+    val address: String,
+    val prefixLength: Int,
+)
+
+internal fun computeVpnRoutes(
+    ipv6Mode: Int,
+    bypassLan: Boolean,
+    ipv4BypassSubnets: List<VpnRouteSpec> = emptyList(),
+): List<VpnRouteSpec> = buildList {
+    val hasIpv4 = ipv6Mode != IPv6Mode.ONLY
+    val hasIpv6 = ipv6Mode != IPv6Mode.DISABLE
+    if (bypassLan) {
+        if (hasIpv4) {
+            addAll(ipv4BypassSubnets)
+            add(VpnRouteSpec(VpnService.PRIVATE_VLAN4_ROUTER, 32))
+            add(VpnRouteSpec(VpnService.FAKEDNS_VLAN4_CLIENT, 15))
+        }
+        // https://issuetracker.google.com/issues/149636790
+        if (hasIpv6) {
+            add(VpnRouteSpec("2000::", 3))
+            add(VpnRouteSpec(VpnService.PRIVATE_VLAN6_ROUTER, 128))
+            add(VpnRouteSpec(VpnService.FAKEDNS_VLAN6_CLIENT, 18))
+        }
+    } else {
+        if (hasIpv4) {
+            add(VpnRouteSpec("0.0.0.0", 0))
+        }
+        if (hasIpv6) {
+            add(VpnRouteSpec("::", 0))
+        }
     }
 }

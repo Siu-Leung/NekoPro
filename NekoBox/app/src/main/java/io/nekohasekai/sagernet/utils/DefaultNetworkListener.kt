@@ -24,7 +24,9 @@ object DefaultNetworkListener {
             val response = CompletableDeferred<Network>()
         }
 
-        class Stop(val key: Any) : NetworkMessage()
+        class Stop(val key: Any) : NetworkMessage() {
+            val ack = CompletableDeferred<Unit>()
+        }
 
         class Put(val network: Network) : NetworkMessage()
         class Update(val network: Network) : NetworkMessage()
@@ -47,11 +49,14 @@ object DefaultNetworkListener {
                     network
                 )
             }
-            is NetworkMessage.Stop -> if (listeners.isNotEmpty() && // was not empty
-                listeners.remove(message.key) != null && listeners.isEmpty()
-            ) {
-                network = null
-                unregister()
+            is NetworkMessage.Stop -> {
+                if (listeners.isNotEmpty() && // was not empty
+                    listeners.remove(message.key) != null && listeners.isEmpty()
+                ) {
+                    network = null
+                    unregister()
+                }
+                message.ack.complete(Unit)
             }
 
             is NetworkMessage.Put -> {
@@ -93,7 +98,10 @@ object DefaultNetworkListener {
         response.await()
     }
 
-    suspend fun stop(key: Any) = networkActor.send(NetworkMessage.Stop(key))
+    suspend fun stop(key: Any) = NetworkMessage.Stop(key).run {
+        networkActor.send(this)
+        ack.await()
+    }
 
     // NB: this runs in ConnectivityThread, and this behavior cannot be changed until API 26
     private object Callback : ConnectivityManager.NetworkCallback() {
@@ -160,5 +168,13 @@ object DefaultNetworkListener {
         }
     }
 
-    private fun unregister() = SagerNet.connectivity.unregisterNetworkCallback(Callback)
+    private fun unregister() {
+        if (fallback) {
+            fallback = false
+            return
+        }
+        runCatching {
+            SagerNet.connectivity.unregisterNetworkCallback(Callback)
+        }.onFailure { Logs.w(it) }
+    }
 }

@@ -3,6 +3,7 @@ package io.nekohasekai.sagernet.ui
 import com.google.common.net.InetAddresses
 import com.google.gson.JsonElement
 import com.google.gson.JsonParser
+import io.nekohasekai.sagernet.database.RuleEntity
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -17,6 +18,27 @@ internal data class ConnectionRuleDraft(
 ) {
     val displayName: String
         get() = domain ?: requireNotNull(ip).let { if (':' in it) "[$it]" else it }
+
+    /**
+     * Prefills a [RuleEntity] draft without combining `domains` with `ip` or `port`.
+     *
+     * WHY: In `sing-box`, setting `domains` alongside `ip` or `port` requires all conditions to
+     * match (AND semantics) and disables DNS rule mirroring (`hasNonDnsConditions = true` in
+     * `ConfigBuilder`), breaking FakeIP / direct DNS routing as well as alternate ports or
+     * multi-IP CDNs for that domain. Only pure-IP drafts prefill `ip` and `port` by default.
+     */
+    fun toRuleEntity(): RuleEntity = RuleEntity().apply {
+        name = displayName
+        if (domain != null) {
+            domains = "full:$domain"
+            ip = ""
+            port = ""
+        } else {
+            domains = ""
+            ip = this@ConnectionRuleDraft.ip?.let { if (':' in it) "$it/128" else "$it/32" }.orEmpty()
+            port = if (this@ConnectionRuleDraft.port > 0) this@ConnectionRuleDraft.port.toString() else ""
+        }
+    }
 
     companion object {
         private val domainLabel = Regex("[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
@@ -36,6 +58,19 @@ internal data class ConnectionRuleDraft(
         }
     }
 }
+
+internal data class PostRuleSaveUiAction(
+    val notifyRequiresRuleMode: Boolean,
+    val promptServiceReload: Boolean,
+)
+
+internal fun evaluatePostRuleSaveAction(
+    routeMode: Int,
+    canStopService: Boolean,
+): PostRuleSaveUiAction = PostRuleSaveUiAction(
+    notifyRequiresRuleMode = routeMode != 0,
+    promptServiceReload = canStopService,
+)
 
 internal fun parseConnectionRuleDrafts(json: String): List<ConnectionRuleDraft> {
     val snapshot = JsonParser.parseString(json)

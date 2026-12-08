@@ -16,12 +16,30 @@ import java.io.FileOutputStream
 import java.io.IOException
 
 object SendLog {
+    private const val STALE_LOG_MAX_AGE_MS = 24L * 60 * 60 * 1000
+
+    internal fun cleanupStaleLogFiles(
+        logDir: File,
+        nowMs: Long = System.currentTimeMillis(),
+        maxAgeMs: Long = STALE_LOG_MAX_AGE_MS,
+    ) {
+        if (!logDir.isDirectory) return
+        logDir.listFiles()?.forEach { candidate ->
+            if (candidate.isFile && nowMs - candidate.lastModified() > maxAgeMs) {
+                runCatching { candidate.delete() }
+            }
+        }
+    }
+
     // Create full log and send
     fun sendLog(context: Context, title: String) {
+        val logDir = File(app.cacheDir, "log").also { it.mkdirs() }
+        cleanupStaleLogFiles(logDir)
         val logFile = File.createTempFile(
             "$title ",
             ".log",
-            File(app.cacheDir, "log").also { it.mkdirs() })
+            logDir,
+        )
 
         var report = CrashHandler.buildReportHeader()
 
@@ -31,17 +49,18 @@ object SendLog {
 
         val hidePrivacy = io.nekohasekai.sagernet.database.DataStore.hideNodeAddress
         fun sanitizeChunk(raw: String): String {
-            val base = moe.matsuri.nb4a.Protocols.sanitizeErrorMessage(raw)
+            val base = moe.matsuri.nb4a.Protocols.sanitizeLogText(raw)
             return if (hidePrivacy) io.nekohasekai.sagernet.ipinfo.AddressRedactor.scrub(base) else base
         }
 
         try {
-            val process = Runtime.getRuntime().exec(arrayOf("logcat", "-d"))
+            val process = ProcessBuilder("logcat", "-d")
+                .redirectErrorStream(true)
+                .start()
             try {
+                process.outputStream.close()
                 val logcatText = process.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
                 logFile.appendText(sanitizeChunk(logcatText))
-                process.errorStream.close()
-                process.outputStream.close()
                 process.waitFor()
             } finally {
                 process.destroy()

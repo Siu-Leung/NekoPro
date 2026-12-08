@@ -30,11 +30,31 @@ import com.google.gson.GsonBuilder
 
 class ConfigEditActivity : ThemedActivity() {
 
+    companion object {
+        private const val STATE_DIRTY = "state_config_edit_dirty"
+        private const val STATE_KEY = "state_config_edit_key"
+        private const val STATE_USE_CONFIG_STORE = "state_config_edit_use_config_store"
+        private const val STATE_DRAFT_ID = "state_config_edit_draft_id"
+    }
+
     private val configFormatter = GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create()
 
     var dirty = false
     var key = Key.SERVER_CONFIG
     var useConfigStore = false
+    private var draftId: String = ""
+    private var suppressDirtyTracking = false
+
+    private fun draftFile(): java.io.File {
+        val dir = java.io.File(cacheDir, "config_edit_drafts").apply { mkdirs() }
+        return java.io.File(dir, "draft_$draftId.json")
+    }
+
+    private fun deleteDraftFile() {
+        if (draftId.isNotEmpty()) {
+            runCatching { draftFile().delete() }
+        }
+    }
 
     class UnsavedChangesDialogFragment : AlertDialogFragment<Empty, Empty>() {
         override fun AlertDialog.Builder.prepare(listener: DialogInterface.OnClickListener) {
@@ -43,6 +63,7 @@ class ConfigEditActivity : ThemedActivity() {
                 (requireActivity() as ConfigEditActivity).saveAndExit()
             }
             setNegativeButton(R.string.no) { _, _ ->
+                (requireActivity() as? ConfigEditActivity)?.deleteDraftFile()
                 requireActivity().finish()
             }
             setNeutralButton(android.R.string.cancel, null)
@@ -51,13 +72,34 @@ class ConfigEditActivity : ThemedActivity() {
 
     lateinit var binding: LayoutEditConfigBinding
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(STATE_DIRTY, dirty)
+        outState.putString(STATE_KEY, key)
+        outState.putBoolean(STATE_USE_CONFIG_STORE, useConfigStore)
+        outState.putString(STATE_DRAFT_ID, draftId)
+        if (::binding.isInitialized && dirty) {
+            runCatching { draftFile().writeText(binding.editor.text?.toString().orEmpty()) }
+        }
+    }
+
     @SuppressLint("InlinedApi")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
 
         intent?.extras?.apply {
             getString("key")?.let { key = it }
             getString("useConfigStore")?.let { useConfigStore = true }
+        }
+        if (savedInstanceState != null) {
+            key = savedInstanceState.getString(STATE_KEY, key)
+            useConfigStore = savedInstanceState.getBoolean(STATE_USE_CONFIG_STORE, useConfigStore)
+            dirty = savedInstanceState.getBoolean(STATE_DIRTY, false)
+            draftId = savedInstanceState.getString(STATE_DRAFT_ID).orEmpty()
+        }
+        if (draftId.isEmpty()) {
+            draftId = java.util.UUID.randomUUID().toString()
         }
 
         binding = LayoutEditConfigBinding.inflate(layoutInflater)
@@ -70,16 +112,28 @@ class ConfigEditActivity : ThemedActivity() {
             setHomeAsUpIndicator(R.drawable.ic_navigation_close)
         }
 
+        val restoredDraft = if (savedInstanceState != null && dirty) {
+            runCatching { draftFile().takeIf { it.isFile }?.readText() }.getOrNull()
+        } else {
+            null
+        }
+        val initialContent = restoredDraft ?: if (useConfigStore) {
+            DataStore.configurationStore.getString(key) ?: ""
+        } else {
+            DataStore.profileCacheStore.getString(key) ?: ""
+        }
+
         binding.editor.apply {
             language = JsonLanguage()
             setHorizontallyScrolling(true)
-            if (useConfigStore) {
-                setTextContent(DataStore.configurationStore.getString(key) ?: "")
-            } else {
-                setTextContent(DataStore.profileCacheStore.getString(key) ?: "")
+            suppressDirtyTracking = true
+            try {
+                setTextContent(initialContent)
+            } finally {
+                suppressDirtyTracking = false
             }
             addTextChangedListener {
-                if (!dirty) {
+                if (!suppressDirtyTracking && !dirty) {
                     dirty = true
                     DataStore.dirty = true
                 }
@@ -129,7 +183,7 @@ class ConfigEditActivity : ThemedActivity() {
             v.updateLayoutParams<MarginLayoutParams> {
                 // systemBar insets are applied to the bottom of the keyboard
                 if (imeVisible) {
-                    bottomMargin = imeInsets.bottom - systemBarInsets.bottom
+                    bottomMargin = (imeInsets.bottom - systemBarInsets.bottom).coerceAtLeast(0)
                 } else {
                     bottomMargin = 0
                 }
@@ -189,15 +243,25 @@ class ConfigEditActivity : ThemedActivity() {
         } else {
             DataStore.profileCacheStore.putString(key, formatted)
         }
+        dirty = false
+        deleteDraftFile()
         finish()
     }
 
     override fun onBackPressed() {
         if (dirty) UnsavedChangesDialogFragment().apply { key() }
-            .show(supportFragmentManager, null) else super.onBackPressed()
+            .show(supportFragmentManager, null) else {
+            deleteDraftFile()
+            super.onBackPressed()
+        }
     }
 
     override fun onSupportNavigateUp(): Boolean {
+        if (dirty) {
+            UnsavedChangesDialogFragment().apply { key() }.show(supportFragmentManager, null)
+            return true
+        }
+        deleteDraftFile()
         if (!super.onSupportNavigateUp()) finish()
         return true
     }

@@ -155,4 +155,18 @@ class GuardedProcessPool(private val onFatal: suspend (IOException) -> Unit) : C
         }
         coroutineContext[Job]!!.also { job -> scope.launch { job.cancelAndJoin() } }
     }
+
+    /** Synchronously cancels and awaits external process termination before protect server teardown. */
+    suspend fun closeAndJoin(timeoutMs: Long = 3000L) {
+        val job = synchronized(stateLock) {
+            isClosed = true
+            cancel()
+            coroutineContext[Job]
+        }
+        if (job != null) {
+            withTimeoutOrNull(timeoutMs) {
+                job.cancelAndJoin()
+            }
+        }
+    }
 }

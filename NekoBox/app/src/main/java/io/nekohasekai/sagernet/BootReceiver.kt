@@ -8,7 +8,9 @@ import android.content.pm.PackageManager
 import android.os.Build
 import io.nekohasekai.sagernet.bg.SubscriptionUpdater
 import io.nekohasekai.sagernet.database.DataStore
+import io.nekohasekai.sagernet.ktx.Logs
 import io.nekohasekai.sagernet.ktx.app
+import io.nekohasekai.sagernet.ktx.onMainDispatcher
 import io.nekohasekai.sagernet.ktx.runOnDefaultDispatcher
 
 class BootReceiver : BroadcastReceiver() {
@@ -31,22 +33,33 @@ class BootReceiver : BroadcastReceiver() {
             return
         }
 
+        val pendingResult = goAsync()
         runOnDefaultDispatcher {
-            SubscriptionUpdater.reconfigureUpdater()
+            try {
+                runCatching {
+                    SubscriptionUpdater.reconfigureUpdater()
+                }.onFailure { Logs.w(it) }
+
+                if (!DataStore.persistAcrossReboot) {   // sanity check
+                    enabled = false
+                    return@runOnDefaultDispatcher
+                }
+
+                val doStart = when (action) {
+                    Intent.ACTION_LOCKED_BOOT_COMPLETED -> false // DataStore.directBootAware
+                    Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED ->
+                        Build.VERSION.SDK_INT < 24 || SagerNet.user.isUserUnlocked
+                    else -> false
+                } && DataStore.selectedProxy > 0
+
+                if (doStart) {
+                    onMainDispatcher {
+                        SagerNet.startService()
+                    }
+                }
+            } finally {
+                pendingResult.finish()
+            }
         }
-
-        if (!DataStore.persistAcrossReboot) {   // sanity check
-            enabled = false
-            return
-        }
-
-        val doStart = when (action) {
-            Intent.ACTION_LOCKED_BOOT_COMPLETED -> false // DataStore.directBootAware
-            Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED ->
-                Build.VERSION.SDK_INT < 24 || SagerNet.user.isUserUnlocked
-            else -> false
-        } && DataStore.selectedProxy > 0
-
-        if (doStart) SagerNet.startService()
     }
 }

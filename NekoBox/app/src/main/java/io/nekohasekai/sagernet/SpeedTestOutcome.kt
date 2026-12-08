@@ -33,6 +33,10 @@ data class SpeedTestOutcome(
     }
 
     companion object {
+        const val MODE_FAILED = "failed"
+
+        fun isFailedSpeedTest(mode: String): Boolean = mode == MODE_FAILED
+
         fun completedOrNull(
             mode: String,
             stage: String,

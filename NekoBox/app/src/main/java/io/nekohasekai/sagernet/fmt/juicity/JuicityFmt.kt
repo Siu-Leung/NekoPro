@@ -11,8 +11,10 @@ import moe.matsuri.nb4a.utils.listByLineOrComma
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okio.ByteString.Companion.toByteString
 
+private val JUICITY_SCHEME_REGEX = Regex("^juicity://", RegexOption.IGNORE_CASE)
+
 fun parseJuicity(url: String): JuicityBean {
-    val link = url.replace("juicity://", "https://").toHttpUrlOrNull() ?: error(
+    val link = JUICITY_SCHEME_REGEX.replaceFirst(url.trim(), "https://").toHttpUrlOrNull() ?: error(
         "invalid juicity link ${url.redactLink()}"
     )
     return JuicityBean().apply {

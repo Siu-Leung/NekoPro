@@ -71,4 +71,64 @@ class SubscriptionConfigStoreTest {
         assertEquals("1.0 KB/s", formatBinaryByteRate(1024L))
         assertEquals("10.00 MB/s", formatBinaryByteRate(10L * 1024L * 1024L))
     }
+
+    @Test
+    fun saveIfUnchangedProtectsConcurrentLocalEditsAndEnforcesOwnerOnlyPermissions() {
+        val dir = tempFolder.newFolder("sub_cas")
+        val store = SubscriptionConfigFileStore(dir)
+
+        // Initial network snapshot -> revision 1
+        val initialToken = store.snapshotToken(12L)
+        assertEquals(0L, initialToken.revision)
+        assertTrue(
+            store.saveIfUnchanged(
+                groupId = 12L,
+                expectedToken = initialToken,
+                content = "proxies:\n  - {name: old, type: socks5, server: 1.1.1.1, port: 1080}",
+                userAgent = "FlClash/v0.9.4",
+                updatedAtMs = 1000L,
+            )
+        )
+        assertEquals(1L, store.read(12L)?.revision)
+
+        // Background HTTP refresh starts and captures token at revision 1
+        val preDownloadToken = store.snapshotToken(12L)
+        assertEquals(1L, preDownloadToken.revision)
+
+        // While HTTP download is in flight, user saves a local edit -> revision advances to 2
+        val editedContent = "proxies:\n  - {name: local-custom, type: socks5, server: 2.2.2.2, port: 1080}"
+        store.save(
+            groupId = 12L,
+            content = editedContent,
+            userAgent = SubscriptionConfigFileStore.LOCAL_EDIT_USER_AGENT,
+            updatedAtMs = 2000L,
+        )
+
+        // Stale HTTP refresh finishes and attempts saveIfUnchanged -> MUST return false and preserve local edit
+        val committedStale = store.saveIfUnchanged(
+            groupId = 12L,
+            expectedToken = preDownloadToken,
+            content = "proxies:\n  - {name: stale-remote, type: socks5, server: 3.3.3.3, port: 1080}",
+            userAgent = "FlClash/v0.9.4",
+            updatedAtMs = 3000L,
+        )
+        org.junit.Assert.assertFalse(committedStale)
+        val preserved = store.read(12L)!!
+        assertEquals(editedContent, preserved.content)
+        assertEquals(SubscriptionConfigFileStore.LOCAL_EDIT_USER_AGENT, preserved.userAgent)
+        assertEquals(2L, preserved.revision)
+
+        // Verify POSIX 0600 owner-only permissions on Linux/POSIX filesystems
+        val confPath = dir.resolve("group_12.conf").toPath()
+        if (java.nio.file.Files.getFileStore(confPath).supportsFileAttributeView("posix")) {
+            val perms = java.nio.file.Files.getPosixFilePermissions(confPath)
+            assertEquals(
+                setOf(
+                    java.nio.file.attribute.PosixFilePermission.OWNER_READ,
+                    java.nio.file.attribute.PosixFilePermission.OWNER_WRITE,
+                ),
+                perms,
+            )
+        }
+    }
 }

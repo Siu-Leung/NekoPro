@@ -12,15 +12,17 @@ fun ShadowsocksBean.fixPluginName() {
     }
 }
 
+private val SS_SCHEME_REGEX = Regex("^ss://", RegexOption.IGNORE_CASE)
+
 fun parseShadowsocks(url: String): ShadowsocksBean {
 
     if (url.substringBefore("#").contains("@")) {
-        var link = url.replace("ss://", "https://").toHttpUrlOrNull() ?: error(
+        var link = SS_SCHEME_REGEX.replaceFirst(url, "https://").toHttpUrlOrNull() ?: error(
             "invalid ss-android link ${url.redactLink()}"
         )
 
         if (link.username.isBlank()) { // fix justmysocks's shit link
-            link = (("https://" + url.substringAfter("ss://")
+            link = (("https://" + url.substringAfter("://")
                 .substringBefore("#")
                 .decodeBase64UrlSafe()).toHttpUrlOrNull()
                 ?: error("invalid jms link ${url.redactLink()}")
@@ -58,7 +60,7 @@ fun parseShadowsocks(url: String): ShadowsocksBean {
 
         if (v2Url.contains("#")) v2Url = v2Url.substringBefore("#")
 
-        val link = ("https://" + v2Url.substringAfter("ss://")
+        val link = ("https://" + v2Url.substringAfter("://")
             .decodeBase64UrlSafe()).toHttpUrlOrNull() ?: error("invalid v2rayN link ${url.redactLink()}")
 
         return ShadowsocksBean().apply {
@@ -104,6 +106,9 @@ fun JSONObject.parseShadowsocks(): ShadowsocksBean {
         if (!pId.isNullOrBlank()) {
             val pOpts = optString("plugin_opts", "")
             plugin = if (pOpts.isNotBlank()) "$pId;$pOpts" else pId
+            fixPluginName()
+        } else {
+            plugin = ""
         }
     }
 }

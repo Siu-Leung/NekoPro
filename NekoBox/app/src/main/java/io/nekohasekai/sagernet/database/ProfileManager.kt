@@ -102,11 +102,47 @@ object ProfileManager {
         iterator { onUpdated(TrafficData(id = profileId, rx = rx, tx = tx)) }
     }
 
+    suspend fun cleanupDanglingProfileReferences(deletedIds: Set<Long>) {
+        val positiveIds = deletedIds.filter { it > 0L }.toSet()
+        if (positiveIds.isEmpty()) return
+        val idList = positiveIds.toList()
+
+        val affectedRules = SagerDatabase.rulesDao.getRulesByOutbounds(idList)
+        if (affectedRules.isNotEmpty()) {
+            SagerDatabase.rulesDao.resetOutboundForDeletedProfiles(idList)
+            affectedRules.forEach { rule ->
+                rule.outbound = 0L
+                ruleIterator { onUpdated(rule) }
+            }
+        }
+
+        // Intentionally preserve ChainBean.proxies hop IDs when a hop profile is deleted:
+        // silently stripping a deleted hop would shorten a multi-hop chain without user consent.
+        // ConfigBuilder fails closed with an explicit missing-hop error until the user reconfigures it.
+
+        val groups = SagerDatabase.groupDao.allGroups()
+        for (group in groups) {
+            var groupChanged = false
+            if (group.frontProxy in positiveIds) {
+                group.frontProxy = -1L
+                groupChanged = true
+            }
+            if (group.landingProxy in positiveIds) {
+                group.landingProxy = -1L
+                groupChanged = true
+            }
+            if (groupChanged) {
+                SagerDatabase.groupDao.updateGroup(group)
+            }
+        }
+    }
+
     suspend fun deleteProfile2(groupId: Long, profileId: Long) {
         if (SagerDatabase.proxyDao.deleteById(profileId) == 0) return
         if (DataStore.selectedProxy == profileId) {
             DataStore.selectedProxy = 0L
         }
+        cleanupDanglingProfileReferences(setOf(profileId))
     }
 
     suspend fun deleteProfile(groupId: Long, profileId: Long) {
@@ -114,6 +150,7 @@ object ProfileManager {
         if (DataStore.selectedProxy == profileId) {
             DataStore.selectedProxy = 0L
         }
+        cleanupDanglingProfileReferences(setOf(profileId))
         iterator { onRemoved(groupId, profileId) }
         if (SagerDatabase.proxyDao.countByGroup(groupId) > 1) {
             GroupManager.rearrange(groupId)

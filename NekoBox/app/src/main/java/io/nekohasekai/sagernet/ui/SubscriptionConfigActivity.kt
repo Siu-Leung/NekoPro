@@ -61,8 +61,20 @@ class SubscriptionConfigActivity : ThemedActivity() {
     private var groupId: Long = 0L
     private var focusDnsOnLoad: Boolean = false
     private var hasUnsavedEdits: Boolean = false
+    private var restoredUnsavedDraft: Boolean = false
     private var isSuppressingDirtyTracking: Boolean = false
     private var isBusy: Boolean = false
+
+    private fun draftFile(): java.io.File {
+        val dir = java.io.File(cacheDir, "sub_config_drafts").apply { mkdirs() }
+        return java.io.File(dir, "draft_$groupId.tmp")
+    }
+
+    private fun deleteDraftFile() {
+        if (groupId > 0L) {
+            runCatching { draftFile().delete() }
+        }
+    }
 
     class UnsavedChangesDialogFragment : AlertDialogFragment<Empty, Empty>() {
         override fun AlertDialog.Builder.prepare(listener: DialogInterface.OnClickListener) {
@@ -71,9 +83,26 @@ class SubscriptionConfigActivity : ThemedActivity() {
                 (requireActivity() as? SubscriptionConfigActivity)?.saveAndApplyEditedConfig()
             }
             setNegativeButton(R.string.no) { _, _ ->
+                (requireActivity() as? SubscriptionConfigActivity)?.deleteDraftFile()
                 requireActivity().finish()
             }
             setNeutralButton(android.R.string.cancel, null)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putLong(STATE_GROUP_ID, groupId)
+        outState.putBoolean(STATE_HAS_UNSAVED_EDITS, hasUnsavedEdits)
+        if (::binding.isInitialized && hasUnsavedEdits && groupId > 0L) {
+            runCatching {
+                val file = draftFile()
+                file.writeText(binding.editor.text?.toString().orEmpty())
+                file.setReadable(false, false)
+                file.setReadable(true, true)
+                file.setWritable(false, false)
+                file.setWritable(true, true)
+            }
         }
     }
 
@@ -84,7 +113,10 @@ class SubscriptionConfigActivity : ThemedActivity() {
         // Protect credential-bearing subscription URLs, tokens, and private DoH paths.
         window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
 
-        groupId = intent.getLongExtra(EXTRA_GROUP_ID, 0L)
+        groupId = savedInstanceState?.getLong(
+            STATE_GROUP_ID,
+            intent.getLongExtra(EXTRA_GROUP_ID, 0L),
+        ) ?: intent.getLongExtra(EXTRA_GROUP_ID, 0L)
         focusDnsOnLoad = intent.getBooleanExtra(EXTRA_FOCUS_DNS, false)
         if (groupId <= 0L) {
             finish()
@@ -103,6 +135,19 @@ class SubscriptionConfigActivity : ThemedActivity() {
 
         setupEditorAndKeyboard()
         setupQuickActions()
+        if (savedInstanceState?.getBoolean(STATE_HAS_UNSAVED_EDITS, false) == true) {
+            val draftText = runCatching { draftFile().takeIf { it.isFile }?.readText() }.getOrNull()
+            if (draftText != null) {
+                isSuppressingDirtyTracking = true
+                try {
+                    binding.editor.setTextContent(draftText)
+                } finally {
+                    isSuppressingDirtyTracking = false
+                }
+                hasUnsavedEdits = true
+                restoredUnsavedDraft = true
+            }
+        }
         loadInitialSubscriptionConfig()
     }
 
@@ -198,6 +243,9 @@ class SubscriptionConfigActivity : ThemedActivity() {
                 return@launch
             }
             updateMetaBanner(group, cached)
+            if (restoredUnsavedDraft || hasUnsavedEdits) {
+                return@launch
+            }
             if (cached != null) {
                 setEditorTextCleanly(cached.content)
                 if (focusDnsOnLoad) {
@@ -244,7 +292,7 @@ class SubscriptionConfigActivity : ThemedActivity() {
                 extractPrivateDnsFromEditor()
             }
             .setNeutralButton(R.string.action_copy) { _, _ ->
-                val copied = SagerNet.trySetPrimaryClip(snippet)
+                val copied = SagerNet.trySetPrimaryClip(snippet, sensitive = true)
                 Toast.makeText(
                     this,
                     if (copied) R.string.action_export_msg else R.string.action_export_err,
@@ -323,6 +371,8 @@ class SubscriptionConfigActivity : ThemedActivity() {
                     SubscriptionConfigStore.read(groupId)
                 }
                 if (stored != null && !isFinishing && !isDestroyed) {
+                    restoredUnsavedDraft = false
+                    deleteDraftFile()
                     updateMetaBanner(group, stored)
                     setEditorTextCleanly(stored.content)
                     if (focusDnsOnLoad) {
@@ -402,6 +452,8 @@ class SubscriptionConfigActivity : ThemedActivity() {
                     RawUpdater.applyEditedSubscriptionConfig(group, editedText, byUser = true)
                 }
                 hasUnsavedEdits = false
+                restoredUnsavedDraft = false
+                deleteDraftFile()
                 if (DataStore.serviceState.connected) {
                     SagerNet.reloadService()
                 }
@@ -459,6 +511,7 @@ class SubscriptionConfigActivity : ThemedActivity() {
         if (hasUnsavedEdits) {
             UnsavedChangesDialogFragment().apply { key() }.show(supportFragmentManager, null)
         } else {
+            deleteDraftFile()
             super.onBackPressed()
         }
     }
@@ -468,6 +521,7 @@ class SubscriptionConfigActivity : ThemedActivity() {
             UnsavedChangesDialogFragment().apply { key() }.show(supportFragmentManager, null)
             return true
         }
+        deleteDraftFile()
         if (!super.onSupportNavigateUp()) finish()
         return true
     }
@@ -475,5 +529,7 @@ class SubscriptionConfigActivity : ThemedActivity() {
     companion object {
         const val EXTRA_GROUP_ID = "group_id"
         const val EXTRA_FOCUS_DNS = "focus_dns"
+        private const val STATE_GROUP_ID = "state_sub_config_group_id"
+        private const val STATE_HAS_UNSAVED_EDITS = "state_sub_config_has_unsaved_edits"
     }
 }

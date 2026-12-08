@@ -142,7 +142,8 @@ fun parseSnell(url: String): SnellBean {
     } else ""
 
     val rawAuthority = mainPart.substring(SNELL_SCHEME_PREFIX.length)
-    val hasUserInfoColon = rawAuthority.contains('@') && rawAuthority.substringBeforeLast('@').contains(':')
+    val authorityOnly = rawAuthority.substringBefore('?').substringBefore('/')
+    val hasUserInfoColon = authorityOnly.contains('@') && authorityOnly.substringBeforeLast('@').contains(':')
 
     val normalizedHttpUrl = "https://$rawAuthority".toHttpUrlOrNull()
     if (normalizedHttpUrl != null) {

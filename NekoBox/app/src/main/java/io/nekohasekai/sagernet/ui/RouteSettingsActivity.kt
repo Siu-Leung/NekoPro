@@ -211,10 +211,12 @@ class RouteSettingsActivity(
         override fun AlertDialog.Builder.prepare(listener: DialogInterface.OnClickListener) {
             setTitle(R.string.delete_route_prompt)
             setPositiveButton(R.string.yes) { _, _ ->
+                val hostActivity = requireActivity()
+                hostActivity.setResult(RESULT_OK, Intent())
                 runOnDefaultDispatcher {
                     ProfileManager.deleteRule(arg.ruleId)
                 }
-                requireActivity().finish()
+                hostActivity.finish()
             }
             setNegativeButton(R.string.no, null)
         }
@@ -226,6 +228,19 @@ class RouteSettingsActivity(
         const val EXTRA_TARGET_HOST = "targetHost"
         const val EXTRA_TARGET_IP = "targetIp"
         const val EXTRA_TARGET_PORT = "targetPort"
+        private const val STATE_EDITING_ID = "state_route_editing_id"
+        private const val STATE_DIRTY = "state_route_dirty"
+        private const val STATE_SESSION_TOKEN = "state_route_session_token"
+        private const val CACHE_SESSION_TOKEN_KEY = "__route_editor_session_token"
+    }
+
+    private var editorSessionToken: String = ""
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putLong(STATE_EDITING_ID, DataStore.editingId)
+        outState.putBoolean(STATE_DIRTY, DataStore.dirty)
+        outState.putString(STATE_SESSION_TOKEN, editorSessionToken)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -237,8 +252,18 @@ class RouteSettingsActivity(
             setHomeAsUpIndicator(R.drawable.ic_navigation_close)
         }
 
-        if (savedInstanceState == null) {
-            val editingId = intent.getLongExtra(EXTRA_ROUTE_ID, 0L)
+        val editingId = savedInstanceState?.getLong(
+            STATE_EDITING_ID,
+            intent.getLongExtra(EXTRA_ROUTE_ID, 0L),
+        ) ?: intent.getLongExtra(EXTRA_ROUTE_ID, 0L)
+
+        val savedToken = savedInstanceState?.getString(STATE_SESSION_TOKEN).orEmpty()
+        val cacheAlive = savedInstanceState != null &&
+            savedToken.isNotEmpty() &&
+            DataStore.profileCacheStore.getString(CACHE_SESSION_TOKEN_KEY) == savedToken
+
+        if (!cacheAlive) {
+            editorSessionToken = java.util.UUID.randomUUID().toString()
             DataStore.editingId = editingId
             runOnDefaultDispatcher {
                 if (editingId == 0L) {
@@ -250,12 +275,7 @@ class RouteSettingsActivity(
                     if (draft == null) {
                         init(intent.getStringExtra(EXTRA_PACKAGE_NAME))
                     } else {
-                        RuleEntity().apply {
-                            name = draft.displayName
-                            domains = draft.domain?.let { "full:$it" }.orEmpty()
-                            ip = draft.ip?.let { if (':' in it) "$it/128" else "$it/32" }.orEmpty()
-                            port = draft.port.toString()
-                        }.init()
+                        draft.toRuleEntity().init()
                     }
                 } else {
                     val ruleEntity = SagerDatabase.rulesDao.getById(editingId)
@@ -267,6 +287,7 @@ class RouteSettingsActivity(
                     }
                     ruleEntity.init()
                 }
+                DataStore.profileCacheStore.putString(CACHE_SESSION_TOKEN_KEY, editorSessionToken)
 
                 onMainDispatcher {
                     if (isFinishing || isDestroyed || supportFragmentManager.isStateSaved) {
@@ -281,8 +302,10 @@ class RouteSettingsActivity(
                 }
             }
 
-
         } else {
+            editorSessionToken = savedToken
+            DataStore.editingId = editingId
+            DataStore.dirty = savedInstanceState!!.getBoolean(STATE_DIRTY, DataStore.dirty)
             DataStore.profileCacheStore.registerChangeListener(this)
         }
 
@@ -309,20 +332,21 @@ class RouteSettingsActivity(
 
         val editingId = DataStore.editingId
         if (editingId == 0L) {
-            if (intent.hasExtra(EXTRA_PACKAGE_NAME)) {
-                setResult(RESULT_OK, Intent())
-            }
-
             ProfileManager.createRule(RuleEntity().apply { serialize() })
         } else {
             val entity = SagerDatabase.rulesDao.getById(DataStore.editingId)
             if (entity == null) {
-                finish()
+                onMainDispatcher {
+                    finish()
+                }
                 return
             }
             ProfileManager.updateRule(entity.apply { serialize() })
         }
-        finish()
+        onMainDispatcher {
+            setResult(RESULT_OK, Intent())
+            finish()
+        }
 
     }
 
@@ -362,7 +386,7 @@ class RouteSettingsActivity(
     }
 
     override fun onPreferenceDataStoreChanged(store: PreferenceDataStore, key: String) {
-        if (key != Key.PROFILE_DIRTY) {
+        if (key != Key.PROFILE_DIRTY && key != CACHE_SESSION_TOKEN_KEY) {
             DataStore.dirty = true
         }
     }

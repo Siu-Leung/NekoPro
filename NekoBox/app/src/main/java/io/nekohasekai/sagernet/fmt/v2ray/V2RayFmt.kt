@@ -94,19 +94,22 @@ internal fun normalizeUtlsFingerprint(value: String?): String {
     }
 }
 
+private val V2RAY_SCHEME_REGEX = Regex("^(?:vmess|vless)://", RegexOption.IGNORE_CASE)
+
 fun parseV2Ray(link: String): StandardV2RayBean {
+    val trimmed = link.trim()
     // Legacy v2rayN and Kitsunebi formats encode VMess. VLESS uses the standard URI.
-    if (link.startsWith("vmess://")) {
-        if (!link.contains("?")) {
+    if (trimmed.startsWith("vmess://", ignoreCase = true)) {
+        if (!trimmed.contains("?")) {
             try {
-                return parseV2RayN(link)
+                return parseV2RayN(trimmed)
             } catch (e: Exception) {
                 Logs.i("try v2rayN: " + e.readableMessage)
             }
         }
 
         try {
-            return tryResolveVmess4Kitsunebi(link)
+            return tryResolveVmess4Kitsunebi(trimmed)
         } catch (e: Exception) {
             Logs.i("try Kitsunebi: " + e.readableMessage)
         }
@@ -114,8 +117,8 @@ fun parseV2Ray(link: String): StandardV2RayBean {
 
     // "std" format
 
-    val bean = VMessBean().apply { if (link.startsWith("vless://")) alterId = -1 }
-    val url = link.replace("vmess://", "https://").replace("vless://", "https://").toHttpUrl()
+    val bean = VMessBean().apply { if (trimmed.startsWith("vless://", ignoreCase = true)) alterId = -1 }
+    val url = V2RAY_SCHEME_REGEX.replaceFirst(trimmed, "https://").toHttpUrl()
 
     if (url.password.isNotBlank()) {
         // https://github.com/v2fly/v2fly-github-io/issues/26 (rarely use)
@@ -199,7 +202,11 @@ fun StandardV2RayBean.parseDuckSoft(url: HttpUrl) {
     name = url.fragment
 
     if (this is TrojanBean) {
-        password = url.username
+        password = if (url.encodedPassword.isNotEmpty()) {
+            "${url.username}:${url.password}"
+        } else {
+            url.username
+        }
     } else {
         uuid = url.username
     }
@@ -337,7 +344,7 @@ private fun tryResolveVmess4Kitsunebi(server: String): VMessBean {
     // vmess://YXV0bzo1YWY1ZDBlYy02ZWEwLTNjNDMtOTNkYi1jYTMwMDg1MDNiZGJAMTgzLjIzMi41Ni4xNjE6MTIwMg
     // ?remarks=*%F0%9F%87%AF%F0%9F%87%B5JP%20-355%20TG@moon365free&obfsParam=%7B%22Host%22:%22183.232.56.161%22%7D&path=/v2ray&obfs=websocket&alterId=0
 
-    var result = server.replace("vmess://", "")
+    var result = server.trim().substringAfter("://")
     val indexSplit = result.indexOf("?")
     if (indexSplit > 0) {
         result = result.substring(0, indexSplit)
@@ -390,7 +397,7 @@ private fun tryResolveVmess4Kitsunebi(server: String): VMessBean {
 // SagerNet's
 // Do not support some format and then throw exception
 fun parseV2RayN(link: String): VMessBean {
-    val result = link.substringAfter("vmess://").decodeBase64UrlSafe()
+    val result = link.trim().substringAfter("://").decodeBase64UrlSafe()
     if (result.contains("= vmess")) {
         return parseCsvVMess(result)
     }
@@ -609,6 +616,12 @@ fun StandardV2RayBean.toUriVMessVLESSTrojan(isTrojan: Boolean): String {
     }
 
     when (packetEncoding) {
+        0 -> {
+            if (isVLESS) {
+                builder.addQueryParameter("packetEncoding", "none")
+            }
+        }
+
         1 -> {
             builder.addQueryParameter("packetEncoding", "packetaddr")
         }

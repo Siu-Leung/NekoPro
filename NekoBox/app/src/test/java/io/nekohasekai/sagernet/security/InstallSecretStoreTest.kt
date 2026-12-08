@@ -27,9 +27,20 @@ class InstallSecretStoreTest {
 
     @Test
     fun separateInstallDirectoriesReceiveDifferentSecrets() {
-        val first = InstallSecretStore(temporaryFolder.newFolder("install-a"), SecureRandom()).get()
+        val dirA = temporaryFolder.newFolder("install-a")
+        val first = InstallSecretStore(dirA, SecureRandom()).get()
         val second = InstallSecretStore(temporaryFolder.newFolder("install-b"), SecureRandom()).get()
 
         assertNotEquals(first, second)
+        val secretPath = dirA.resolve("clash_api.secret").toPath()
+        if (java.nio.file.Files.getFileStore(secretPath).supportsFileAttributeView("posix")) {
+            assertEquals(
+                setOf(
+                    java.nio.file.attribute.PosixFilePermission.OWNER_READ,
+                    java.nio.file.attribute.PosixFilePermission.OWNER_WRITE,
+                ),
+                java.nio.file.Files.getPosixFilePermissions(secretPath),
+            )
+        }
     }
 }

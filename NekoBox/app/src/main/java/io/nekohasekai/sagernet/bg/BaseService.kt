@@ -185,6 +185,10 @@ class BaseService {
             }
         }
 
+        override fun resetTrafficStats(groupId: Long) {
+            data?.proxy?.resetGroupTraffic(groupId)
+        }
+
         fun stateChanged(s: State, msg: String?) = launch {
             val profileName = profileName
             broadcast { it.stateChanged(s.ordinal, profileName, msg) }
@@ -219,9 +223,9 @@ class BaseService {
             data.serviceScope.launch {
                 val s = data.state
                 val proxy = data.proxy
-                Logs.d("reload($reason) state=$s active=${proxy?.profile?.id ?: 0L} selected=${DataStore.selectedProxy}")
+                Logs.d("reload($reason) state=$s active=${proxy?.activeProfileId ?: 0L} selected=${DataStore.selectedProxy}")
                 if (!ReloadDecision.requiresFullRebuild(reason) && reason is ReloadReason.SelectorOnly) {
-                    if (proxy != null && proxy.profile.id == reason.profileId &&
+                    if (proxy != null && proxy.activeProfileId == reason.profileId &&
                         (s == State.Connecting || s == State.Connected)
                     ) {
                         Logs.d("Skip redundant SelectorOnly reload for already active profile ${reason.profileId}")
@@ -233,18 +237,37 @@ class BaseService {
                             val ent = withContext(Dispatchers.IO) {
                                 SagerDatabase.proxyDao.getById(reason.profileId)
                             }
-                            if (data.state == State.Connected && data.proxy === proxy && proxy.isInitialized() &&
-                                ent != null && ReloadDecision.shouldSelectOnly(
-                                    reason,
-                                    runningGroupId.toString(),
-                                    ent.groupId.toString()
-                                )
-                            ) {
-                                val tag = proxy.config.profileTagMap[reason.profileId].orEmpty()
-                                if (tag.isNotBlank()) {
-                                    proxy.box.selectOutbound(tag)
+                            val tag = proxy.config.profileTagMap[reason.profileId]?.takeIf { it.isNotBlank() }
+                            val action = ReloadDecision.resolveSelectorAction(
+                                reason = reason,
+                                activeProfileId = proxy.activeProfileId,
+                                isConnectingOrConnected = data.state == State.Connecting || data.state == State.Connected,
+                                isConnectedAndInitialized = data.state == State.Connected && data.proxy === proxy && proxy.isInitialized(),
+                                runningSelectorGroupId = runningGroupId,
+                                targetGroupId = ent?.groupId,
+                                targetTag = tag,
+                            )
+                            if (action == SelectorReloadAction.SKIP_ALREADY_ACTIVE) {
+                                Logs.d("Skip redundant SelectorOnly reload for already active profile ${reason.profileId}")
+                                return@launch
+                            }
+                            if (action == SelectorReloadAction.FAST_SWITCH && ent != null && tag != null) {
+                                val switched = runCatching { proxy.box.selectOutbound(tag) }.getOrDefault(false)
+                                if (!ReloadDecision.shouldFallbackToFullReload(switched)) {
+                                    proxy.activeProfileId = reason.profileId
+                                    DataStore.selectedProxy = reason.profileId
+                                    DataStore.currentProfile = reason.profileId
+                                    proxy.looper?.selectMain(reason.profileId)
+                                    val newTitle = withContext(Dispatchers.IO) {
+                                        ServiceNotification.genTitle(ent)
+                                    }
+                                    if (data.proxy === proxy && proxy.activeProfileId == reason.profileId) {
+                                        proxy.displayProfileName = newTitle
+                                        data.notification?.postNotificationTitle(newTitle)
+                                    }
                                     return@launch
                                 }
+                                Logs.w("SelectorOnly fast-switch failed for profile ${reason.profileId} (tag=$tag); falling back to full reload")
                             }
                         }
                     }
@@ -272,12 +295,14 @@ class BaseService {
         fun killProcesses() {
             data.proxy?.close()
             wakeLock?.apply {
-                release()
+                if (isHeld) release()
                 wakeLock = null
             }
-            runOnDefaultDispatcher {
-                DefaultNetworkListener.stop(this)
+            runBlocking {
+                DefaultNetworkListener.stop(this@Interface)
             }
+            upstreamInterfaceName = null
+            lastConnectedInterfaceName = null
         }
 
         fun stopRunner(restart: Boolean = false, msg: String? = null) {
@@ -310,6 +335,9 @@ class BaseService {
                     data.closeReceiverRegistered = false
                 }
                 data.proxy = null
+                // Destroy any temporary foreground notification created while State.Stopping.
+                data.notification?.destroy()
+                data.notification = null
 
                 val shouldRestart = data.pendingRestart
                 data.pendingRestart = false
@@ -328,8 +356,11 @@ class BaseService {
 
         // networks
         var upstreamInterfaceName: String?
+        var lastConnectedInterfaceName: String?
 
         suspend fun preInit() {
+            upstreamInterfaceName = null
+            lastConnectedInterfaceName = null
             DefaultNetworkListener.start(this) { network ->
                 val link = network?.let { SagerNet.connectivity.getLinkProperties(it) }
                 if (network == null || link == null) {
@@ -339,12 +370,14 @@ class BaseService {
                 } else {
                     SagerNet.underlyingNetwork = network
                     DataStore.vpnService?.updateUnderlyingNetwork()
-                    val oldName = upstreamInterfaceName
-                    if (oldName != link.interfaceName) {
-                        upstreamInterfaceName = link.interfaceName
+                    val newName = link.interfaceName
+                    upstreamInterfaceName = newName
+                    val previousConnected = lastConnectedInterfaceName
+                    if (!newName.isNullOrEmpty()) {
+                        lastConnectedInterfaceName = newName
                     }
-                    if (oldName != null && upstreamInterfaceName != null && oldName != upstreamInterfaceName) {
-                        Logs.d("Network changed: $oldName -> $upstreamInterfaceName")
+                    if (shouldResetConnectionsForInterfaceTransition(previousConnected, newName)) {
+                        Logs.d("Network changed: $previousConnected -> $newName")
                         if (DataStore.networkChangeResetConnections) {
                             Libcore.resetAllConnections(true)
                         }
@@ -358,7 +391,7 @@ class BaseService {
 
         suspend fun lateInit() {
             wakeLock?.apply {
-                release()
+                if (isHeld) release()
                 wakeLock = null
             }
 
@@ -391,6 +424,7 @@ class BaseService {
             val profile = SagerDatabase.proxyDao.getById(DataStore.selectedProxy)
             this as Context
             if (profile == null) { // gracefully shutdown: https://stackoverflow.com/q/47337857/2245107
+                data.notification?.destroy()
                 data.notification = createNotification("").apply { showImmediate() }
                 stopRunner(false, getString(R.string.profile_empty))
                 return Service.START_NOT_STICKY
@@ -431,6 +465,7 @@ class BaseService {
 
             data.changeState(State.Connecting)
             val startGeneration = ++data.generation
+            data.notification?.destroy()
             data.notification = createNotification(ServiceNotification.genTitle(profile)).apply {
                 showImmediate()
             }

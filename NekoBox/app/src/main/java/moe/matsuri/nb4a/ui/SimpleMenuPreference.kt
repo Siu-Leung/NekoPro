@@ -44,7 +44,41 @@ open class SimpleMenuPreference
 
     private lateinit var mAdapter: SimpleMenuAdapter
 
+    private var isUpdatingDynamicEntries = false
+
+    private fun ensureValuePresent(candidate: String?) {
+        if (isUpdatingDynamicEntries || candidate.isNullOrEmpty()) return
+        val currentValues = entryValues ?: return
+        val currentEntries = entries ?: return
+        if (currentEntries.size != currentValues.size) return
+        if (currentValues.any { it?.toString() == candidate }) return
+        isUpdatingDynamicEntries = true
+        try {
+            val mergedEntries = Array<CharSequence>(currentEntries.size + 1) { idx ->
+                if (idx < currentEntries.size) currentEntries[idx] else candidate
+            }
+            val mergedValues = Array<CharSequence>(currentValues.size + 1) { idx ->
+                if (idx < currentValues.size) currentValues[idx] else candidate
+            }
+            super.setEntries(mergedEntries)
+            super.setEntryValues(mergedValues)
+        } finally {
+            isUpdatingDynamicEntries = false
+        }
+    }
+
+    override fun setEntries(entries: Array<out CharSequence>?) {
+        super.setEntries(entries)
+        ensureValuePresent(value)
+    }
+
+    override fun setEntryValues(entryValues: Array<out CharSequence>?) {
+        super.setEntryValues(entryValues)
+        ensureValuePresent(value)
+    }
+
     override fun onBindViewHolder(holder: PreferenceViewHolder) {
+        ensureValuePresent(value)
         super.onBindViewHolder(holder)
         val mSpinner = holder.itemView.findViewById<Spinner>(R.id.spinner)
         mSpinner.layoutParams.width = ViewGroup.LayoutParams.WRAP_CONTENT
@@ -56,9 +90,10 @@ open class SimpleMenuPreference
     }
 
     override fun setValue(value: String?) {
+        ensureValuePresent(value)
         super.setValue(value)
         if (::mAdapter.isInitialized) {
-            mAdapter.currentPosition = entryValues.indexOf(value)
+            mAdapter.currentPosition = entryValues?.indexOfFirst { it?.toString() == value } ?: -1
             mAdapter.notifyDataSetChanged()
         }
     }

@@ -9,9 +9,11 @@ import moe.matsuri.nb4a.SingBoxOptions
 import moe.matsuri.nb4a.utils.listByLineOrComma
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
+private val TUIC_SCHEME_REGEX = Regex("^tuic://", RegexOption.IGNORE_CASE)
+
 fun parseTuic(url: String): TuicBean {
     // https://github.com/daeuniverse/dae/discussions/182
-    val link = url.replace("tuic://", "https://").toHttpUrlOrNull() ?: error(
+    val link = TUIC_SCHEME_REGEX.replaceFirst(url.trim(), "https://").toHttpUrlOrNull() ?: error(
         "invalid tuic link ${url.redactLink()}"
     )
     return TuicBean().apply {
@@ -61,7 +63,7 @@ fun TuicBean.toUri(): String {
     builder.addQueryParameter("udp_relay_mode", udpRelayMode!!)
 
     if (sni!!.isNotBlank()) builder.addQueryParameter("sni", sni)
-    if (alpn!!.isNotBlank()) builder.addQueryParameter("alpn", alpn)
+    if (alpn!!.isNotBlank()) builder.addQueryParameter("alpn", alpn!!.listByLineOrComma().joinToString(","))
     if (allowInsecure!!) builder.addQueryParameter("allow_insecure", "1")
     if (disableSNI!!) builder.addQueryParameter("disable_sni", "1")
     if (name!!.isNotBlank()) builder.encodedFragment(name!!.urlSafe())

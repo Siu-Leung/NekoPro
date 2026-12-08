@@ -107,7 +107,7 @@ class RouteFragment : ToolbarFragment(R.layout.layout_route), Toolbar.OnMenuItem
             }
             R.id.action_reset_route -> {
                 MaterialAlertDialogBuilder(activity).setTitle(R.string.confirm)
-                    .setMessage(R.string.clear_profiles_message)
+                    .setMessage(R.string.reset_routes_message)
                     .setPositiveButton(R.string.yes) { _, _ ->
                         runOnDefaultDispatcher {
                             SagerDatabase.rulesDao.reset()
@@ -178,27 +178,28 @@ class RouteFragment : ToolbarFragment(R.layout.layout_route), Toolbar.OnMenuItem
 
         private val updated = HashSet<RuleEntity>()
         fun move(from: Int, to: Int) {
-            val first = ruleList[from - 1]
-            var previousOrder = first.userOrder
-            val (step, range) = if (from < to) Pair(1, from - 1 until to - 1) else Pair(-1, to downTo from - 1)
-            for (i in range) {
-                val next = ruleList[i + step]
-                val order = next.userOrder
-                next.userOrder = previousOrder
-                previousOrder = order
-                ruleList[i] = next
-                updated.add(next)
+            val moved = synchronized(updated) {
+                reorderWithUserOrder(
+                    items = ruleList,
+                    fromIndex = from - 1,
+                    toIndex = to - 1,
+                    resolveEntity = { it },
+                    getOrder = { it.userOrder },
+                    setOrder = { entity, order -> entity.userOrder = order },
+                    updated = updated,
+                )
             }
-            first.userOrder = previousOrder
-            ruleList[to - 1] = first
-            updated.add(first)
-            notifyItemMoved(from, to)
+            if (moved) {
+                notifyItemMoved(from, to)
+            }
         }
 
         fun commitMove() = runOnDefaultDispatcher {
-            if (updated.isNotEmpty()) {
-                SagerDatabase.rulesDao.updateRules(updated.toList())
-                updated.clear()
+            val toSave = synchronized(updated) {
+                updated.toList().also { updated.clear() }
+            }
+            if (toSave.isNotEmpty()) {
+                SagerDatabase.rulesDao.updateRules(toSave)
                 needReload()
             }
         }
@@ -287,11 +288,12 @@ class RouteFragment : ToolbarFragment(R.layout.layout_route), Toolbar.OnMenuItem
                 itemView.setOnClickListener {
                     enableSwitch.performClick()
                 }
+                enableSwitch.setOnCheckedChangeListener(null)
                 enableSwitch.isChecked = rule.enabled
                 enableSwitch.setOnCheckedChangeListener { _, isChecked ->
                     runOnDefaultDispatcher {
-                        rule.enabled = isChecked
-                        SagerDatabase.rulesDao.updateRule(rule)
+                        ruleEntity.enabled = isChecked
+                        SagerDatabase.rulesDao.updateRule(ruleEntity)
                         onMainDispatcher {
                             needReload()
                         }

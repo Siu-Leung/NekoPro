@@ -428,6 +428,7 @@
     <string name="connection_rule_addresses_hidden">請關閉隱藏位址後選擇連線</string>
     <string name="connection_rule_unavailable">無法讀取使用中的連線</string>
     <string name="connection_rule_empty">沒有可用來建立規則的連線</string>
+    <string name="connection_rule_requires_rule_mode">自訂分流規則僅在智慧分流 (Rule) 模式下生效</string>
     <string name="config_json_error_at">JSON 物件有誤，位置在第 %1$d 行第 %2$d 欄。</string>
     <string name="config_json_reference_title">檢查出站參照</string>
     <string name="config_json_reference_warning">此 JSON 中的 %1$s 沒有對應的出站或端點。如果它由產生的設定提供，可以繼續儲存。</string>
@@ -438,4 +439,7 @@
     <string name="test_diagnostics_protocol">協定：%1$s</string>
     <string name="test_diagnostics_phase">失敗階段：%1$s</string>
     <string name="test_failure_protocol_handshake">協定交握失敗</string>
+    <string name="reset_routes_message">您確定要將所有路由規則重設為預設值嗎？</string>
+    <string name="vless_encryption">VLESS 加密</string>
+    <string name="vless_encryption_cleared_for_transport">VLESS 加密僅支援 TCP 或 XHTTP 傳輸，已自動清除。</string>
 </resources>

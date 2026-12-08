@@ -45,6 +45,7 @@ class TileService : BaseTileService(), SagerConnection.Callback {
     }
 
     override fun onStopListening() {
+        tapPending = false
         connection.disconnect(this)
         super.onStopListening()
     }
@@ -57,7 +58,6 @@ class TileService : BaseTileService(), SagerConnection.Callback {
         qsTile?.apply {
             label = null
             when (serviceState) {
-                BaseService.State.Idle -> error("serviceState")
                 BaseService.State.Connecting -> {
                     icon = iconBusy
                     state = Tile.STATE_ACTIVE
@@ -78,6 +78,7 @@ class TileService : BaseTileService(), SagerConnection.Callback {
                     state = Tile.STATE_UNAVAILABLE
                 }
 
+                BaseService.State.Idle,
                 BaseService.State.Stopped -> {
                     icon = iconIdle
                     state = Tile.STATE_INACTIVE

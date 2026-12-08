@@ -59,6 +59,47 @@ class SpeedTestOutcomeTest {
         assertEquals(0L, completed.uploadBitsPerSecond)
     }
 
+    @Test
+    fun failedSpeedTestMarkerSeparatesFailedFromUntestedAndUrlPingedNodes() {
+        // Untested node that passed URL ping (status == 1) MUST NOT be treated as failed speedtest
+        val urlPingSucceededUntested = io.nekohasekai.sagernet.database.ProxyEntity(
+            id = 1L,
+            status = 1,
+            ping = 42,
+            speedTestMode = "",
+        )
+        org.junit.Assert.assertFalse(urlPingSucceededUntested.hasFailedSpeedTest())
+
+        // Node that failed URL ping (status == 2) without ever running speedtest MUST NOT be retried as speedtest failure
+        val urlPingFailedUntested = io.nekohasekai.sagernet.database.ProxyEntity(
+            id = 2L,
+            status = 2,
+            error = "timeout",
+            speedTestMode = "",
+        )
+        org.junit.Assert.assertFalse(urlPingFailedUntested.hasFailedSpeedTest())
+
+        // Node that passed URL ping (status == 1) and then failed speedtest MUST be selected for speedtest retry
+        val failedSpeedWithGoodPing = io.nekohasekai.sagernet.database.ProxyEntity(
+            id = 3L,
+            status = 1,
+            ping = 35,
+            speedTestMode = SpeedTestOutcome.MODE_FAILED,
+        )
+        org.junit.Assert.assertTrue(failedSpeedWithGoodPing.hasFailedSpeedTest())
+        assertEquals(emptyList<SpeedTestRate>(), SpeedTestOutcome(SpeedTestOutcome.MODE_FAILED, 0L, 0L).rates())
+        assertNull(completed(mode = SpeedTestOutcome.MODE_FAILED))
+
+        // Node whose speedtest succeeded clears the failure marker
+        val succeededSpeed = io.nekohasekai.sagernet.database.ProxyEntity(
+            id = 4L,
+            status = 1,
+            speedTestMode = SpeedTestSettings.MODE_DOWNLOAD_UPLOAD,
+            speedTestDownloadBitsPerSecond = 50_000_000L,
+        )
+        org.junit.Assert.assertFalse(succeededSpeed.hasFailedSpeedTest())
+    }
+
     private fun outcome(mode: String) = SpeedTestOutcome(mode, 10, 20)
 
     private fun completed(

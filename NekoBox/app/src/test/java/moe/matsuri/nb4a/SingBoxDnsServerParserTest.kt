@@ -156,4 +156,22 @@ class SingBoxDnsServerParserTest {
     fun rejectsUnsupportedScheme() {
         SingBoxDnsServerParser.parse("rcode://success", "dns-block")
     }
+
+    @Test
+    fun preservesExplicitRootPathAndRootQueryWithoutRewritingToDnsQuery() {
+        val explicitRoot = SingBoxDnsServerParser.parse("https://resolver.example/", "dns-direct")
+        assertEquals("/", explicitRoot.path)
+
+        val explicitRootH3 = SingBoxDnsServerParser.parse("h3://resolver.example/", "dns-direct")
+        assertEquals("/", explicitRootH3.path)
+
+        val rootWithQuery = SingBoxDnsServerParser.parse("https://resolver.example/?dns=AAAB", "dns-direct")
+        assertEquals("/?dns=AAAB", rootWithQuery.path)
+
+        val emptyPathWithQuery = SingBoxDnsServerParser.parse("https://resolver.example?dns=AAAB", "dns-direct")
+        assertEquals("/dns-query?dns=AAAB", emptyPathWithQuery.path)
+
+        val bareHost = SingBoxDnsServerParser.parse("https://resolver.example", "dns-direct")
+        assertNull(bareHost.path)
+    }
 }

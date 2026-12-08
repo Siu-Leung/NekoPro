@@ -85,6 +85,10 @@ class PreferenceBinding(
             return
         }
         val value = f.get(bean)
+        if (value == null) {
+            DataStore.profileCacheStore.remove(cacheName)
+            return
+        }
         when (type) {
             Type.Text -> {
                 if (value is String) {

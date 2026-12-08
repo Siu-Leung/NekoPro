@@ -1,5 +1,6 @@
 package io.nekohasekai.sagernet.ui
 
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -43,15 +44,20 @@ class DashboardUrlTest {
     }
 
     @Test
-    fun documentStartOriginRulesIncludeLoopbackAndCustomHttpsOrigin() {
+    fun documentStartOriginRulesAndTrustedPageCheckAllowLoopbackOnly() {
         assertEquals(
             setOf("http://127.0.0.1:9090", "http://localhost:9090"),
             buildDocumentStartOriginRules("http://127.0.0.1:9090/panel/metacubexd/"),
         )
+        // Never auto-inject ClashApiSecret into external third-party https:// origins
         assertEquals(
-            setOf("http://127.0.0.1:9090", "http://localhost:9090", "https://d.metacubex.one:8443"),
+            setOf("http://127.0.0.1:9090", "http://localhost:9090"),
             buildDocumentStartOriginRules("https://D.MetaCubeX.one:8443/#/overview"),
         )
+        assertTrue(isTrustedActivePageUrl("http://127.0.0.1:9090/panel/metacubexd/"))
+        assertTrue(isTrustedActivePageUrl("http://localhost:9090/panel/yacd/#/proxies"))
+        assertFalse(isTrustedActivePageUrl("https://d.metacubex.one/#/overview"))
+        assertFalse(isTrustedActivePageUrl("http://127.0.0.1:9090/ui/?hostname=attacker.example"))
     }
 
     @Test
@@ -110,11 +116,26 @@ class DashboardUrlTest {
         assertFalse(script.contains("JSON.stringify(matchedId)"))
         assertTrue(script.contains("setup/api-list"))
         assertTrue(script.contains("__nekoLoopbackAuthPatched__"))
+        assertFalse(script.contains("__nekoLoopbackAuthSecret__"))
         assertTrue(script.contains("isLoopbackControllerTarget"))
         assertTrue(script.contains("api.github.com"))
         assertTrue(script.contains("__nekoSwDisabled__"))
         assertTrue(script.contains("caches.delete"))
         assertTrue(script.contains("const isPostFinish = false;"))
+    }
+
+    @Test
+    fun awaitControllerReadyBreaksImmediatelyOnceControllerRespondsReady() = runBlocking {
+        var attempts = 0
+        val (secret, state) = awaitControllerReady(
+            maxAttempts = 24,
+            stepDelayMs = 0L,
+            refreshSecret = { "sec-${++attempts}" },
+            probeAuth = { if (attempts >= 2) ControllerAuthState.READY else ControllerAuthState.UNREACHABLE },
+        )
+        assertEquals(2, attempts)
+        assertEquals("sec-2", secret)
+        assertEquals(ControllerAuthState.READY, state)
     }
 
     @Test

@@ -1,6 +1,7 @@
 package io.nekohasekai.sagernet.ui.profile
 
 import android.os.Bundle
+import android.widget.Toast
 import androidx.preference.EditTextPreference
 import androidx.preference.PreferenceCategory
 import androidx.preference.PreferenceFragmentCompat
@@ -12,10 +13,23 @@ import io.nekohasekai.sagernet.fmt.http.HttpBean
 import io.nekohasekai.sagernet.fmt.trojan.TrojanBean
 import io.nekohasekai.sagernet.fmt.v2ray.StandardV2RayBean
 import io.nekohasekai.sagernet.fmt.v2ray.VMessBean
+import io.nekohasekai.sagernet.fmt.v2ray.normalizeVlessEncryption
 import moe.matsuri.nb4a.proxy.PreferenceBinding
 import moe.matsuri.nb4a.proxy.PreferenceBindingManager
 import moe.matsuri.nb4a.proxy.Type
 import moe.matsuri.nb4a.ui.SimpleMenuPreference
+
+internal fun isVlessEncryptionCompatibleWithTransport(
+    isVless: Boolean,
+    transport: String?,
+): Boolean {
+    if (!isVless) return false
+    val normalized = transport?.trim()?.lowercase().orEmpty()
+    return normalized.isEmpty() ||
+        normalized == "tcp" ||
+        normalized == "xhttp" ||
+        normalized == "splithttp"
+}
 
 abstract class StandardV2RaySettingsActivity : ProfileSettingsActivity<StandardV2RayBean>() {
 
@@ -30,6 +44,7 @@ abstract class StandardV2RaySettingsActivity : ProfileSettingsActivity<StandardV
     private val password = pbm.add(PreferenceBinding(Type.Text, "password"))
     private val alterId = pbm.add(PreferenceBinding(Type.TextToInt, "alterId"))
     private val encryption = pbm.add(PreferenceBinding(Type.Text, "encryption"))
+    private val vlessEncryption = pbm.add(PreferenceBinding(Type.Text, "vlessEncryption"))
     private val type = pbm.add(PreferenceBinding(Type.Text, "type"))
     private val host = pbm.add(PreferenceBinding(Type.Text, "host"))
     private val path = pbm.add(PreferenceBinding(Type.Text, "path"))
@@ -87,6 +102,11 @@ abstract class StandardV2RaySettingsActivity : ProfileSettingsActivity<StandardV
     override fun StandardV2RayBean.serialize() {
         configureBeanBindings(this)
         pbm.fromCacheAll(this)
+        vlessEncryption = if (isVlessEncryptionCompatibleWithTransport(isVLESS, this.type)) {
+            normalizeVlessEncryption(vlessEncryption)
+        } else {
+            ""
+        }
     }
 
     private lateinit var securityCategory: PreferenceCategory
@@ -169,7 +189,20 @@ abstract class StandardV2RaySettingsActivity : ProfileSettingsActivity<StandardV
             }
             updateView(type.readStringFromCache())
             setOnPreferenceChangeListener { _, newValue ->
-                updateView(newValue as String)
+                val nextNetwork = newValue as String
+                if (isVless &&
+                    !isVlessEncryptionCompatibleWithTransport(true, nextNetwork) &&
+                    normalizeVlessEncryption(vlessEncryption.readStringFromCache()).isNotEmpty()
+                ) {
+                    (vlessEncryption.preference as? EditTextPreference)?.text = ""
+                    DataStore.profileCacheStore.putString("vlessEncryption", "")
+                    Toast.makeText(
+                        this@StandardV2RaySettingsActivity,
+                        R.string.vless_encryption_cleared_for_transport,
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+                updateView(nextNetwork)
                 true
             }
         }
@@ -185,6 +218,10 @@ abstract class StandardV2RaySettingsActivity : ProfileSettingsActivity<StandardV
     }
 
     private fun updateView(network: String) {
+        val isVless = tmpBean?.isVLESS == true
+        val vlessEncSupported = isVlessEncryptionCompatibleWithTransport(isVless, network)
+        vlessEncryption.preference.isVisible = vlessEncSupported
+        vlessEncryption.preference.isEnabled = vlessEncSupported
         host.preference.isVisible = false
         path.preference.isVisible = false
         wsCategory.isVisible = false

@@ -64,6 +64,7 @@ class MainActivity : ThemedActivity(),
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        UiSelectedProfileTracker.reset(DataStore.selectedProxy)
 
         binding = LayoutMainBinding.inflate(layoutInflater)
         binding.fab.initProgress(binding.fabProgress)
@@ -242,13 +243,15 @@ class MainActivity : ThemedActivity(),
             }
         }
 
-        val rawName = group.name.takeIf { !it.isNullOrBlank() } ?: group.subscription?.link
-            ?: group.subscription?.token
-        if (rawName.isNullOrBlank()) return
-        val displayName = if (DataStore.hideNodeAddress) {
-            io.nekohasekai.sagernet.ipinfo.AddressRedactor.scrub(rawName)
-        } else {
-            rawName
+        val validatedDisplay = validateAndFormatSubscriptionDeepLink(
+            groupName = group.name,
+            rawLink = group.subscription?.link,
+        )
+        if (validatedDisplay == null) {
+            onMainDispatcher {
+                alert(getString(R.string.action_import_err)).show()
+            }
+            return
         }
 
         group.name = group.name.takeIf { !it.isNullOrBlank() }
@@ -259,7 +262,7 @@ class MainActivity : ThemedActivity(),
             displayFragmentWithId(R.id.nav_group)
 
             MaterialAlertDialogBuilder(this@MainActivity).setTitle(R.string.subscription_import)
-                .setMessage(getString(R.string.subscription_import_message, displayName))
+                .setMessage(getString(R.string.subscription_import_message, validatedDisplay))
                 .setPositiveButton(R.string.yes) { _, _ ->
                     runOnDefaultDispatcher {
                         finishImportSubscription(group)
@@ -278,8 +281,9 @@ class MainActivity : ThemedActivity(),
     }
 
     suspend fun importProfile(uri: Uri) {
-        val profile = try {
-            parseProxies(uri.toString()).getOrNull(0) ?: error(getString(R.string.no_proxies_found))
+        val profiles = try {
+            parseProxies(uri.toString()).takeIf { it.isNotEmpty() }
+                ?: error(getString(R.string.no_proxies_found))
         } catch (e: Exception) {
             onMainDispatcher {
                 alert(e.readableMessage).show()
@@ -287,7 +291,7 @@ class MainActivity : ThemedActivity(),
             return
         }
 
-        confirmProfileImport(listOf(profile))
+        confirmProfileImport(profiles)
     }
 
     private suspend fun confirmProfileImport(profiles: List<AbstractBean>) {
@@ -408,7 +412,7 @@ class MainActivity : ThemedActivity(),
 
     /**
      * Switches between Rule (`0`) and Global (`1`) routing modes, synchronizes drawer and
-     * Surge header UI, and reloads the active VPN service when connected.
+     * Surge header UI, and reloads the active VPN service when connecting or connected.
      *
      * @param targetMode Target route mode (`0` = rule, `1` = global).
      */
@@ -418,7 +422,7 @@ class MainActivity : ThemedActivity(),
         notifyConfigurationSurgeHeader()
         val labelRes = if (targetMode == 1) R.string.route_mode_global else R.string.route_mode_rule
         snackbar(getString(R.string.route_mode_switched, getString(labelRes))).show()
-        if (DataStore.serviceState.connected) {
+        if (DataStore.serviceState.canStop) {
             SagerNet.reloadService(io.nekohasekai.sagernet.bg.ReloadReason.RouteModeChanged)
         }
     }
@@ -582,7 +586,7 @@ class MainActivity : ThemedActivity(),
     }
 
     override fun cbSelectorUpdate(id: Long) {
-        val old = DataStore.selectedProxy
+        val refreshIds = UiSelectedProfileTracker.onProfileSelected(id, DataStore.selectedProxy)
         DataStore.selectedProxy = id
         DataStore.currentProfile = id
         runOnUiThread {
@@ -592,8 +596,9 @@ class MainActivity : ThemedActivity(),
             }
         }
         runOnDefaultDispatcher {
-            ProfileManager.postUpdate(old, true)
-            ProfileManager.postUpdate(id, true)
+            refreshIds.forEach { profileId ->
+                ProfileManager.postUpdate(profileId, true)
+            }
         }
     }
 
@@ -613,6 +618,16 @@ class MainActivity : ThemedActivity(),
     override fun onStart() {
         connection.updateConnectionId(SagerConnection.CONNECTION_ID_MAIN_ACTIVITY_FOREGROUND)
         super.onStart()
+        val currentSelected = DataStore.selectedProxy
+        val refreshIds = UiSelectedProfileTracker.onProfileSelected(currentSelected)
+        if (refreshIds.size > 1) {
+            notifyConfigurationSurgeHeader()
+            runOnDefaultDispatcher {
+                refreshIds.forEach { profileId ->
+                    ProfileManager.postUpdate(profileId, true)
+                }
+            }
+        }
     }
 
     override fun onStop() {
@@ -656,4 +671,29 @@ class MainActivity : ThemedActivity(),
         private const val TAG_SECONDARY_FRAGMENT = "fragment_secondary"
     }
 
+}
+
+/**
+ * Validates that an externally imported subscription deeplink uses `http://` or `https://` with
+ * a non-blank host (rejecting `content://`, `file://`, `javascript:`, etc.) and formats the
+ * confirmation label so BOTH any suggested [groupName] and the real target URL are always visible.
+ */
+internal fun validateAndFormatSubscriptionDeepLink(
+    groupName: String?,
+    rawLink: String?,
+): String? {
+    val trimmedLink = rawLink?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val parsed = runCatching { java.net.URI(trimmedLink) }.getOrNull() ?: return null
+    val scheme = parsed.scheme?.lowercase(java.util.Locale.ROOT) ?: return null
+    if (scheme != "http" && scheme != "https") return null
+    val host = parsed.host?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val portPart = if (parsed.port > 0) ":${parsed.port}" else ""
+    val pathPart = parsed.rawPath?.takeIf { it.isNotEmpty() }.orEmpty()
+    val visibleUrl = "$scheme://$host$portPart$pathPart"
+    val cleanName = groupName?.trim()?.takeIf { it.isNotEmpty() }
+    return if (cleanName != null && cleanName != trimmedLink && cleanName != visibleUrl) {
+        "$cleanName\n$visibleUrl"
+    } else {
+        visibleUrl
+    }
 }

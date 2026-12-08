@@ -85,8 +85,15 @@ class ScannerActivity : ThemedActivity(),
                 }
             } catch (e: Exception) {
                 Logs.w(e)
+                val safeMsg = moe.matsuri.nb4a.Protocols.sanitizeErrorMessage(e.readableMessage).let { msg ->
+                    if (DataStore.hideNodeAddress) {
+                        io.nekohasekai.sagernet.ipinfo.AddressRedactor.scrub(msg)
+                    } else {
+                        msg
+                    }
+                }
                 onMainDispatcher {
-                    Toast.makeText(app, e.readableMessage, Toast.LENGTH_LONG).show()
+                    Toast.makeText(app, safeMsg, Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -141,9 +148,16 @@ class ScannerActivity : ThemedActivity(),
             }
         } catch (e: Throwable) {
             Logs.w(e)
+            val safeMsg = moe.matsuri.nb4a.Protocols.sanitizeErrorMessage(e.readableMessage).let { msg ->
+                if (DataStore.hideNodeAddress) {
+                    io.nekohasekai.sagernet.ipinfo.AddressRedactor.scrub(msg)
+                } else {
+                    msg
+                }
+            }
             onMainDispatcher {
                 var text = getString(R.string.action_import_err)
-                text += "\n" + e.readableMessage
+                text += "\n" + safeMsg
                 Toast.makeText(app, text, Toast.LENGTH_SHORT).show()
             }
         }

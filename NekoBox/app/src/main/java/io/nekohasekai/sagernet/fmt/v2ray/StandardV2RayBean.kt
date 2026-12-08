@@ -49,12 +49,13 @@ abstract class StandardV2RayBean : AbstractBean() {
 
     @JvmField var packetEncoding: Int? = null // 1:packet 2:xudp
 
+    override fun canTCPing(): Boolean = !type.equals("quic", ignoreCase = true)
+
     override fun initializeDefaultValues() {
         super.initializeDefaultValues()
         if (JavaUtil.isNullOrBlank(uuid)) uuid = ""
-        if (JavaUtil.isNullOrBlank(type)) type = "tcp"
-        else if (type == "h2") type = "http"
-        type = type!!.lowercase()
+        type = if (JavaUtil.isNullOrBlank(type)) "tcp" else type!!.trim().lowercase()
+        if (type == "h2") type = "http"
         if (type == "splithttp") type = "xhttp"
         if (JavaUtil.isNullOrBlank(host)) host = ""
         if (JavaUtil.isNullOrBlank(path)) path = ""

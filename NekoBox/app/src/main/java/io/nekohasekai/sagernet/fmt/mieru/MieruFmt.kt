@@ -116,7 +116,7 @@ fun MieruBean.toUri(): String {
     trafficPattern?.trim()?.takeIf { it.isNotEmpty() }?.let {
         builder.addQueryParameter("traffic-pattern", it)
     }
-    return builder.toLink("mierus")
+    return builder.toLink("mierus", appendDefaultPort = false)
 }
 
 /**

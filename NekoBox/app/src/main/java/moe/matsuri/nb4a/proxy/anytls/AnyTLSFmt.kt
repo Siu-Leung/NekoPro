@@ -2,6 +2,7 @@ package moe.matsuri.nb4a.proxy.anytls
 
 import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.fmt.toUniversalLink
+import io.nekohasekai.sagernet.fmt.v2ray.normalizeUtlsFingerprint
 import io.nekohasekai.sagernet.ktx.blankAsNull
 import io.nekohasekai.sagernet.ktx.linkBuilder
 import io.nekohasekai.sagernet.ktx.redactLink
@@ -39,7 +40,7 @@ internal fun buildSingBoxOutboundAnyTLSBean(
             customPem?.let {
                 certificate = it
             }
-            bean.utlsFingerprint.blankAsNull()?.let {
+            normalizeUtlsFingerprint(bean.utlsFingerprint).takeIf { it.isNotEmpty() }?.let {
                 utls = SingBoxOptions.OutboundUTLSOptions().apply {
                     enabled = true
                     fingerprint = it
@@ -91,8 +92,8 @@ fun AnyTLSBean.toUri(): String {
     if (alpnList.isNotEmpty()) {
         builder.addQueryParameter("alpn", alpnList.joinToString(","))
     }
-    if (!utlsFingerprint.isNullOrBlank()) {
-        builder.addQueryParameter("fp", utlsFingerprint!!)
+    normalizeUtlsFingerprint(utlsFingerprint).takeIf { it.isNotEmpty() }?.let {
+        builder.addQueryParameter("fp", it)
     }
     return builder.toLink("anytls")
 }
@@ -122,7 +123,7 @@ fun parseAnytls(url: String): AnyTLSBean {
         alpn = link.queryParameter("alpn") ?: ""
         allowInsecure = link.queryParameter("insecure")?.let { it == "1" || it.equals("true", ignoreCase = true) } ?: false
         link.queryParameter("fp")?.let {
-            utlsFingerprint = it
+            utlsFingerprint = normalizeUtlsFingerprint(it)
         }
     }
 }

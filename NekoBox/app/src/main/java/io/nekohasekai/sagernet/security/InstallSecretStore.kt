@@ -1,9 +1,13 @@
 package io.nekohasekai.sagernet.security
 
+import android.annotation.SuppressLint
 import io.nekohasekai.sagernet.SagerNet
 import java.io.File
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.SecureRandom
 import okio.ByteString.Companion.decodeBase64
 import okio.ByteString.Companion.toByteString
@@ -16,6 +20,9 @@ class InstallSecretStore(
     fun get(): String {
         check(directory.isDirectory || directory.mkdirs()) { "Unable to create no-backup directory" }
         val lockFile = File(directory, "$SECRET_FILE.lock")
+        if (!lockFile.exists()) {
+            runCatching { lockFile.createNewFile() }
+        }
         restrictToOwner(lockFile)
         return RandomAccessFile(lockFile, "rw").use { randomAccessFile ->
             randomAccessFile.channel.lock().use {
@@ -25,23 +32,37 @@ class InstallSecretStore(
         }
     }
 
+    @SuppressLint("NewApi")
     private fun createSecret(secretFile: File): String {
         val bytes = ByteArray(SECRET_BYTES).also(random::nextBytes)
         // java.util.Base64 is unavailable on API < 26 (not desugared); okio works everywhere.
         val secret = bytes.toByteString().base64Url().trimEnd('=')
         val temporary = File.createTempFile(".$SECRET_FILE.", ".tmp", directory)
         try {
+            // Set 0600 BEFORE writing any secret bytes to disk.
+            restrictToOwner(temporary)
             FileOutputStream(temporary).use { output ->
                 output.write(secret.toByteArray(Charsets.US_ASCII))
                 output.fd.sync()
             }
-            restrictToOwner(temporary)
-            check(!secretFile.exists() || secretFile.delete()) { "Unable to replace Clash API secret" }
-            check(temporary.renameTo(secretFile)) { "Unable to install Clash API secret" }
+            try {
+                Files.move(
+                    temporary.toPath(),
+                    secretFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(
+                    temporary.toPath(),
+                    secretFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            }
             restrictToOwner(secretFile)
             return secret
         } finally {
-            temporary.delete()
+            if (temporary.exists()) temporary.delete()
         }
     }
 

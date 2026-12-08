@@ -280,20 +280,16 @@ class AppListActivity : ThemedActivity() {
             }
 
             R.id.action_import_clipboard -> {
-                val proxiedAppString = SagerNet.readClipboardForManualImport()
-                if (!proxiedAppString.isNullOrEmpty()) {
-                    val i = proxiedAppString.indexOf('\n')
-                    try {
-                        val apps = if (i < 0) "" else proxiedAppString.substring(i + 1)
-                        DataStore.routePackages = apps
-                        Snackbar.make(
-                            binding.list, R.string.action_import_msg, Snackbar.LENGTH_LONG
-                        ).show()
-                        initProxiedUids(apps)
-                        appsAdapter.notifyItemRangeChanged(0, appsAdapter.itemCount, SWITCH)
-                        return true
-                    } catch (_: IllegalArgumentException) {
-                    }
+                val parsed = parseClipboardAppList(SagerNet.readClipboardForManualImport())
+                if (parsed != null) {
+                    val appsText = parsed.packages.joinToString("\n")
+                    DataStore.routePackages = appsText
+                    Snackbar.make(
+                        binding.list, R.string.action_import_msg, Snackbar.LENGTH_LONG
+                    ).show()
+                    initProxiedUids(appsText)
+                    appsAdapter.notifyItemRangeChanged(0, appsAdapter.itemCount, SWITCH)
+                    return true
                 }
                 Snackbar.make(binding.list, R.string.action_import_err, Snackbar.LENGTH_LONG).show()
             }

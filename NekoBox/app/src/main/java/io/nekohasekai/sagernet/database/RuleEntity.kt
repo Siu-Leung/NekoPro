@@ -108,6 +108,12 @@ data class RuleEntity(
         @Insert
         fun insert(rules: List<RuleEntity>)
 
+        @Query("SELECT * FROM rules WHERE outbound IN (:outboundIds)")
+        fun getRulesByOutbounds(outboundIds: List<Long>): List<RuleEntity>
+
+        @Query("UPDATE rules SET outbound = 0 WHERE outbound IN (:outboundIds)")
+        fun resetOutboundForDeletedProfiles(outboundIds: List<Long>): Int
+
     }
 
 
