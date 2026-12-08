@@ -1,9 +1,16 @@
 package libcore
 
 import (
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/oschwald/maxminddb-golang"
@@ -17,7 +24,11 @@ const (
 
 	// 最小合法大小：防止下载到错误页/空文件（geoip.db 约 10MB+，保守下限 1MB）
 	geoAssetMinSize = 1 << 20
+
+	maxGeoSHA256Bytes = 4 << 10
 )
+
+var geoUpdateMu sync.Mutex
 
 // UpdateGeoIP downloads the latest geoip.db from the official source and
 // atomically replaces the local asset, then resets the geoip cache so the new
@@ -30,7 +41,7 @@ func UpdateGeoIP() (string, error) {
 }
 
 func UpdateGeoIPWithProxy(socksPort int32) (string, error) {
-	return downloadGeoAsset("geoip.db", GeoIPDownloadURL, socksPort, validateGeoIPFile, func() {
+	return downloadGeoAsset(geoipDat, GeoIPDownloadURL, socksPort, geoAssetMinSize, validateGeoIPFile, func() {
 		ResetGeoipCache()
 	})
 }
@@ -42,7 +53,7 @@ func UpdateGeoSite() (string, error) {
 }
 
 func UpdateGeoSiteWithProxy(socksPort int32) (string, error) {
-	return downloadGeoAsset("geosite.db", GeoSiteDownloadURL, socksPort, validateGeoSiteFile, func() {
+	return downloadGeoAsset(geositeDat, GeoSiteDownloadURL, socksPort, geoAssetMinSize, validateGeoSiteFile, func() {
 		ResetGeositeCache()
 	})
 }
@@ -65,13 +76,85 @@ func validateGeoSiteFile(path string) error {
 	return nil
 }
 
-func downloadGeoAsset(fileName, url string, socksPort int32, validate func(string) error, onSuccess func()) (string, error) {
+func versionFileForGeoAsset(fileName string) string {
+	switch fileName {
+	case geoipDat:
+		return geoipVersion
+	case geositeDat:
+		return geositeVersion
+	default:
+		ext := filepath.Ext(fileName)
+		base := strings.TrimSuffix(fileName, ext)
+		if base == "" {
+			return ""
+		}
+		return base + ".version.txt"
+	}
+}
+
+func parseSHA256Digest(raw string) ([]byte, error) {
+	fields := strings.Fields(strings.TrimSpace(raw))
+	if len(fields) == 0 {
+		return nil, errors.New("empty sha256sum response")
+	}
+	token := strings.TrimSpace(fields[0])
+	if len(token) != sha256.Size*2 {
+		return nil, fmt.Errorf("invalid sha256sum digest length %d", len(token))
+	}
+	digest, err := hex.DecodeString(token)
+	if err != nil || len(digest) != sha256.Size {
+		return nil, fmt.Errorf("invalid sha256sum hex digest: %w", err)
+	}
+	return digest, nil
+}
+
+func computeFileSHA256(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return nil, err
+	}
+	return h.Sum(nil), nil
+}
+
+func fetchOptionalGeoSHA256(client HTTPClient, assetURL string) ([]byte, bool, error) {
+	req := client.NewRequest()
+	if err := req.SetURL(assetURL + ".sha256sum"); err != nil {
+		return nil, false, nil
+	}
+	resp, err := req.Execute()
+	if err != nil {
+		// Checksum sidecar not hosted or unreachable on custom mirror; fall back to structural DB verification.
+		return nil, false, nil
+	}
+	raw, err := resp.GetContentWithLimit(maxGeoSHA256Bytes)
+	if err != nil {
+		return nil, true, fmt.Errorf("read sha256sum: %w", err)
+	}
+	digest, err := parseSHA256Digest(string(raw))
+	if err != nil {
+		return nil, true, err
+	}
+	return digest, true, nil
+}
+
+func downloadGeoAsset(fileName, url string, socksPort int32, minSize int64, validate func(string) error, onSuccess func()) (string, error) {
+	geoUpdateMu.Lock()
+	defer geoUpdateMu.Unlock()
+
+	if strings.TrimSpace(externalAssetsPath) == "" {
+		return "", errors.New("external assets path is not configured")
+	}
 	dst := filepath.Join(externalAssetsPath, fileName)
-	if err := os.MkdirAll(externalAssetsPath, 0755); err != nil {
+	if err := os.MkdirAll(externalAssetsPath, 0o755); err != nil {
 		return "", err
 	}
 
-	tmpFile, err := os.CreateTemp(externalAssetsPath, fileName+".*.tmp")
+	tmpFile, err := os.CreateTemp(externalAssetsPath, "."+fileName+".*.tmp")
 	if err != nil {
 		return "", fmt.Errorf("create temp for %s: %w", fileName, err)
 	}
@@ -106,18 +189,45 @@ func downloadGeoAsset(fileName, url string, socksPort int32, validate func(strin
 	if err != nil {
 		return "", fmt.Errorf("stat %s: %w", fileName, err)
 	}
-	if stat.Size() < geoAssetMinSize {
+	if minSize > 0 && stat.Size() < minSize {
 		return "", fmt.Errorf("downloaded %s too small: %d bytes", fileName, stat.Size())
 	}
+
+	if expectedSum, hasChecksum, sumErr := fetchOptionalGeoSHA256(client, url); hasChecksum {
+		if sumErr != nil {
+			return "", fmt.Errorf("verify %s sha256sum: %w", fileName, sumErr)
+		}
+		actualSum, hashErr := computeFileSHA256(tmp)
+		if hashErr != nil {
+			return "", fmt.Errorf("hash %s: %w", fileName, hashErr)
+		}
+		if subtle.ConstantTimeCompare(actualSum, expectedSum) != 1 {
+			return "", fmt.Errorf("%s sha256 checksum mismatch", fileName)
+		}
+	}
+
 	if validate != nil {
 		if err := validate(tmp); err != nil {
 			return "", err
 		}
 	}
-	if err := os.Rename(tmp, dst); err != nil {
-		return "", fmt.Errorf("replace %s: %w", fileName, err)
+
+	if err := withAssetsFileLock(func() error {
+		if err := os.Rename(tmp, dst); err != nil {
+			return fmt.Errorf("replace %s: %w", fileName, err)
+		}
+		renamed = true
+		if versionFile := versionFileForGeoAsset(fileName); versionFile != "" {
+			versionPath := filepath.Join(externalAssetsPath, versionFile)
+			if err := writeFileAtomic(versionPath, []byte(customAssetVersionMarker), 0o644); err != nil {
+				return fmt.Errorf("update %s: %w", versionFile, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		return "", err
 	}
-	renamed = true
+
 	if onSuccess != nil {
 		onSuccess()
 	}

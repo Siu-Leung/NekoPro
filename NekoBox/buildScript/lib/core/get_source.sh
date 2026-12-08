@@ -1,29 +1,21 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
-source "buildScript/init/env.sh"
-ENV_NB4A=1
-source "buildScript/lib/core/get_source_env.sh"
-pushd ..
+export ENV_NB4A=1
 
-####
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+required_modules=(
+  "$REPO_ROOT/sing-box/go.mod"
+  "$REPO_ROOT/mihomo/go.mod"
+  "$REPO_ROOT/libneko/go.mod"
+)
 
-if [ ! -d "sing-box" ]; then
-  git clone --no-checkout https://github.com/MatsuriDayo/sing-box.git
-fi
-pushd sing-box
-git checkout "$COMMIT_SING_BOX"
-popd
+for mod_file in "${required_modules[@]}"; do
+  if [[ ! -f "$mod_file" ]]; then
+    printf 'ERROR: Missing vendored Go module manifest: %s\n' "$mod_file" >&2
+    exit 1
+  fi
+done
 
-####
-
-if [ ! -d "libneko" ]; then
-  git clone --no-checkout https://github.com/MatsuriDayo/libneko.git
-fi
-pushd libneko
-git checkout "$COMMIT_LIBNEKO"
-popd
-
-####
-
-popd
+printf 'Verified vendored Go source trees in %s (sing-box, mihomo, libneko).\n' "$REPO_ROOT"

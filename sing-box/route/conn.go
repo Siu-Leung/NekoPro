@@ -160,21 +160,21 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 		}
 		remoteConn = spoofConn
 	}
-	var done atomic.Bool
-	if closed, _ := m.kickWriteHandshake(ctx, remoteConn, conn, false, true, &done, onClose); closed {
+	var copyState tcpCopyState
+	if closed, _ := m.kickWriteHandshake(ctx, remoteConn, conn, false, true, &copyState, onClose); closed {
 		return
 	}
 	waitPayload := !sniff.Skip(&metadata) && !E.IsTimeout(metadata.SniffError)
-	closed, sourceEOF := m.kickWriteHandshake(ctx, conn, remoteConn, waitPayload, false, &done, onClose)
+	closed, sourceEOF := m.kickWriteHandshake(ctx, conn, remoteConn, waitPayload, false, &copyState, onClose)
 	if closed {
 		return
 	}
 	if sourceEOF {
-		go m.finishConnectionCopy(ctx, conn, remoteConn, nil, false, &done, onClose)
+		go m.finishConnectionCopy(ctx, conn, remoteConn, nil, false, &copyState, onClose)
 	} else {
-		go m.connectionCopy(ctx, conn, remoteConn, false, &done, onClose)
+		go m.connectionCopy(ctx, conn, remoteConn, false, &copyState, onClose)
 	}
-	go m.connectionCopy(ctx, remoteConn, conn, true, &done, onClose)
+	go m.connectionCopy(ctx, remoteConn, conn, true, &copyState, onClose)
 }
 
 func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dialer, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
@@ -314,21 +314,52 @@ func (m *ConnectionManager) deleteURLTestHistory(chain []adapter.Outbound, err e
 	}
 }
 
-func (m *ConnectionManager) connectionCopy(ctx context.Context, source net.Conn, destination net.Conn, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
+type tcpCopyState struct {
+	done      atomic.Bool
+	closeOnce sync.Once
+	panicErr  atomic.Pointer[error]
+}
+
+func (s *tcpCopyState) recordPanic(err error) {
+	s.panicErr.CompareAndSwap(nil, &err)
+}
+
+func (s *tcpCopyState) notifyCloseOnce(onClose N.CloseHandlerFunc, err error) {
+	s.closeOnce.Do(func() {
+		if onClose == nil {
+			return
+		}
+		if recorded := s.panicErr.Load(); recorded != nil {
+			err = *recorded
+		}
+		onClose(err)
+	})
+}
+
+func safeCloseRecover(closers ...any) {
+	defer func() {
+		_ = recover()
+	}()
+	common.Close(closers...)
+}
+
+func (m *ConnectionManager) connectionCopy(ctx context.Context, source net.Conn, destination net.Conn, direction bool, state *tcpCopyState, onClose N.CloseHandlerFunc) {
 	defer func() {
 		if r := recover(); r != nil {
-			if done.Swap(true) && onClose != nil {
-				onClose(E.New("recovered from panic in connectionCopy: ", r))
+			panicErr := E.New("recovered from panic in connectionCopy: ", r)
+			state.recordPanic(panicErr)
+			if state.done.Swap(true) {
+				state.notifyCloseOnce(onClose, panicErr)
 			}
-			common.Close(source, destination)
+			safeCloseRecover(source, destination)
 			m.logger.ErrorContext(ctx, "recovered from panic in connectionCopy: ", r)
 		}
 	}()
 	_, err := bufio.CopyWithIncreateBuffer(destination, source, bufio.DefaultIncreaseBufferAfter, bufio.DefaultBatchSize)
-	m.finishConnectionCopy(ctx, source, destination, err, direction, done, onClose)
+	m.finishConnectionCopy(ctx, source, destination, err, direction, state, onClose)
 }
 
-func (m *ConnectionManager) finishConnectionCopy(ctx context.Context, source net.Conn, destination net.Conn, err error, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
+func (m *ConnectionManager) finishConnectionCopy(ctx context.Context, source net.Conn, destination net.Conn, err error, direction bool, state *tcpCopyState, onClose N.CloseHandlerFunc) {
 	if err != nil {
 		common.Close(source, destination)
 	} else {
@@ -343,10 +374,8 @@ func (m *ConnectionManager) finishConnectionCopy(ctx context.Context, source net
 			destination.Close()
 		}
 	}
-	if done.Swap(true) {
-		if onClose != nil {
-			onClose(err)
-		}
+	if state.done.Swap(true) {
+		state.notifyCloseOnce(onClose, err)
 		common.Close(source, destination)
 	}
 	if !direction {
@@ -368,7 +397,7 @@ func (m *ConnectionManager) finishConnectionCopy(ctx context.Context, source net
 	}
 }
 
-func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.Conn, destination net.Conn, waitPayload bool, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) (bool, bool) {
+func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.Conn, destination net.Conn, waitPayload bool, direction bool, state *tcpCopyState, onClose N.CloseHandlerFunc) (bool, bool) {
 	if !N.NeedHandshakeForWrite(destination) {
 		return false, false
 	}
@@ -423,10 +452,8 @@ func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.C
 			return false, sourceEOF
 		}
 	}
-	if !done.Swap(true) {
-		if onClose != nil {
-			onClose(err)
-		}
+	if !state.done.Swap(true) {
+		state.notifyCloseOnce(onClose, err)
 	}
 	common.Close(source, destination)
 	if !direction {
@@ -443,7 +470,7 @@ func (m *ConnectionManager) packetConnectionCopy(ctx context.Context, source N.P
 			if !done.Swap(true) && onClose != nil {
 				onClose(E.New("recovered from panic in packetConnectionCopy: ", r))
 			}
-			common.Close(source, destination)
+			safeCloseRecover(source, destination)
 			m.logger.ErrorContext(ctx, "recovered from panic in packetConnectionCopy: ", r)
 		}
 	}()

@@ -27,7 +27,7 @@ import (
 	"github.com/sagernet/sing/service"
 )
 
-const mieruCloseTimeout = 1500 * time.Millisecond
+var mieruCloseTimeout = 1500 * time.Millisecond
 
 func RegisterOutbound(registry *outboundAdapter.Registry) {
 	outboundAdapter.Register[option.MieruOutboundOptions](registry, boxConstant.TypeMieru, NewOutbound)
@@ -35,8 +35,11 @@ func RegisterOutbound(registry *outboundAdapter.Registry) {
 
 type Outbound struct {
 	outboundAdapter.Adapter
+	ctx       context.Context
 	proxy     C.ProxyAdapter
 	logger    log.ContextLogger
+	hookMu    sync.Mutex
+	closed    bool
 	release   func()
 	closeOnce sync.Once
 }
@@ -150,10 +153,8 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		}
 	}
 
-	release := mihomo_adapter.InstallProtectHook(ctx)
 	proxy, err := outbound.NewMieru(mieruOpt)
 	if err != nil {
-		release()
 		return nil, err
 	}
 
@@ -164,9 +165,9 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 
 	return &Outbound{
 		Adapter: outboundAdapter.NewAdapterWithDialerOptions(boxConstant.TypeMieru, tag, networks, options.DialerOptions),
+		ctx:     ctx,
 		proxy:   proxy,
 		logger:  logger,
-		release: release,
 	}, nil
 }
 
@@ -223,6 +224,11 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateInitialize {
 		return nil
 	}
+	h.hookMu.Lock()
+	if !h.closed && h.release == nil {
+		h.release = mihomo_adapter.InstallProtectHook(h.ctx)
+	}
+	h.hookMu.Unlock()
 	scope.Add(h.Close)
 	return nil
 }
@@ -230,14 +236,22 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 func (h *Outbound) Close() error {
 	var closeErr error
 	h.closeOnce.Do(func() {
-		if h.release != nil {
-			h.release()
-		}
+		h.hookMu.Lock()
+		h.closed = true
+		release := h.release
+		h.release = nil
+		h.hookMu.Unlock()
 		if h.proxy == nil {
+			if release != nil {
+				release()
+			}
 			return
 		}
 		done := make(chan error, 1)
 		go func() {
+			if release != nil {
+				defer release()
+			}
 			done <- h.proxy.Close()
 		}()
 		timer := time.NewTimer(mieruCloseTimeout)

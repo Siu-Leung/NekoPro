@@ -12,6 +12,7 @@ import (
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/ulikunitz/xz"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -142,4 +143,130 @@ func Unzip(archive string, path string) error {
 	}
 
 	return nil
+}
+
+func resolveAssetsLockPath() string {
+	if trimmed := strings.TrimSpace(internalAssetsPath); trimmed != "" {
+		return filepath.Join(trimmed, assetsLockFileName)
+	}
+	if trimmed := strings.TrimSpace(externalAssetsPath); trimmed != "" {
+		return filepath.Join(trimmed, assetsLockFileName)
+	}
+	return ""
+}
+
+func withAssetsFileLock(fn func() error) error {
+	lockPath := resolveAssetsLockPath()
+	if lockPath != "" {
+		_ = os.MkdirAll(filepath.Dir(lockPath), 0o755)
+		if lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600); err == nil {
+			defer lockFile.Close()
+			if flockErr := unix.Flock(int(lockFile.Fd()), unix.LOCK_EX); flockErr == nil {
+				defer func() {
+					_ = unix.Flock(int(lockFile.Fd()), unix.LOCK_UN)
+				}()
+			}
+		}
+	}
+	return fn()
+}
+
+func writeFileAtomic(targetPath string, data []byte, perm os.FileMode) error {
+	parentDir := filepath.Dir(targetPath)
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
+		return err
+	}
+	tmpFile, err := os.CreateTemp(parentDir, "."+filepath.Base(targetPath)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Chmod(perm); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		return err
+	}
+	renamed = true
+	return nil
+}
+
+func swapDirectoryAtomic(extractedDir string, dstName string) error {
+	if _, statErr := os.Stat(dstName); os.IsNotExist(statErr) {
+		return os.Rename(extractedDir, dstName)
+	}
+	backupDir := dstName + ".bak." + strconv.Itoa(os.Getpid())
+	_ = os.RemoveAll(backupDir)
+	if err := os.Rename(dstName, backupDir); err != nil {
+		return err
+	}
+	if err := os.Rename(extractedDir, dstName); err != nil {
+		_ = os.Rename(backupDir, dstName)
+		return err
+	}
+	_ = os.RemoveAll(backupDir)
+	return nil
+}
+
+// extractZipToDirAtomic streams zipReader into a temporary archive inside a staging
+// directory under parentDir, extracts and validates globPattern, and atomically
+// swaps the extracted directory onto dstName without deleting dstName beforehand.
+func extractZipToDirAtomic(zipReader io.Reader, parentDir string, dstName string, globPattern string) error {
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
+		return err
+	}
+	stageDir, err := os.MkdirTemp(parentDir, "."+filepath.Base(dstName)+".stage-*")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = os.RemoveAll(stageDir)
+	}()
+
+	tmpZipPath := filepath.Join(stageDir, "archive.zip")
+	zipFile, err := os.Create(tmpZipPath)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(zipFile, zipReader)
+	closeErr := zipFile.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+
+	if err := Unzip(tmpZipPath, stageDir); err != nil {
+		return err
+	}
+	_ = os.Remove(tmpZipPath)
+
+	extractedTarget := stageDir
+	if globPattern != "" {
+		matches, err := filepath.Glob(filepath.Join(stageDir, globPattern))
+		if err != nil {
+			return fmt.Errorf("glob %s: %w", globPattern, err)
+		}
+		if len(matches) != 1 {
+			return fmt.Errorf("glob %s found %d result, expect 1", globPattern, len(matches))
+		}
+		extractedTarget = matches[0]
+	}
+
+	return swapDirectoryAtomic(extractedTarget, dstName)
 }

@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
@@ -74,7 +76,17 @@ func resolveBuiltInPanelDir(externalUI string, panelName string) string {
 	return ""
 }
 
+var externalUIDownloadTimeout = 2 * time.Minute
+
 func (s *Server) downloadExternalUI() error {
+	s.externalUIMu.Lock()
+	defer s.externalUIMu.Unlock()
+
+	targetDir := filepath.Clean(strings.TrimSpace(s.externalUI))
+	if targetDir == "" || targetDir == "." || targetDir == string(os.PathSeparator) {
+		return E.New("invalid external UI destination directory: ", s.externalUI)
+	}
+
 	var downloadURL string
 	if s.externalUIDownloadURL != "" {
 		downloadURL = s.externalUIDownloadURL
@@ -83,31 +95,54 @@ func (s *Server) downloadExternalUI() error {
 	}
 	var detour adapter.Outbound
 	if s.externalUIDownloadDetour != "" {
+		if s.outbound == nil {
+			return E.New("outbound manager unavailable for detour: ", s.externalUIDownloadDetour)
+		}
 		outbound, loaded := s.outbound.Outbound(s.externalUIDownloadDetour)
 		if !loaded {
 			return E.New("detour outbound not found: ", s.externalUIDownloadDetour)
 		}
 		detour = outbound
-	} else {
-		outbound := s.outbound.Default()
-		detour = outbound
+	} else if s.outbound != nil {
+		detour = s.outbound.Default()
 	}
-	s.logger.Info("downloading external ui using outbound/", detour.Type(), "[", detour.Tag(), "]")
+	if detour != nil && s.logger != nil {
+		s.logger.Info("downloading external ui using outbound/", detour.Type(), "[", detour.Tag(), "]")
+	}
+
+	baseCtx := s.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	downloadCtx, cancel := context.WithTimeout(baseCtx, externalUIDownloadTimeout)
+	defer cancel()
+
+	dialFn := (&net.Dialer{Timeout: C.TCPTimeout}).DialContext
+	if detour != nil {
+		dialFn = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return detour.DialContext(ctx, network, M.ParseSocksaddr(addr))
+		}
+	}
 	httpClient := &http.Client{
+		Timeout: externalUIDownloadTimeout,
 		Transport: &http.Transport{
-			ForceAttemptHTTP2:   true,
-			TLSHandshakeTimeout: C.TCPTimeout,
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return detour.DialContext(ctx, network, M.ParseSocksaddr(addr))
-			},
+			ForceAttemptHTTP2:     true,
+			TLSHandshakeTimeout:   C.TCPTimeout,
+			ResponseHeaderTimeout: C.TCPTimeout,
+			DialContext:           dialFn,
 			TLSClientConfig: &tls.Config{
-				Time:    ntp.TimeFuncFromContext(s.ctx),
-				RootCAs: adapter.RootPoolFromContext(s.ctx),
+				Time:    ntp.TimeFuncFromContext(baseCtx),
+				RootCAs: adapter.RootPoolFromContext(baseCtx),
 			},
 		},
 	}
 	defer httpClient.CloseIdleConnections()
-	response, err := httpClient.Get(downloadURL)
+
+	request, err := http.NewRequestWithContext(downloadCtx, http.MethodGet, downloadURL, nil)
+	if err != nil {
+		return err
+	}
+	response, err := httpClient.Do(request)
 	if err != nil {
 		return err
 	}
@@ -115,11 +150,50 @@ func (s *Server) downloadExternalUI() error {
 	if response.StatusCode != http.StatusOK {
 		return E.New("download external ui failed: ", response.Status)
 	}
-	err = s.downloadZIP(response.Body, s.externalUI)
-	if err != nil {
-		removeAllInDirectory(s.ctx, s.externalUI)
+	if response.ContentLength > maxExternalUICompressedBytes {
+		return E.New("external UI archive exceeds compressed size limit")
 	}
-	return err
+
+	parentDir := filepath.Dir(targetDir)
+	if err := filemanager.MkdirAll(baseCtx, parentDir, 0o755); err != nil {
+		return err
+	}
+	stageDir, err := os.MkdirTemp(parentDir, "."+filepath.Base(targetDir)+".stage-*")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = filemanager.RemoveAll(baseCtx, stageDir)
+	}()
+
+	if err := s.downloadZIP(io.LimitReader(response.Body, maxExternalUICompressedBytes+1), stageDir); err != nil {
+		return err
+	}
+	entries, err := filemanager.ReadDir(baseCtx, stageDir)
+	if err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		return E.New("external UI archive contained no files")
+	}
+	return swapExternalUIDirectory(baseCtx, stageDir, targetDir)
+}
+
+func swapExternalUIDirectory(ctx context.Context, stageDir string, targetDir string) error {
+	if _, statErr := filemanager.Stat(ctx, targetDir); os.IsNotExist(statErr) {
+		return filemanager.Rename(ctx, stageDir, targetDir)
+	}
+	backupDir := targetDir + ".bak." + strconv.Itoa(os.Getpid())
+	_ = filemanager.RemoveAll(ctx, backupDir)
+	if err := filemanager.Rename(ctx, targetDir, backupDir); err != nil {
+		return err
+	}
+	if err := filemanager.Rename(ctx, stageDir, targetDir); err != nil {
+		_ = filemanager.Rename(ctx, backupDir, targetDir)
+		return err
+	}
+	_ = filemanager.RemoveAll(ctx, backupDir)
+	return nil
 }
 
 const (

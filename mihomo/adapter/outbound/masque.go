@@ -157,31 +157,32 @@ func NewMasque(option MasqueOption) (*Masque, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	outbound.runCtx = ctx
 	outbound.runCancel = cancel
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			_ = outbound.Close()
+		}
+	}()
 
 	privKeyB64, err := base64.StdEncoding.DecodeString(option.PrivateKey)
 	if err != nil {
-		cancel()
 		return nil, fmt.Errorf("failed to decode private key: %v", err)
 	}
 	privKey, err := x509.ParseECPrivateKey(privKeyB64)
 	if err != nil {
-		cancel()
 		return nil, fmt.Errorf("failed to parse private key: %v", err)
 	}
 
 	endpointPubKeyB64, err := base64.StdEncoding.DecodeString(option.PublicKey)
 	if err != nil {
-		cancel()
 		return nil, fmt.Errorf("failed to decode public key: %v", err)
 	}
 	pubKey, err := x509.ParsePKIXPublicKey(endpointPubKeyB64)
 	if err != nil {
-		cancel()
 		return nil, fmt.Errorf("failed to parse public key: %v", err)
 	}
 	ecPubKey, ok := pubKey.(*ecdsa.PublicKey)
 	if !ok {
-		cancel()
 		return nil, fmt.Errorf("failed to assert public key as ECDSA")
 	}
 
@@ -280,6 +281,9 @@ func NewMasque(option MasqueOption) (*Masque, error) {
 	}
 
 	if option.RemoteDnsResolve && len(option.Dns) > 0 {
+		if dns.ParseNameServer == nil {
+			return nil, errors.New("masque remote DNS parser is not initialized")
+		}
 		nss, err := dns.ParseNameServer(option.Dns)
 		if err != nil {
 			return nil, err
@@ -293,6 +297,7 @@ func NewMasque(option MasqueOption) (*Masque, error) {
 		})
 	}
 
+	succeeded = true
 	return outbound, nil
 }
 
@@ -458,7 +463,9 @@ func (w *Masque) startLocked(ctx context.Context) error {
 
 // Close implements C.ProxyAdapter
 func (w *Masque) Close() error {
-	w.runCancel()
+	if w.runCancel != nil {
+		w.runCancel()
+	}
 	if w.h2Transport != nil {
 		w.h2Transport.CloseIdleConnections()
 	}

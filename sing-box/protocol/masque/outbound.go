@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/metacubex/mihomo/adapter/outbound"
 	C "github.com/metacubex/mihomo/constant"
@@ -27,9 +28,13 @@ func RegisterOutbound(registry *outboundAdapter.Registry) {
 
 type Outbound struct {
 	outboundAdapter.Adapter
-	proxy   C.ProxyAdapter
-	logger  log.ContextLogger
-	release func()
+	ctx       context.Context
+	proxy     C.ProxyAdapter
+	logger    log.ContextLogger
+	hookMu    sync.Mutex
+	closed    bool
+	release   func()
+	closeOnce sync.Once
 }
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.MasqueOutboundOptions) (adapter.Outbound, error) {
@@ -99,23 +104,21 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		TargetResolver: targetResolver,
 	}
 
-	release := mihomo_adapter.InstallProtectHook(ctx)
 	proxy, err := outbound.NewMasque(masqueOpt)
 	if err != nil {
-		release()
 		return nil, err
 	}
 
 	networks := []string{N.NetworkTCP}
-	if udpEnabled {
+	if udpEnabled && proxy.SupportUDP() {
 		networks = append(networks, N.NetworkUDP)
 	}
 
 	return &Outbound{
 		Adapter: outboundAdapter.NewAdapterWithDialerOptions(boxConstant.TypeMasque, tag, networks, options.DialerOptions),
+		ctx:     ctx,
 		proxy:   proxy,
 		logger:  logger,
-		release: release,
 	}, nil
 }
 
@@ -172,11 +175,29 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateInitialize {
 		return nil
 	}
+	h.hookMu.Lock()
+	if !h.closed && h.release == nil {
+		h.release = mihomo_adapter.InstallProtectHook(h.ctx)
+	}
+	h.hookMu.Unlock()
 	scope.Add(h.Close)
 	return nil
 }
 
 func (h *Outbound) Close() error {
-	h.release()
-	return h.proxy.Close()
+	var closeErr error
+	h.closeOnce.Do(func() {
+		h.hookMu.Lock()
+		h.closed = true
+		release := h.release
+		h.release = nil
+		h.hookMu.Unlock()
+		if h.proxy != nil {
+			closeErr = h.proxy.Close()
+		}
+		if release != nil {
+			release()
+		}
+	})
+	return closeErr
 }

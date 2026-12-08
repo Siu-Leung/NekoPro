@@ -10,12 +10,17 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/sagernet/sing-box/common/trafficcontrol"
+	"github.com/sagernet/sing-box/common/urltest"
+	"github.com/sagernet/sing-box/experimental/clashmode"
 	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/service"
 	"github.com/sagernet/ws"
 )
 
@@ -381,4 +386,177 @@ func TestBuiltInPanelRoutesAndServiceWorkerNeutralization(t *testing.T) {
 			}
 		}
 	})
+}
+
+func newFullTestClashServer(t *testing.T, opts option.ClashAPIOptions) *Server {
+	t.Helper()
+	ctx := service.ContextWithDefaultRegistry(context.Background())
+	service.MustRegisterPtr(ctx, trafficcontrol.NewManager())
+	service.MustRegisterPtr(ctx, urltest.NewHistoryStorage())
+	factory := log.NewNOPFactory()
+	modeMgr := clashmode.NewManager(ctx, factory.NewLogger("clash-mode"), "Rule", []string{"Rule", "Global", "Direct"})
+	service.MustRegisterPtr(ctx, modeMgr)
+	svc, err := NewServer(ctx, factory, opts)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	return svc.(*Server)
+}
+
+func TestBuiltInPanelCORSPolicyAndVersion1148(t *testing.T) {
+	filesDir := t.TempDir()
+	mcxdDir := filepath.Join(filesDir, "metacubexd")
+	if err := os.MkdirAll(mcxdDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mcxdDir, "index.html"), []byte("<!DOCTYPE html><title>MetaCubeXD</title>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := newFullTestClashServer(t, option.ClashAPIOptions{
+		ExternalController:               "127.0.0.1:9090",
+		ExternalUI:                       mcxdDir,
+		AccessControlAllowOrigin:         []string{"http://127.0.0.1:9090"},
+		AccessControlAllowPrivateNetwork: false,
+	})
+	handler := srv.httpServer.Handler
+
+	// 1. Cross-origin GET & OPTIONS preflight from https://evil.example must NOT receive
+	// Access-Control-Allow-Origin: * or Access-Control-Allow-Private-Network: true.
+	evilGet := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/panel/metacubexd/", nil)
+	evilGet.Header.Set("Origin", "https://evil.example")
+	evilGetRec := httptest.NewRecorder()
+	handler.ServeHTTP(evilGetRec, evilGet)
+	if gotACAO := evilGetRec.Header().Get("Access-Control-Allow-Origin"); gotACAO != "" {
+		t.Fatalf("evil GET Access-Control-Allow-Origin = %q, want empty", gotACAO)
+	}
+	if gotPNA := evilGetRec.Header().Get("Access-Control-Allow-Private-Network"); gotPNA != "" {
+		t.Fatalf("evil GET Access-Control-Allow-Private-Network = %q, want empty", gotPNA)
+	}
+
+	evilPreflight := httptest.NewRequest(http.MethodOptions, "http://127.0.0.1:9090/panel/metacubexd/", nil)
+	evilPreflight.Header.Set("Origin", "https://evil.example")
+	evilPreflight.Header.Set("Access-Control-Request-Method", "GET")
+	evilPreflight.Header.Set("Access-Control-Request-Private-Network", "true")
+	evilPreRec := httptest.NewRecorder()
+	handler.ServeHTTP(evilPreRec, evilPreflight)
+	if gotACAO := evilPreRec.Header().Get("Access-Control-Allow-Origin"); gotACAO != "" {
+		t.Fatalf("evil OPTIONS Access-Control-Allow-Origin = %q, want empty", gotACAO)
+	}
+	if gotPNA := evilPreRec.Header().Get("Access-Control-Allow-Private-Network"); gotPNA != "" {
+		t.Fatalf("evil OPTIONS Access-Control-Allow-Private-Network = %q, want empty", gotPNA)
+	}
+
+	// 2. Allowed loopback origin http://127.0.0.1:9090 works cleanly.
+	allowedGet := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/panel/metacubexd/", nil)
+	allowedGet.Header.Set("Origin", "http://127.0.0.1:9090")
+	allowedRec := httptest.NewRecorder()
+	handler.ServeHTTP(allowedRec, allowedGet)
+	if allowedRec.Code != http.StatusOK {
+		t.Fatalf("allowed GET status = %d, want 200", allowedRec.Code)
+	}
+	if gotACAO := allowedRec.Header().Get("Access-Control-Allow-Origin"); gotACAO != "http://127.0.0.1:9090" {
+		t.Fatalf("allowed GET Access-Control-Allow-Origin = %q, want http://127.0.0.1:9090", gotACAO)
+	}
+	if gotPNA := allowedRec.Header().Get("Access-Control-Allow-Private-Network"); gotPNA != "" {
+		t.Fatalf("allowed GET Access-Control-Allow-Private-Network = %q, want empty", gotPNA)
+	}
+
+	// 3. /version reports sing-box 1.14.8.
+	verReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/version", nil)
+	verRec := httptest.NewRecorder()
+	handler.ServeHTTP(verRec, verReq)
+	if verRec.Code != http.StatusOK || !strings.Contains(verRec.Body.String(), `"sing-box 1.14.8"`) {
+		t.Fatalf("/version status=%d body=%q, want sing-box 1.14.8", verRec.Code, verRec.Body.String())
+	}
+}
+
+func TestUpgradeUIPreservesExistingDashboardOnFailureAndSerializesConcurrentUpgrades(t *testing.T) {
+	parentDir := t.TempDir()
+	uiDir := filepath.Join(parentDir, "yacd")
+	if err := os.MkdirAll(uiDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const existingHTML = "<!DOCTYPE html><title>ExistingWorkingUI</title>"
+	if err := os.WriteFile(filepath.Join(uiDir, "index.html"), []byte(existingHTML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	buildValidZip := func(title string) []byte {
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		w, err := zw.Create("Yacd-meta-gh-pages/index.html")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = w.Write([]byte("<!DOCTYPE html><title>" + title + "</title>"))
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+
+	var modeMu sync.Mutex
+	serveMode := "corrupt"
+	zipServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		modeMu.Lock()
+		m := serveMode
+		modeMu.Unlock()
+		switch m {
+		case "http500":
+			w.WriteHeader(http.StatusInternalServerError)
+		case "corrupt":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("not-a-valid-zip-payload"))
+		case "valid":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(buildValidZip("UpgradedCleanUI"))
+		}
+	}))
+	defer zipServer.Close()
+
+	srv := newFullTestClashServer(t, option.ClashAPIOptions{
+		ExternalController:    "127.0.0.1:9090",
+		ExternalUI:            uiDir,
+		ExternalUIDownloadURL: zipServer.URL + "/ui.zip",
+	})
+
+	// 1. Corrupt zip and HTTP 500 must NEVER delete existing working index.html!
+	for _, failMode := range []string{"corrupt", "http500"} {
+		modeMu.Lock()
+		serveMode = failMode
+		modeMu.Unlock()
+		if err := srv.downloadExternalUI(); err == nil {
+			t.Fatalf("expected downloadExternalUI error for mode=%s", failMode)
+		}
+		got, err := os.ReadFile(filepath.Join(uiDir, "index.html"))
+		if err != nil || string(got) != existingHTML {
+			t.Fatalf("mode=%s clobbered existing externalUI: got=%q err=%v", failMode, string(got), err)
+		}
+	}
+
+	// 2. Valid zip swaps atomically and concurrent /upgrade/ui requests serialize cleanly under -race.
+	modeMu.Lock()
+	serveMode = "valid"
+	modeMu.Unlock()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:9090/upgrade/ui", nil)
+			rec := httptest.NewRecorder()
+			srv.httpServer.Handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Errorf("POST /upgrade/ui status = %d, body = %s", rec.Code, rec.Body.String())
+			}
+		}()
+	}
+	wg.Wait()
+
+	got, err := os.ReadFile(filepath.Join(uiDir, "index.html"))
+	if err != nil || !strings.Contains(string(got), "UpgradedCleanUI") {
+		t.Fatalf("upgraded index.html = %q, err = %v", string(got), err)
+	}
 }

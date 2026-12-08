@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -96,11 +97,7 @@ func NewHTTPS(ctx context.Context, logger log.ContextLogger, tag string, options
 	} else {
 		destinationURL.Host = destinationAddress.AddrString()
 	}
-	path := options.Path
-	if path == "" {
-		path = "/dns-query"
-	}
-	err = sHTTP.URLSetPath(&destinationURL, path)
+	err = ApplyDNSQueryPath(&destinationURL, options.Path)
 	if err != nil {
 		return nil, err
 	}
@@ -120,6 +117,30 @@ func NewHTTPS(ctx context.Context, logger log.ContextLogger, tag string, options
 		serverAddr,
 		tlsConfig,
 	), nil
+}
+
+// ApplyDNSQueryPath parses an optional DoH/DoH3 path (which may include a `?query`
+// suffix such as `/dns-query?token=xyz` or `/?dns=...`), preserving explicit `/`
+// root paths while defaulting empty `""` to `/dns-query`.
+func ApplyDNSQueryPath(destinationURL *url.URL, path string) error {
+	if path == "" {
+		path = "/dns-query"
+	}
+	rawPath, rawQuery, hasQuery := strings.Cut(path, "?")
+	if rawPath == "" {
+		rawPath = "/dns-query"
+	} else if !strings.HasPrefix(rawPath, "/") {
+		rawPath = "/" + rawPath
+	}
+	if err := sHTTP.URLSetPath(destinationURL, rawPath); err != nil {
+		return err
+	}
+	if hasQuery {
+		destinationURL.RawQuery = rawQuery
+	} else {
+		destinationURL.RawQuery = ""
+	}
+	return nil
 }
 
 func NewHTTPSRaw(

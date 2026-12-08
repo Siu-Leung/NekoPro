@@ -269,3 +269,67 @@ func TestLogWriterRotationRedupsStderr(t *testing.T) {
 		t.Fatalf("rotated neko.log = %q, expected stderr output after rotation", string(data))
 	}
 }
+
+func TestSetupLogTruncateOnStartUsesSidecarLockFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("flock behavioral test on unix")
+	}
+	prevWriter := LogWriter
+	prevTruncate := TruncateOnStart
+	prevOut := os.Stdout
+	LogWriter = nil
+	TruncateOnStart = true
+	t.Cleanup(func() {
+		if LogWriter != nil {
+			_ = LogWriter.Close()
+		}
+		LogWriter = prevWriter
+		TruncateOnStart = prevTruncate
+		_ = prevOut
+	})
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "neko.log")
+	if err := os.WriteFile(path, []byte("0123456789ABCDEFTAIL"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Acquire an exclusive flock on path+".lock" from an independent file descriptor
+	// to prove SetupLog synchronizes on the sidecar lock file rather than only path.
+	peerLock, err := os.OpenFile(path+".lock", os.O_RDWR|os.O_CREATE, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peerLock.Close()
+	if err := syscall.Flock(int(peerLock.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+
+	setupDone := make(chan error, 1)
+	go func() {
+		setupDone <- SetupLog(4, path)
+	}()
+
+	select {
+	case err := <-setupDone:
+		t.Fatalf("SetupLog completed while sidecar .lock was exclusively held (err=%v)", err)
+	default:
+	}
+
+	if err := syscall.Flock(int(peerLock.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-setupDone; err != nil {
+		t.Fatalf("SetupLog failed: %v", err)
+	}
+	if LogWriter == nil || LogWriter.lockFile == nil {
+		t.Fatal("expected SetupLog to initialize LogWriter with sidecar lockFile")
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "TAIL" {
+		t.Fatalf("truncated log = %q, want %q", string(got), "TAIL")
+	}
+}

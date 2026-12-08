@@ -3,7 +3,11 @@ package dns
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"net/netip"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/metacubex/mihomo/common/arc"
@@ -643,4 +647,110 @@ func NewResolver(config Config) (rs Resolvers) {
 	return
 }
 
-var ParseNameServer func(servers []string) ([]NameServer, error) // define in config/config.go
+var ParseNameServer func(servers []string) ([]NameServer, error) = defaultParseNameServer // overridden in config/config.go when imported
+
+func defaultHostWithPort(host string, defPort string) (string, error) {
+	hostname, port, err := net.SplitHostPort(host)
+	if err != nil {
+		if !strings.Contains(err.Error(), "missing port in address") {
+			return "", err
+		}
+		host = host + ":" + defPort
+		if hostname, port, err = net.SplitHostPort(host); err != nil {
+			return "", err
+		}
+	}
+	return net.JoinHostPort(hostname, port), nil
+}
+
+func defaultNormalizePureDNSServer(server string) string {
+	if server == "system" {
+		return "system://"
+	}
+	if ip, err := netip.ParseAddr(server); err != nil {
+		if strings.Contains(server, "://") {
+			return server
+		}
+		return "udp://" + server
+	} else if ip.Is4() {
+		return "udp://" + server
+	} else {
+		return "udp://[" + server + "]"
+	}
+}
+
+func defaultParseNameServer(servers []string) ([]NameServer, error) {
+	var nameservers []NameServer
+	for idx, server := range servers {
+		server = defaultNormalizePureDNSServer(server)
+		u, err := url.Parse(server)
+		if err != nil {
+			return nil, fmt.Errorf("DNS NameServer[%d] format error: %s", idx, err.Error())
+		}
+
+		var proxyName string
+		params := map[string]string{}
+		for _, s := range strings.Split(u.Fragment, "&") {
+			arr := strings.SplitN(s, "=", 2)
+			switch len(arr) {
+			case 1:
+				proxyName = arr[0]
+			case 2:
+				params[arr[0]] = arr[1]
+			}
+		}
+
+		var addr, dnsNetType string
+		switch u.Scheme {
+		case "udp":
+			addr, err = defaultHostWithPort(u.Host, "53")
+			dnsNetType = ""
+		case "tcp":
+			addr, err = defaultHostWithPort(u.Host, "53")
+			dnsNetType = "tcp"
+		case "tls":
+			addr, err = defaultHostWithPort(u.Host, "853")
+			dnsNetType = "tls"
+		case "http", "https":
+			defPort := "443"
+			if u.Scheme == "http" {
+				defPort = "80"
+			}
+			addr, err = defaultHostWithPort(u.Host, defPort)
+			dnsNetType = "https"
+			if err == nil {
+				clearURL := url.URL{Scheme: u.Scheme, Host: addr, Path: u.Path, RawQuery: u.RawQuery, User: u.User}
+				addr = clearURL.String()
+			}
+		case "quic":
+			addr, err = defaultHostWithPort(u.Host, "853")
+			dnsNetType = "quic"
+		case "system":
+			dnsNetType = "system"
+		default:
+			return nil, fmt.Errorf("DNS NameServer[%d] unsupport scheme: %s", idx, u.Scheme)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("DNS NameServer[%d] format error: %s", idx, err.Error())
+		}
+
+		ns := NameServer{
+			Net:       dnsNetType,
+			Addr:      addr,
+			ProxyName: proxyName,
+			Params:    params,
+		}
+		duplicate := false
+		for _, existing := range nameservers {
+			if existing.Equal(ns) {
+				duplicate = true
+				break
+			}
+		}
+		if duplicate {
+			continue
+		}
+		nameservers = append(nameservers, ns)
+	}
+	return nameservers, nil
+}

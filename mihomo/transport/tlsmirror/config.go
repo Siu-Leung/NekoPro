@@ -22,6 +22,7 @@ type ClientConfig struct {
 	NameCertVerify     string
 	ALPN               []string
 	Fingerprint        string
+	CustomCA           string
 	Certificate        string
 	PrivateKey         string
 	ClientFingerprint  string

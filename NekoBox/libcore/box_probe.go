@@ -129,14 +129,20 @@ func isForbiddenProbeOutboundType(outboundType string) bool {
 func (b *BoxInstance) FetchHttpsJson(targetUrl string, userAgent string, maxBytes int64, timeoutMs int32) (payload []byte, err error) {
 	defer device.DeferPanicToError("box.FetchHttpsJson", func(panicErr error) { err = panicErr })
 
-	if b == nil || b.Box == nil {
+	if b == nil {
 		return nil, errors.New("box instance is not initialized")
 	}
 	parsedURL, err := validateProbeHttpsUrl(targetUrl)
 	if err != nil {
 		return nil, err
 	}
-	proxyDialer, err := resolveStrictProxyDialer(b.Box)
+	rawBox, instCtx, release, err := b.acquireActiveBox()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	proxyDialer, err := resolveStrictProxyDialer(rawBox)
 	if err != nil {
 		return nil, err
 	}
@@ -165,7 +171,11 @@ func (b *BoxInstance) FetchHttpsJson(targetUrl string, userAgent string, maxByte
 	}
 	defer httpClient.CloseIdleConnections()
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	parentCtx := context.Background()
+	if instCtx != nil {
+		parentCtx = instCtx
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsedURL.String(), nil)
@@ -220,7 +230,7 @@ func (b *BoxInstance) LookupDomainWithTag(domain string, transportTag string, ti
 		return "", errors.New("empty domain")
 	}
 	if literal, parseErr := netip.ParseAddr(strings.Trim(cleanDomain, "[]")); parseErr == nil {
-		if isUsableResolvedAddr(literal) {
+		if isUsableLiteralAddr(literal) {
 			return literal.Unmap().String(), nil
 		}
 		return "", errors.New("unusable literal address")
@@ -248,11 +258,8 @@ func (b *BoxInstance) LookupDomainWithTag(domain string, transportTag string, ti
 	if err != nil {
 		return "", err
 	}
-	for _, addr := range addrs {
-		unmapped := addr.Unmap()
-		if isUsableResolvedAddr(unmapped) {
-			return unmapped.String(), nil
-		}
+	if selected, ok := selectBestResolvedAddr(addrs); ok {
+		return selected.String(), nil
 	}
 	return "", errors.New("no usable IP address returned")
 }
@@ -295,7 +302,7 @@ func normalizeProbeMaxBytes(maxBytes int64) int64 {
 	return maxBytes
 }
 
-func isUsableResolvedAddr(addr netip.Addr) bool {
+func isUsableLiteralAddr(addr netip.Addr) bool {
 	if !addr.IsValid() || addr.IsUnspecified() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() {
 		return false
 	}
@@ -311,7 +318,56 @@ func isUsableResolvedAddr(addr netip.Addr) bool {
 		}
 		return true
 	}
-	// Reject IPv6 ULA fc00::/7.
+	return true
+}
+
+func isUsableResolvedAddr(addr netip.Addr) bool {
+	if !isUsableLiteralAddr(addr) {
+		return false
+	}
+	unmapped := addr.Unmap()
+	if unmapped.Is4() {
+		return true
+	}
+	// Reject IPv6 ULA fc00::/7 on DNS resolution results.
 	octets := unmapped.As16()
 	return (octets[0] & 0xFE) != 0xFC
+}
+
+func isPrivateOrCGNATAddr(addr netip.Addr) bool {
+	unmapped := addr.Unmap()
+	if unmapped.IsPrivate() {
+		return true
+	}
+	if unmapped.Is4() {
+		octets := unmapped.As4()
+		if octets[0] == 100 && (octets[1]&0xC0) == 0x40 {
+			return true
+		}
+	}
+	return false
+}
+
+// selectBestResolvedAddr prefers globally-routable public IPs over RFC1918/CGNAT
+// addresses (mitigating split/injected private DNS poisoning records alongside real
+// public IPs) while falling back to RFC1918/CGNAT when a domain resolves solely to
+// private LAN or Tailscale addresses.
+func selectBestResolvedAddr(addrs []netip.Addr) (netip.Addr, bool) {
+	var firstPrivateFallback netip.Addr
+	for _, addr := range addrs {
+		unmapped := addr.Unmap()
+		if !isUsableResolvedAddr(unmapped) {
+			continue
+		}
+		if !isPrivateOrCGNATAddr(unmapped) {
+			return unmapped, true
+		}
+		if !firstPrivateFallback.IsValid() {
+			firstPrivateFallback = unmapped
+		}
+	}
+	if firstPrivateFallback.IsValid() {
+		return firstPrivateFallback, true
+	}
+	return netip.Addr{}, false
 }

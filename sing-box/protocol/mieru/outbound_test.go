@@ -5,9 +5,15 @@ import (
 	"net/netip"
 	"os"
 	"testing"
+	"time"
 
+	C "github.com/metacubex/mihomo/constant"
 	"github.com/sagernet/sing-box/adapter"
 	boxConstant "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/protocol/mihomo_adapter"
+	"github.com/sagernet/sing/service"
 )
 
 type fakeMieruTransport struct {
@@ -26,6 +32,8 @@ func (m *fakeMieruTransportMgr) Transport(tag string) (adapter.DNSTransport, boo
 	tr, ok := m.byTag[tag]
 	return tr, ok
 }
+
+func (m *fakeMieruTransportMgr) Default() adapter.DNSTransport { return nil }
 
 type fakeMieruRouter struct {
 	adapter.DNSRouter
@@ -95,5 +103,83 @@ func TestNormalizeMieruPortRange(t *testing.T) {
 		if got := normalizeMieruPortRange(input); got != want {
 			t.Fatalf("normalizeMieruPortRange(%q) = %q, want %q", input, got, want)
 		}
+	}
+}
+
+type blockingCloseProxy struct {
+	C.ProxyAdapter
+	started chan struct{}
+	unblock chan struct{}
+}
+
+func (b *blockingCloseProxy) Close() error {
+	close(b.started)
+	<-b.unblock
+	return nil
+}
+
+func TestMieruProtectHookLifecycleAndAsyncCloseOrdering(t *testing.T) {
+	prevTimeout := mieruCloseTimeout
+	mieruCloseTimeout = 25 * time.Millisecond
+	t.Cleanup(func() {
+		mieruCloseTimeout = prevTimeout
+	})
+
+	ctx := service.ContextWithDefaultRegistry(context.Background())
+	service.MustRegister[adapter.DNSRouter](ctx, &fakeMieruRouter{})
+	service.MustRegister[adapter.DNSTransportManager](ctx, &fakeMieruTransportMgr{})
+
+	opts := option.MieruOutboundOptions{
+		ServerOptions: option.ServerOptions{Server: "198.51.100.30", ServerPort: 8443},
+		Transport:     "TCP",
+		UserName:      "alice",
+		Password:      "secret-pass",
+	}
+	outAdapter, err := NewOutbound(ctx, nil, log.NewNOPFactory().Logger(), "mieru-node", opts)
+	if err != nil {
+		t.Fatalf("NewOutbound: %v", err)
+	}
+	out := outAdapter.(*Outbound)
+
+	// 1. NewOutbound alone must NOT register protect hook before Start().
+	if mihomo_adapter.HasActiveHookForContext(ctx) {
+		t.Fatal("NewOutbound registered protect hook before Start()")
+	}
+
+	// 2. Inject a slow-closing proxy to prove Close() keeps the protect hook active
+	// until background proxy.Close() actually completes!
+	slowProxy := &blockingCloseProxy{
+		started: make(chan struct{}),
+		unblock: make(chan struct{}),
+	}
+	out.proxy = slowProxy
+
+	var scope adapter.Scope
+	if err := out.Start(adapter.StartStateInitialize, &scope); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if !mihomo_adapter.HasActiveHookForContext(ctx) {
+		t.Fatal("Start(StartStateInitialize) did not install protect hook")
+	}
+
+	// Close() will time out after 25ms and return while slowProxy.Close() is still running.
+	if err := out.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	<-slowProxy.started
+
+	// Protect hook MUST remain active while background proxy.Close() is still sending teardown packets!
+	if !mihomo_adapter.HasActiveHookForContext(ctx) {
+		t.Fatal("Close() released protect hook BEFORE background proxy.Close() finished")
+	}
+
+	// Once background proxy.Close() finishes, protect hook must be released promptly.
+	close(slowProxy.unblock)
+	deadline := time.Now().Add(time.Second)
+	for mihomo_adapter.HasActiveHookForContext(ctx) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if mihomo_adapter.HasActiveHookForContext(ctx) {
+		t.Fatal("protect hook was not released after background proxy.Close() completed")
 	}
 }

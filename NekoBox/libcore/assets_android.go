@@ -9,12 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"golang.org/x/mobile/asset"
 	"golang.org/x/sys/unix"
 )
-
-const assetsLockFileName = ".assets.lock"
 
 func extractAssets() {
 	if internalAssetsPath != "" {
@@ -117,13 +116,14 @@ func extractAssetName(name string, useOfficialAssets bool) error {
 			doExtract = true
 			_ = os.RemoveAll(versionPath)
 		} else {
-			localVersion = string(b)
-			if localVersion == "Custom" {
+			localVersion = strings.TrimSpace(string(b))
+			trimmedAssetVersion := strings.TrimSpace(assetVersion)
+			if localVersion == customAssetVersionMarker {
 				doExtract = false
 			} else {
-				av, err := strconv.ParseUint(assetVersion, 10, 64)
+				av, err := strconv.ParseUint(trimmedAssetVersion, 10, 64)
 				if err != nil {
-					doExtract = assetVersion != localVersion
+					doExtract = trimmedAssetVersion != localVersion
 				} else {
 					lv, err := strconv.ParseUint(localVersion, 10, 64)
 					doExtract = err != nil || av > lv
@@ -156,30 +156,16 @@ func extractAssetName(name string, useOfficialAssets bool) error {
 		if err != nil {
 			return fmt.Errorf("open %s in assets: %w", zipAssetName, err)
 		}
-		if stale, globErr := filepath.Glob(filepath.Join(internalAssetsPath, globPattern)); globErr == nil {
-			for _, stalePath := range stale {
-				_ = os.RemoveAll(stalePath)
-			}
-		}
-		_ = os.RemoveAll(dstName)
-		tmpZipName := dstName + ".zip"
-		err = extractAsset(f, tmpZipName)
-		if err == nil {
-			err = Unzip(tmpZipName, internalAssetsPath)
-			_ = os.Remove(tmpZipName)
-		}
-		if err != nil {
+		defer f.Close()
+		if err := extractZipToDirAtomic(f, internalAssetsPath, dstName, globPattern); err != nil {
 			return fmt.Errorf("extract zip %s: %w", zipAssetName, err)
 		}
-		m, err := filepath.Glob(filepath.Join(internalAssetsPath, globPattern))
-		if err != nil {
-			return fmt.Errorf("glob %s: %w", globPattern, err)
-		}
-		if len(m) != 1 {
-			return fmt.Errorf("glob %s found %d result, expect 1", globPattern, len(m))
-		}
-		if err := os.Rename(m[0], dstName); err != nil {
-			return fmt.Errorf("rename %s: %w", name, err)
+		if stale, globErr := filepath.Glob(filepath.Join(internalAssetsPath, globPattern)); globErr == nil {
+			for _, stalePath := range stale {
+				if filepath.Clean(stalePath) != filepath.Clean(dstName) {
+					_ = os.RemoveAll(stalePath)
+				}
+			}
 		}
 		return nil
 	}
@@ -206,16 +192,10 @@ func extractAssetName(name string, useOfficialAssets bool) error {
 		}
 	}
 
-	o, err := os.Create(versionPath)
-	if err != nil {
+	if err := writeFileAtomic(versionPath, []byte(assetVersion), 0o644); err != nil {
 		return fmt.Errorf("create version: %v", err)
 	}
-	_, err = io.WriteString(o, assetVersion)
-	closeErr := o.Close()
-	if err != nil {
-		return err
-	}
-	return closeErr
+	return nil
 }
 
 func extractAsset(i asset.File, path string) error {

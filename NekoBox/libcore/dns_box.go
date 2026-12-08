@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -30,7 +31,15 @@ type LocalDNSTransport interface {
 	Exchange(ctx *ExchangeContext, message []byte) error
 }
 
-var gLocalDNSTransport *platformLocalDNSTransport = nil
+var gLocalDNSTransport atomic.Pointer[platformLocalDNSTransport]
+
+func currentLocalDNSTransport() adapter.DNSTransport {
+	tr := gLocalDNSTransport.Load()
+	if tr == nil {
+		return nil
+	}
+	return tr
+}
 
 type platformLocalDNSTransport struct {
 	dns.TransportAdapter
@@ -39,6 +48,9 @@ type platformLocalDNSTransport struct {
 }
 
 func newPlatformTransport(iif LocalDNSTransport, tag string, options option.LocalDNSServerOptions) *platformLocalDNSTransport {
+	if iif == nil {
+		return nil
+	}
 	return &platformLocalDNSTransport{
 		TransportAdapter: dns.NewTransportAdapterWithLocalOptions(constant.DNSTypeLocal, tag, options),
 		iif:              iif,

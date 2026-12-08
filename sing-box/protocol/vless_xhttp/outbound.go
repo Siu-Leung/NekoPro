@@ -2,13 +2,16 @@ package vless_xhttp
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/hex"
 	stdjson "encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/metacubex/mihomo/adapter/outbound"
 	C "github.com/metacubex/mihomo/constant"
@@ -32,10 +35,14 @@ func RegisterOutbound(registry *outboundAdapter.Registry) {
 
 type Outbound struct {
 	outboundAdapter.Adapter
+	ctx       context.Context
 	proxy     C.ProxyAdapter
 	uotClient *uot.Client
 	logger    log.ContextLogger
+	hookMu    sync.Mutex
+	closed    bool
 	release   func()
+	closeOnce sync.Once
 }
 
 func parseFingerprint(fp, clientFP string) (certFingerprint string, browserFingerprint string) {
@@ -169,6 +176,13 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, err
 	}
 
+	customCA := strings.TrimSpace(options.Certificate)
+	if customCA != "" {
+		if !x509.NewCertPool().AppendCertsFromPEM([]byte(customCA)) {
+			return nil, errors.New("vless_xhttp: failed to parse custom CA certificate PEM")
+		}
+	}
+
 	vlessOption := &outbound.VlessOption{
 		BasicOption: outbound.BasicOption{
 			IPVersion:      mihomo_adapter.MapDomainStrategy(options.DialerOptions),
@@ -189,7 +203,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		Encryption:        strings.TrimSpace(options.Encryption),
 		ServerName:        options.ServerName,
 		Fingerprint:       certFP,
-		Certificate:       strings.TrimSpace(options.Certificate),
+		CustomCA:          customCA,
 		ClientFingerprint: browserFP,
 		SkipCertVerify:    options.SkipCertVerify,
 	}
@@ -225,19 +239,16 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		}
 	}
 
-	release := mihomo_adapter.InstallProtectHook(ctx)
-
 	proxy, err := outbound.NewVless(*vlessOption)
 	if err != nil {
-		release()
 		return nil, err
 	}
 
 	out := &Outbound{
 		Adapter: outboundAdapter.NewAdapterWithDialerOptions(boxConstant.TypeVlessXHTTP, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.DialerOptions),
+		ctx:     ctx,
 		proxy:   proxy,
 		logger:  logger,
-		release: release,
 	}
 
 	out.uotClient = &uot.Client{
@@ -324,11 +335,29 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateInitialize {
 		return nil
 	}
+	h.hookMu.Lock()
+	if !h.closed && h.release == nil {
+		h.release = mihomo_adapter.InstallProtectHook(h.ctx)
+	}
+	h.hookMu.Unlock()
 	scope.Add(h.Close)
 	return nil
 }
 
 func (h *Outbound) Close() error {
-	h.release()
-	return h.proxy.Close()
+	var closeErr error
+	h.closeOnce.Do(func() {
+		h.hookMu.Lock()
+		h.closed = true
+		release := h.release
+		h.release = nil
+		h.hookMu.Unlock()
+		if h.proxy != nil {
+			closeErr = h.proxy.Close()
+		}
+		if release != nil {
+			release()
+		}
+	})
+	return closeErr
 }

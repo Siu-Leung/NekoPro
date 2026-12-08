@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"reflect"
 
 	mDNS "github.com/miekg/dns"
 	"github.com/sagernet/sing-box/adapter"
@@ -20,9 +21,25 @@ type ECHClientConfig struct {
 	localDnsTransport adapter.DNSTransport
 }
 
+func isNilDNSTransport(tr adapter.DNSTransport) bool {
+	if tr == nil {
+		return true
+	}
+	rv := reflect.ValueOf(tr)
+	switch rv.Kind() {
+	case reflect.Ptr, reflect.Interface, reflect.Map, reflect.Slice, reflect.Chan, reflect.Func:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
 func NewECHClientConfig(domain string, tlsConfig *tls.Config, localDnsTransport adapter.DNSTransport) *ECHClientConfig {
 	config := tlsConfig.Clone()
 	config.ServerName = domain
+	if isNilDNSTransport(localDnsTransport) {
+		localDnsTransport = nil
+	}
 	return &ECHClientConfig{
 		Config:            config,
 		domain:            domain,
@@ -52,7 +69,7 @@ func (s *ECHClientConfig) fetchEchKeys(ctx context.Context, conn net.Conn) error
 			},
 		},
 	}
-	if s.localDnsTransport == nil {
+	if isNilDNSTransport(s.localDnsTransport) {
 		return os.ErrInvalid
 	}
 	response, err := s.localDnsTransport.Exchange(ctx, message)

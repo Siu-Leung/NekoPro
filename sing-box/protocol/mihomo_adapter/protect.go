@@ -214,6 +214,30 @@ func InstallProtectHook(ctx context.Context) (release func()) {
 	return
 }
 
+// HasActiveHookForContext reports whether the sing-box instance owning ctx
+// currently holds an active protect/DNS hook reference in the global registry.
+func HasActiveHookForContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	var key hookKey
+	if !isTestInstance(ctx) {
+		key.router = service.FromContext[adapter.DNSRouter](ctx)
+	}
+	key.networkManager = service.FromContext[adapter.NetworkManager](ctx)
+	if key.router == nil && key.networkManager == nil {
+		return false
+	}
+	registryMu.Lock()
+	defer registryMu.Unlock()
+	for _, e := range registry {
+		if e.key == key && e.refs > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func installSingBoxResolverOnce() {
 	resolverInstallMu.Lock()
 	defer resolverInstallMu.Unlock()
@@ -302,6 +326,7 @@ func MapDomainStrategy(dialOptions option.DialerOptions) C.DNSPrefer {
 // (MASQUE, VLESS-XHTTP) honor sing-box's per-outbound domain_resolver /
 // domain_strategy instead of bypassing them via global ProxyServerHostResolver.
 func NewOutboundResolver(ctx context.Context, dialOptions option.DialerOptions, outboundDialer N.Dialer) (resolver.Resolver, error) {
+	installSingBoxResolverOnce()
 	strategy := effectiveDomainStrategy(dialOptions)
 	if dialOptions.DomainResolver != nil && dialOptions.DomainResolver.Server != "" {
 		dnsRouter := service.FromContext[adapter.DNSRouter](ctx)
@@ -394,6 +419,7 @@ func NewTargetResolver(ctx context.Context) resolver.Resolver {
 	if ctx == nil {
 		return nil
 	}
+	installSingBoxResolverOnce()
 	dnsRouter := service.FromContext[adapter.DNSRouter](ctx)
 	transports := service.FromContext[adapter.DNSTransportManager](ctx)
 	if dnsRouter == nil || transports == nil {

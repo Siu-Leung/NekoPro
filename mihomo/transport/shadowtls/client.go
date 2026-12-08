@@ -36,6 +36,7 @@ type ShadowTLSOption struct {
 	Password          string
 	Host              string
 	Fingerprint       string
+	CustomCA          string
 	Certificate       string
 	PrivateKey        string
 	ClientFingerprint string
@@ -155,6 +156,7 @@ func NewShadowTLS(ctx context.Context, conn net.Conn, option *ShadowTLSOption) (
 		},
 		Fingerprint:    option.Fingerprint,
 		NameCertVerify: option.NameCertVerify,
+		CustomCA:       option.CustomCA,
 		Certificate:    option.Certificate,
 		PrivateKey:     option.PrivateKey,
 	})

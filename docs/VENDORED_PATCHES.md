@@ -3,37 +3,45 @@
 NekoPro vendors upstream `SagerNet/sing-box` (`v1.14.8`) and `MetaCubeX/mihomo` (`v1.19.34` merged with upstream `Alpha@5807ee08`) source trees directly in the repository (alongside offline web dashboard archives) for reproducible offline Android builds. This document tracks NekoPro-specific additions, patches, and bundled asset checksums so future upstream updates can be audited and merged cleanly.
 
 ## `sing-box/` (based on `SagerNet/sing-box v1.14.8`)
-- `dns/`, `option/dns.go`, `dns/transport_fallback.go`, `dns/transport/multiplexer.go`:
+- `constant/version.go`:
+  - Syncs `constant.Version` to `"1.14.8"` matching the vendored `SagerNet/sing-box v1.14.8` baseline (enforced in CI `go-tests`).
+- `dns/`, `option/dns.go`, `dns/transport_fallback.go`, `dns/transport/multiplexer.go`, `dns/transport/https.go`, `dns/transport/quic/http3.go`:
   - Registers NekoPro's `fallback` DNS transport with explicit ordered member tags, shared by native/bridged node dialers and exact TUN DNS rules. Transport errors and transient DNS responses try the next configured member; successful replies and `NXDOMAIN` are terminal. Final-member timeout honors the caller's remaining deadline without artificial 1.2s truncation, and never adds a global/system fallback.
   - Implements `Upstream()` on `multiplexConn` so UoT UDP DNS stream desync errors are unwrapped and fall back cleanly to DNS-over-TCP.
+  - Parses `?query` parameters in DoH/DoH3 `options.Path` via `ApplyDNSQueryPath` (`destinationURL.RawQuery`) without percent-encoding `?` as `%3F`, while preserving explicit `"/"` root paths.
 - `common/tls/`:
   - Backports leaf-certificate SHA-256 pinning from `SagerNet/sing-box v1.15.0-alpha.13` (`option.OutboundTLSOptions.certificate_sha256`, padded Base64), distinct from SPKI `certificate_public_key_sha256`; pin verification runs even when `insecure` is set, and conflicts or unsupported TLS engines fail closed.
 - `experimental/clashapi/` (`server.go`, `server_fs.go`, `server_resources.go`, `connections.go`, `api_meta.go`):
   - Constant-time `subtle.ConstantTimeCompare` secret verification for `Authorization: Bearer` and WebSocket `?token=`.
   - Loopback same-origin session cookie fallback (`nekopro_clash_auth`) with `Sec-Fetch-Site` and port-matched `Origin`/`Referer` CSRF validation for the built-in Android WebView dashboard.
-  - Simultaneous isolated `/panel/metacubexd/` and `/panel/yacd/` static mounts (escaping legacy `/ui/` ServiceWorker scope and enabling zero-reload panel switching), `200 OK` self-unregistering ServiceWorker/CacheStorage neutralization for `sw.js` / `registerSW.js` / `workbox-*.js`, and `Cache-Control: no-store` on HTML/config entrypoints.
-  - Fixes WebSocket goroutine/subscription leaks across `/logs`, `/traffic`, `/connections`, and `/memory` (`log/observable.go` non-blocking/closed subscriber cleanup), plus Zip-Slip path traversal hardening in `downloadZIP`.
-- `route/network.go`:
+  - Simultaneous isolated `/panel/metacubexd/` and `/panel/yacd/` static mounts (escaping legacy `/ui/` ServiceWorker scope and enabling zero-reload panel switching), `200 OK` self-unregistering ServiceWorker/CacheStorage neutralization for `sw.js` / `registerSW.js` / `workbox-*.js`, `Cache-Control: no-store` on HTML/config entrypoints, and removal of hardcoded `Access-Control-Allow-Origin: *` overrides in `fileServerWithDynamicDir` so `chiRouter`'s configured `cors.Handler` governs static panel routes uniformly.
+  - Fixes WebSocket goroutine/subscription leaks across `/logs`, `/traffic`, `/connections`, and `/memory` (`log/observable.go` non-blocking/closed subscriber cleanup), plus Zip-Slip path traversal hardening, `externalUIMu` concurrency serialization, bounded download timeouts/caps, and staging temp-directory extraction + atomic swap in `/upgrade/ui` (`downloadExternalUI`).
+- `route/network.go`, `route/conn.go`:
   - Guards nil `interfaceMonitor` in `DefaultNetworkInterface()` and keeps `pauseManager` awake without logging a false `missing default interface` error when the host platform uses a per-fd `AutoDetectInterfaceControl` stub monitor (`interfaceMonitorStub` on Android `VpnService`).
+  - Preserves the 2-goroutine `done.Swap(true)` TCP copy barrier via `tcpCopyState` (`closeOnce`, first-panic preservation, and `safeCloseRecover`) so `onClose` runs at most once even across single/dual/close panics.
 - `option/rule_action.go`, `route/rule/rule_action.go`, `route/route.go`:
   - Preserves `sniff_override_destination` (`OverrideDestination`) on `"action": "sniff"` route rules used by `ConfigBuilder.kt`.
 - `protocol/mihomo_adapter/`:
-  - Process-global Android VPN socket protection (`InstallProtectHook`), `installSingBoxResolverOnce()` wiring, strict DNS router bridge (`activeDNSRouter`, `strict: true` fail-closed lookup/exchange blocking both `SystemResolver` and non-test `dns-direct`/`dns-local` fallback), per-outbound `NewOutboundResolver` bridge for QUIC/ECH server resolution, per-instance `NewTargetResolver` for UDP/MASQUE target resolution (`IPVersion` honored), init-only `resolver.DisableIPv6 = false`, and UDP resolved packet wrapper.
+  - Process-global Android VPN socket protection (`InstallProtectHook`, bound atomically to `Start(StartStateInitialize)` across `vless_xhttp`, `masque`, and `mieru` outbounds), `installSingBoxResolverOnce()` wiring, strict DNS router bridge (`activeDNSRouter`, `strict: true` fail-closed lookup/exchange blocking both `SystemResolver` and non-test `dns-direct`/`dns-local` fallback), per-outbound `NewOutboundResolver` bridge for QUIC/ECH server resolution, per-instance `NewTargetResolver` for UDP/MASQUE target resolution (`IPVersion` honored), init-only `resolver.DisableIPv6 = false`, and UDP resolved packet wrapper.
 - `protocol/vless_xhttp/`:
-  - VLESS-XHTTP (`splithttp`) outbound adapter backed by mihomo XHTTP transport (`DialerForAPI`, `BasicOption.Resolver`, UDP `TargetResolver`, REALITY, XMUX `extra`, ECH with per-outbound `Resolver`, uTLS).
+  - VLESS-XHTTP (`splithttp`) outbound adapter backed by mihomo XHTTP transport (`DialerForAPI`, `BasicOption.Resolver`, UDP `TargetResolver`, REALITY, XMUX `extra`, PEM/Base64 ECH with per-outbound `Resolver`, uTLS, and `options.Certificate` mapped to server `CustomCA` with upfront PEM validation rather than client mTLS).
   - Also carries VLESS Encryption (`encryption`) and a `network: tcp` mode so VLESS Encryption nodes on raw TCP use the mihomo VLESS client; other networks are rejected.
 - `protocol/masque/`:
-  - Cloudflare WARP / MASQUE (CONNECT-IP over HTTP/3) outbound adapter backed by mihomo MASQUE outbound (`DialerForAPI`, `BasicOption.Resolver` for QUIC server domain resolution, and `MasqueOption.TargetResolver` for instance-scoped remote/local DNS resolution).
+  - Cloudflare WARP / MASQUE (CONNECT-IP over HTTP/3) outbound adapter backed by mihomo MASQUE outbound (`DialerForAPI`, `BasicOption.Resolver` for QUIC server domain resolution, `MasqueOption.TargetResolver` for instance-scoped remote/local DNS resolution, and `sync.Once` lifecycle cleanup).
 - `protocol/mieru/`:
-  - Built-in Mieru outbound adapter backed by mihomo Mieru outbound, with per-outbound `options.DomainResolver` / `ResolveDialer`, UDP `TargetResolver`, `"ip4"`/`"ip6"` filtering wired into `MieruOption.Resolver`, colon-to-hyphen port-range normalization, and uppercase enum normalization for `multiplexing`/`handshake_mode`.
+  - Built-in Mieru outbound adapter backed by mihomo Mieru outbound, with per-outbound `options.DomainResolver` / `ResolveDialer`, UDP `TargetResolver`, `"ip4"`/`"ip6"` filtering wired into `MieruOption.Resolver`, colon-to-hyphen port-range normalization, uppercase enum normalization for `multiplexing`/`handshake_mode`, and deferred protect-hook release inside background `proxy.Close()` teardown.
 - `nekoutils/`:
   - NekoBox selector callback bridge (`Selector_OnProxySelected`) and GeoIP/GeoSite rule-set integration hooks.
 
 ## `mihomo/` (based on `MetaCubeX/mihomo v1.19.34` + `Alpha@5807ee08`)
+- `component/ca/config.go`, `transport/vmess/tls.go`, `transport/shadowtls/client.go`, `transport/tlsmirror/`:
+  - Added copy-on-write `ReplaceCustomCertificates` for race-free global custom CA updates, plus per-outbound `ca.Option.CustomCA` (appended onto a cloned root `x509.CertPool`) distinct from mTLS client `Certificate` + `PrivateKey`.
+- `dns/resolver.go`:
+  - Provided built-in `defaultParseNameServer` fallback for `dns.ParseNameServer` so embedded outbounds (`masque`, `wireguard`) with `remote-dns-resolve: true` work without importing `mihomo/config`.
 - `transport/masque/` (`client_h2.go`, `masque.go`):
   - Caps HTTP/2 Capsule variable-length integer frame allocation to prevent OOM DoS, replaces `MustNew` panic paths with error propagation, and restricts leaf-certificate SHA-256 pinning strictly to `PeerCertificates[0]` so intermediate CAs cannot satisfy a leaf pin.
 - `adapter/outbound/base.go`, `masque.go`, `vless.go`, `ech.go`:
-  - Added optional `BasicOption.Resolver` / `BaseOption.Resolver` (propagated via `Base.DialOptions()` -> `dialer.WithResolver(...)`) and `ECHOptions.Resolver` so embedded QUIC (`common.DialQuic`) and ECH HTTPS RR queries honor sing-box's per-outbound `domain_resolver` instead of hardcoding global `resolver.ProxyServerHostResolver`.
+  - Added optional `BasicOption.Resolver` / `BaseOption.Resolver` (propagated via `Base.DialOptions()` -> `dialer.WithResolver(...)`), `ECHOptions.Resolver`, PEM/multi-line Base64 normalization in `ECHOptions.Parse()`, `VlessOption.CustomCA` / `XHTTPDownloadSettings.CustomCA`, and full `outbound.Close()` error-path cleanup in `NewMasque`.
   - Added optional `MasqueOption.TargetResolver` / `Masque.targetResolver` so MASQUE target lookups (`remote-dns-resolve == false`) use the owning instance's DNS router instead of global `resolver.DefaultResolver`.
 - `adapter/outbound/mieru.go`:
   - Applied configured UDP `MTU` to `mieruclient.ClientConfig.Profile.Mtu` (TCP unaffected).

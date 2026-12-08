@@ -35,32 +35,54 @@ jobs:
         with:
           go-version: '1.26.11'
           cache-dependency-path: |
+            libneko/go.sum
             mihomo/go.sum
             sing-box/go.sum
             NekoBox/libcore/go.sum
-      - name: Test libneko
+      - name: Verify sing-box version constant
+        shell: bash
+        run: |
+          set -euo pipefail
+          sb_version="$(sed -n 's/^var Version = "\(.*\)"$/\1/p' sing-box/constant/version.go)"
+          if [[ "$sb_version" != "1.14.8" ]]; then
+            printf 'Unexpected sing-box/constant/version.go Version=%q (expected "1.14.8")\n' "$sb_version" >&2
+            exit 1
+          fi
+      - name: Test libneko (-race)
         working-directory: libneko
         run: go test -race ./...
-      - name: Test mihomo XHTTP and outbound (Mieru MTU)
+      - name: Test mihomo CA, outbounds, XHTTP, and MASQUE (-race)
         working-directory: mihomo
-        run: go test ./transport/xhttp/... ./adapter/outbound
-      - name: Test sing-box
+        run: go test -race ./component/ca/... ./adapter/outbound/... ./transport/xhttp/... ./transport/masque/...
+      - name: Test sing-box (-race on fork-critical packages + full sweep)
         working-directory: sing-box
         shell: bash
         run: |
+          set -euo pipefail
           tags='with_conntrack,with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,no_tailscale'
+          go test -race -ldflags='-checklinkname=0' -tags="$tags" \
+            ./protocol/mieru/... \
+            ./protocol/vless_xhttp/... \
+            ./protocol/masque/... \
+            ./protocol/mihomo_adapter/... \
+            ./experimental/clashapi/... \
+            ./dns/transport/... \
+            ./route/...
           listed_packages=$(go list -tags="$tags" ./...)
           packages=()
           while IFS= read -r pkg; do
-            if [[ -n "$pkg" && "$pkg" != */common/netns ]]; then
-              packages+=("$pkg")
-            fi
+            case "$pkg" in
+              ""|*/common/netns|*/protocol/mieru*|*/protocol/vless_xhttp*|*/protocol/masque*|*/protocol/mihomo_adapter*|*/experimental/clashapi*|*/dns/transport*|*/route|*/route/*)
+                continue
+                ;;
+            esac
+            packages+=("$pkg")
           done <<< "$listed_packages"
           test "${#packages[@]}" -gt 0
           go test -ldflags='-checklinkname=0' -tags="$tags" "${packages[@]}"
-      - name: Test libcore
+      - name: Test libcore (-race)
         working-directory: NekoBox/libcore
-        run: go test -tags='with_conntrack,with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,no_tailscale' ./...
+        run: go test -race -tags='with_conntrack,with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,no_tailscale' ./...
 
   android-pr-check:
     name: Android PR check (unsigned)
@@ -306,6 +328,24 @@ jobs:
           release_name=""
           if [[ "$should_release" == "true" ]]; then
             tag_name="$(bash .github/scripts/release-version.sh "$version_name" "$tag_name")"
+            remote_tag_refs="$(git ls-remote --tags origin "refs/tags/${tag_name}" "refs/tags/${tag_name}^{}")"
+            if [[ -n "$remote_tag_refs" ]]; then
+              direct_tag_sha=""
+              peeled_tag_sha=""
+              while IFS=$'\t' read -r ref_sha ref_name; do
+                if [[ "$ref_name" == "refs/tags/${tag_name}^{}" ]]; then
+                  peeled_tag_sha="$ref_sha"
+                elif [[ "$ref_name" == "refs/tags/${tag_name}" ]]; then
+                  direct_tag_sha="$ref_sha"
+                fi
+              done <<< "$remote_tag_refs"
+              existing_tag_sha="${peeled_tag_sha:-$direct_tag_sha}"
+              if [[ -z "$existing_tag_sha" || "$existing_tag_sha" != "$GITHUB_SHA" ]]; then
+                printf 'Refusing to overwrite existing release tag %s (%s) with artifacts built from different commit %s\n' \
+                  "$tag_name" "${existing_tag_sha:-unknown}" "$GITHUB_SHA" >&2
+                exit 1
+              fi
+            fi
             display_tag="${tag_name#test-}"
             if [[ "$display_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
               git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main

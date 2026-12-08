@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path"
 	"slices"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Mahdi-zarei/speedtest-go/speedtest"
+	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
 )
 
@@ -82,8 +84,12 @@ type speedTestConfig struct {
 	serverListURL         string
 	fallbackServerListURL string
 	simpleDownloadURL     string
+	cloudflareLatencyURL  string
+	cloudflareUploadURL   string
 	downloadImageSize     int
 	uploadPayloadBytes    int64
+	usingProxyOutbound    bool
+	proxyLookupHost       func(ctx context.Context, host string) ([]netip.Addr, error)
 }
 
 type speedTestProgress struct {
@@ -123,8 +129,9 @@ type SpeedTestSession struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 
-	started bool
-	closed  bool
+	runOverride func() (*speedTestOutcome, error)
+	started     bool
+	closed      bool
 }
 
 // NewSpeedTestSession creates a speed-test box without a PlatformLogWriter,
@@ -195,11 +202,10 @@ func newSpeedTestConfig(
 		simpleDownloadURL = DefaultSimpleDownloadURL
 	}
 
-	if mode == SpeedTestModeSimpleDownload {
-		if err := validateSpeedTestURL(simpleDownloadURL); err != nil {
-			return speedTestConfig{}, fmt.Errorf("invalid simple download URL: %w", err)
-		}
-	} else {
+	if err := validateSpeedTestURL(simpleDownloadURL); err != nil {
+		return speedTestConfig{}, fmt.Errorf("invalid simple download URL: %w", err)
+	}
+	if mode != SpeedTestModeSimpleDownload {
 		if err := validateSpeedTestURL(serverListURL); err != nil {
 			return speedTestConfig{}, fmt.Errorf("invalid server-list URL: %w", err)
 		}
@@ -257,8 +263,23 @@ func (s *SpeedTestSession) Start() error {
 
 func (s *SpeedTestSession) run() {
 	defer func() {
-		_ = s.box.Close()
+		if r := recover(); r != nil {
+			s.finish(nil, fmt.Errorf("speed-test session panic: %v", r))
+		}
+		if s.box != nil {
+			_ = s.box.Close()
+		}
 	}()
+
+	if s.runOverride != nil {
+		outcome, err := s.runOverride()
+		s.finish(outcome, err)
+		return
+	}
+	if s.box == nil || s.box.Box == nil {
+		s.finish(nil, errors.New("speed-test box is not initialized"))
+		return
+	}
 
 	// WHY: resolveStrictProxyDialer handles "proxy" outbounds, WireGuard "proxy"
 	// endpoints, custom full-config Default() outbounds, and iterative OutboundGroup
@@ -269,10 +290,23 @@ func (s *SpeedTestSession) run() {
 		return
 	}
 
+	runCfg := s.config
+	runCfg.usingProxyOutbound = true
+	if s.box.dnsRouter != nil && s.box.dnsTransportManager != nil {
+		if remoteTransport, ok := s.box.dnsTransportManager.Transport("dns-remote"); ok && remoteTransport != nil {
+			dnsRouter := s.box.dnsRouter
+			runCfg.proxyLookupHost = func(ctx context.Context, host string) ([]netip.Addr, error) {
+				return dnsRouter.Lookup(ctx, host, adapter.DNSQueryOptions{
+					Transport: remoteTransport,
+				})
+			}
+		}
+	}
+
 	dialerFunc := func(ctx context.Context, network string, address string) (net.Conn, error) {
 		return proxyDialer.DialContext(ctx, network, M.ParseSocksaddr(address))
 	}
-	outcome, err := executeSpeedTest(s.ctx, s.config, dialerFunc, s.updateProgress)
+	outcome, err := executeSpeedTest(s.ctx, runCfg, dialerFunc, s.updateProgress)
 	s.finish(outcome, err)
 }
 
@@ -360,7 +394,68 @@ func (s *SpeedTestSession) Close() error {
 	if started {
 		<-s.done
 	}
+	if s.box == nil {
+		return nil
+	}
 	return s.box.Close()
+}
+
+func wrapSpeedTestDialer(dialer speedTestDialer, config speedTestConfig) speedTestDialer {
+	if dialer == nil {
+		base := &net.Dialer{Timeout: config.timeout}
+		dialer = base.DialContext
+	}
+	return func(ctx context.Context, network string, address string) (net.Conn, error) {
+		if !requiresPublicDialAddr(ctx) {
+			return dialer(ctx, network, address)
+		}
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		cleanHost := strings.ToLower(strings.TrimSuffix(strings.Trim(host, "[]"), "."))
+		if isForbiddenRedirectHost(cleanHost) {
+			return nil, fmt.Errorf("%w: private or local speed-test target %q", errUnsafeRedirect, host)
+		}
+		if ip, parseErr := netip.ParseAddr(cleanHost); parseErr == nil {
+			if isForbiddenRedirectAddr(ip) {
+				return nil, fmt.Errorf("%w: non-public speed-test target IP %s", errUnsafeRedirect, ip)
+			}
+			return dialer(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+		}
+		if !config.usingProxyOutbound {
+			targets, resolveErr := resolvePublicDialAddresses(ctx, address)
+			if resolveErr != nil {
+				return nil, resolveErr
+			}
+			var lastErr error
+			for _, target := range targets {
+				conn, dialErr := dialer(ctx, network, target)
+				if dialErr == nil {
+					return conn, nil
+				}
+				lastErr = dialErr
+			}
+			return nil, lastErr
+		}
+		if config.proxyLookupHost != nil {
+			addrs, lookupErr := config.proxyLookupHost(ctx, cleanHost)
+			if lookupErr != nil {
+				return nil, lookupErr
+			}
+			if len(addrs) == 0 {
+				return nil, &net.DNSError{Err: "no such host", Name: cleanHost, IsNotFound: true}
+			}
+			for _, addr := range addrs {
+				unmapped := addr.Unmap()
+				if isForbiddenRedirectAddr(unmapped) {
+					return nil, fmt.Errorf("%w: speed-test host %q resolved to non-public IP %s", errUnsafeRedirect, host, unmapped)
+				}
+			}
+			return dialer(ctx, network, net.JoinHostPort(addrs[0].Unmap().String(), port))
+		}
+		return dialer(ctx, network, address)
+	}
 }
 
 func executeSpeedTest(
@@ -369,8 +464,12 @@ func executeSpeedTest(
 	dialer speedTestDialer,
 	progress speedTestProgressFunc,
 ) (*speedTestOutcome, error) {
+	if err := validateSpeedTestURL(config.simpleDownloadURL); err != nil {
+		return &speedTestOutcome{}, fmt.Errorf("invalid simple download URL: %w", err)
+	}
+	guardedDialer := wrapSpeedTestDialer(dialer, config)
 	transport := &http.Transport{
-		DialContext:           dialer,
+		DialContext:           guardedDialer,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          config.connections * 4,
 		MaxIdleConnsPerHost:   config.connections,
@@ -409,17 +508,31 @@ func executeSpeedTest(
 	}
 	cancelDiscovery()
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return outcome, ctxErr
+		}
 		// WHY: Datacenter VPS exit IPs frequently trigger Cloudflare/WAF 403s on www.speedtest.net
 		// or block outbound TCP port 8080 used by Ookla servers. When using default Speedtest URLs
 		// and the session itself has not been cancelled, seamlessly fall back to Cloudflare HTTPS (443).
-		if ctx.Err() == nil && config.serverListURL == DefaultSpeedTestServerListURL {
-			if cfOutcome, cfErr := executeCloudflareFallback(ctx, config, client, progress); cfErr == nil {
+		if config.serverListURL == DefaultSpeedTestServerListURL {
+			cfOutcome, cfErr := executeCloudflareFallback(ctx, config, client, progress)
+			if cfErr == nil {
 				return cfOutcome, nil
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return cfOutcome, ctxErr
+			}
+			if cfOutcome != nil && (cfOutcome.downloadBitsPerSecond > 0 || cfOutcome.downloadBytes > 0 || cfOutcome.latencyMs > 0) {
+				return cfOutcome, cfErr
 			}
 		}
 		return outcome, fmt.Errorf("select speed-test server: %w", err)
 	}
 	outcome.server = selected
+	candidateCtx := ctx
+	if !isSameURLAuthority(selected.URL, discoveryURL) {
+		candidateCtx = withCrossOriginRedirectGuard(ctx)
+	}
 	latencyURL, _ := deriveSpeedTestLatencyURL(selected.URL)
 	outcome.latencyMs = latency.Milliseconds()
 	progress(speedTestProgress{
@@ -433,9 +546,9 @@ func executeSpeedTest(
 		if err != nil {
 			return outcome, fmt.Errorf("derive speed-test download URL: %w", err)
 		}
-		finishProbe := watchLoadedLatency(ctx, client, config.measureLoadedLatency, latencyURL, http.MethodGet)
+		finishProbe := watchLoadedLatency(candidateCtx, client, config.measureLoadedLatency, latencyURL, http.MethodGet)
 		rate, transferred, err := runTransferPhase(
-			ctx,
+			candidateCtx,
 			client,
 			SpeedTestStageDownload,
 			config.timeout,
@@ -460,9 +573,9 @@ func executeSpeedTest(
 	}
 
 	if config.mode == SpeedTestModeDownloadUpload || config.mode == SpeedTestModeUpload {
-		finishProbe := watchLoadedLatency(ctx, client, config.measureLoadedLatency, latencyURL, http.MethodGet)
+		finishProbe := watchLoadedLatency(candidateCtx, client, config.measureLoadedLatency, latencyURL, http.MethodGet)
 		rate, transferred, err := runTransferPhase(
-			ctx,
+			candidateCtx,
 			client,
 			SpeedTestStageUpload,
 			config.timeout,
@@ -497,17 +610,25 @@ func executeCloudflareFallback(
 	client *http.Client,
 	progress speedTestProgressFunc,
 ) (*speedTestOutcome, error) {
+	cfLatencyURL := config.cloudflareLatencyURL
+	if cfLatencyURL == "" {
+		cfLatencyURL = DefaultCloudflareLatencyURL
+	}
+	cfUploadURL := config.cloudflareUploadURL
+	if cfUploadURL == "" {
+		cfUploadURL = DefaultCloudflareUploadURL
+	}
 	cfServer := &speedtest.Server{
 		ID:      "cloudflare",
 		Name:    "Cloudflare",
 		Country: "Global",
 		Sponsor: "Cloudflare",
-		URL:     DefaultCloudflareUploadURL,
+		URL:     cfUploadURL,
 	}
 	outcome := &speedTestOutcome{server: cfServer}
 
 	latencyCtx, cancelLatency := context.WithTimeout(ctx, min(config.timeout, 5*time.Second))
-	if req, reqErr := http.NewRequestWithContext(latencyCtx, http.MethodGet, DefaultCloudflareLatencyURL, nil); reqErr == nil {
+	if req, reqErr := http.NewRequestWithContext(latencyCtx, http.MethodGet, cfLatencyURL, nil); reqErr == nil {
 		req.Header.Set("User-Agent", speedTestBrowserUserAgent)
 		req.Header.Set("Referer", "https://speed.cloudflare.com/")
 		started := time.Now()
@@ -515,11 +636,14 @@ func executeCloudflareFallback(
 			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
 			if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
-				outcome.latencyMs = time.Since(started).Milliseconds()
+				outcome.latencyMs = max(1, time.Since(started).Milliseconds())
 			}
 		}
 	}
 	cancelLatency()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return outcome, ctxErr
+	}
 
 	progress(speedTestProgress{
 		stage:     SpeedTestStageLatency,
@@ -539,7 +663,7 @@ func executeCloudflareFallback(
 	}
 
 	if config.mode == SpeedTestModeDownloadUpload || config.mode == SpeedTestModeUpload {
-		finishProbe := watchLoadedLatency(ctx, client, config.measureLoadedLatency, DefaultCloudflareLatencyURL, http.MethodGet)
+		finishProbe := watchLoadedLatency(ctx, client, config.measureLoadedLatency, cfLatencyURL, http.MethodGet)
 		rate, transferred, err := runTransferPhase(
 			ctx,
 			client,
@@ -547,7 +671,7 @@ func executeCloudflareFallback(
 			config.timeout,
 			min(config.connections, 4),
 			func(requestCtx context.Context, total *atomic.Int64) error {
-				return uploadSpeedTestPayload(requestCtx, client, DefaultCloudflareUploadURL, config.uploadPayloadBytes, total)
+				return uploadSpeedTestPayload(requestCtx, client, cfUploadURL, config.uploadPayloadBytes, total)
 			},
 			func(rate int64, total int64) {
 				progress(speedTestProgress{
@@ -647,6 +771,18 @@ const maxSpeedTestProbeServers = 32
 // candidate URLs using cleartext http://<host>:8080/speedtest/upload.php, so
 // candidate selection must not treat http:// entries from an https:// directory
 // as an HTTP 3xx redirect downgrade.
+func isSameURLAuthority(candidateURL string, discoveryURL string) bool {
+	if candidateURL == "" || discoveryURL == "" {
+		return false
+	}
+	candParsed, err1 := url.Parse(strings.TrimSpace(candidateURL))
+	discParsed, err2 := url.Parse(strings.TrimSpace(discoveryURL))
+	if err1 != nil || err2 != nil || candParsed.Host == "" || discParsed.Host == "" {
+		return false
+	}
+	return strings.EqualFold(candParsed.Host, discParsed.Host)
+}
+
 func validateSpeedTestCandidateURL(candidateURL string, discoveryURL string) error {
 	parsed, err := url.Parse(strings.TrimSpace(candidateURL))
 	if err != nil || parsed.Host == "" {
@@ -661,13 +797,7 @@ func validateSpeedTestCandidateURL(candidateURL string, discoveryURL string) err
 	}
 	targetHost := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
 	if isForbiddenRedirectHost(targetHost) {
-		sameDiscoveryAuthority := false
-		if discoveryURL != "" {
-			if discParsed, parseErr := url.Parse(strings.TrimSpace(discoveryURL)); parseErr == nil && discParsed.Host != "" {
-				sameDiscoveryAuthority = strings.EqualFold(discParsed.Host, parsed.Host)
-			}
-		}
-		if !sameDiscoveryAuthority {
+		if !isSameURLAuthority(candidateURL, discoveryURL) {
 			return fmt.Errorf("%w: private or local speed-test server target", errUnsafeRedirect)
 		}
 	}
@@ -719,7 +849,11 @@ func selectLowestLatencyServer(
 				results <- latencyResult{server: server, err: ctx.Err()}
 				return
 			}
-			latency, err := measureSpeedTestLatency(ctx, client, server.URL)
+			probeCtx := ctx
+			if !isSameURLAuthority(server.URL, discoveryURL) {
+				probeCtx = withCrossOriginRedirectGuard(ctx)
+			}
+			latency, err := measureSpeedTestLatency(probeCtx, client, server.URL)
 			results <- latencyResult{server: server, latency: latency, err: err}
 		}()
 	}

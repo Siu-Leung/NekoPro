@@ -27,12 +27,35 @@ func SetupLog(maxSize int, path string) (err error) {
 	}
 
 	redirectStderr := false
-	var f *os.File
+	var (
+		f        *os.File
+		lockFile *os.File
+	)
+	if path != "" {
+		if lf, lockErr := os.OpenFile(path+".lock", os.O_RDWR|os.O_CREATE, 0600); lockErr == nil {
+			lockFile = lf
+		}
+	}
+	unlockStartup := func() {}
+	if TruncateOnStart && lockFile != nil {
+		lockFd := int(lockFile.Fd())
+		_ = syscallw.Flock(lockFd, syscallw.LOCK_EX)
+		unlockStartup = func() {
+			_ = syscallw.Flock(lockFd, syscallw.LOCK_UN)
+		}
+	}
 	f, err = os.OpenFile(path, os.O_RDWR|os.O_APPEND|os.O_CREATE, 0644)
 	if err == nil {
-		fd := int(f.Fd())
 		if TruncateOnStart {
-			_ = syscallw.Flock(fd, syscallw.LOCK_EX)
+			if lockFile == nil {
+				fd := int(f.Fd())
+				_ = syscallw.Flock(fd, syscallw.LOCK_EX)
+				unlockStartup = func() {
+					if f != nil {
+						_ = syscallw.Flock(int(f.Fd()), syscallw.LOCK_UN)
+					}
+				}
+			}
 			if size, seekErr := f.Seek(0, io.SeekEnd); seekErr == nil && size > int64(maxSize) {
 				_, _ = f.Seek(-int64(maxSize), io.SeekEnd)
 				oldBytes, readErr := io.ReadAll(f)
@@ -41,9 +64,6 @@ func SetupLog(maxSize int, path string) (err error) {
 						_ = f.Close()
 						_ = os.Remove(path)
 						f, err = os.OpenFile(path, os.O_RDWR|os.O_APPEND|os.O_CREATE, 0644)
-						if err == nil {
-							fd = int(f.Fd())
-						}
 					} else {
 						err = f.Truncate(0)
 						if err == nil {
@@ -55,10 +75,9 @@ func SetupLog(maxSize int, path string) (err error) {
 					}
 				}
 			}
-			if f != nil {
-				_ = syscallw.Flock(fd, syscallw.LOCK_UN)
-			}
 		}
+		unlockStartup()
+		unlockStartup = func() {}
 		if err == nil && neko_common.RunMode == neko_common.RunMode_NekoBoxForAndroid {
 			// redirect stderr
 			if int(f.Fd()) != int(os.Stderr.Fd()) {
@@ -67,10 +86,14 @@ func SetupLog(maxSize int, path string) (err error) {
 			redirectStderr = true
 		}
 	}
+	unlockStartup()
 
 	if err != nil {
 		if f != nil {
 			_ = f.Close()
+		}
+		if lockFile != nil {
+			_ = lockFile.Close()
 		}
 		err = fmt.Errorf("error open log: %v", err)
 		log.Println(err)
@@ -82,6 +105,7 @@ func SetupLog(maxSize int, path string) (err error) {
 		maxSize:        int64(maxSize),
 		maxFiles:       MaxLogFiles,
 		file:           f,
+		lockFile:       lockFile,
 		redirectStderr: redirectStderr,
 	}
 	if neko_common.RunMode == neko_common.RunMode_NekoBoxForAndroid {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
@@ -98,14 +99,38 @@ func validateRedirectPolicy(req *http.Request, via []*http.Request) error {
 		}
 	}
 	targetHost := strings.ToLower(strings.TrimSuffix(req.URL.Hostname(), "."))
+	sameInitialAuthority := len(via) > 0 && via[0].URL != nil &&
+		strings.EqualFold(via[0].URL.Host, req.URL.Host)
 	if isForbiddenRedirectHost(targetHost) {
-		sameInitialAuthority := len(via) > 0 && via[0].URL != nil &&
-			strings.EqualFold(via[0].URL.Host, req.URL.Host)
 		if !sameInitialAuthority {
 			return fmt.Errorf("%w: private or local redirect target", errUnsafeRedirect)
 		}
 	}
+	if !sameInitialAuthority {
+		*req = *req.WithContext(withCrossOriginRedirectGuard(req.Context()))
+	}
 	return nil
+}
+
+type crossOriginRedirectGuardKey struct{}
+
+func withCrossOriginRedirectGuard(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, crossOriginRedirectGuardKey{}, true)
+}
+
+func requiresPublicDialAddr(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(crossOriginRedirectGuardKey{}).(bool)
+	return v
+}
+
+var lookupIPAddrFunc = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+	return net.DefaultResolver.LookupIPAddr(ctx, host)
 }
 
 // isForbiddenRedirectHost checks whether a redirect target host is a local
@@ -119,6 +144,13 @@ func isForbiddenRedirectHost(host string) bool {
 	if err != nil {
 		return false
 	}
+	return isForbiddenRedirectAddr(addr)
+}
+
+func isForbiddenRedirectAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return true
+	}
 	addr = addr.Unmap()
 	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
 		addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
@@ -126,8 +158,8 @@ func isForbiddenRedirectHost(host string) bool {
 	}
 	if addr.Is4() {
 		b := addr.As4()
-		// Block 0.0.0.0/8, CGNAT 100.64.0.0/10, FakeIP/benchmark 198.18.0.0/15, and reserved >= 240/4.
-		if b[0] == 0 || b[0] >= 240 {
+		// Block 0.0.0.0/8, CGNAT 100.64.0.0/10, FakeIP/benchmark 198.18.0.0/15, and reserved >= 224/3.
+		if b[0] == 0 || b[0] >= 224 {
 			return true
 		}
 		if b[0] == 100 && (b[1]&0xC0) == 0x40 {
@@ -138,6 +170,62 @@ func isForbiddenRedirectHost(host string) bool {
 		}
 	}
 	return false
+}
+
+func resolvePublicDialAddresses(ctx context.Context, addr string) ([]string, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	cleanHost := strings.ToLower(strings.TrimSuffix(strings.Trim(host, "[]"), "."))
+	if isForbiddenRedirectHost(cleanHost) {
+		return nil, fmt.Errorf("%w: private or local target host %q", errUnsafeRedirect, host)
+	}
+	if ip, parseErr := netip.ParseAddr(cleanHost); parseErr == nil {
+		if isForbiddenRedirectAddr(ip) {
+			return nil, fmt.Errorf("%w: non-public target IP %s", errUnsafeRedirect, ip)
+		}
+		return []string{net.JoinHostPort(ip.Unmap().String(), port)}, nil
+	}
+	ipAddrs, err := lookupIPAddrFunc(ctx, cleanHost)
+	if err != nil {
+		return nil, err
+	}
+	if len(ipAddrs) == 0 {
+		return nil, &net.DNSError{Err: "no such host", Name: cleanHost, IsNotFound: true}
+	}
+	targets := make([]string, 0, len(ipAddrs))
+	for _, ipAddr := range ipAddrs {
+		parsed, ok := netip.AddrFromSlice(ipAddr.IP)
+		if !ok {
+			return nil, fmt.Errorf("%w: invalid resolved IP for %q", errUnsafeRedirect, host)
+		}
+		parsed = parsed.Unmap()
+		if isForbiddenRedirectAddr(parsed) {
+			return nil, fmt.Errorf("%w: host %q resolved to non-public IP %s", errUnsafeRedirect, host, parsed)
+		}
+		targets = append(targets, net.JoinHostPort(parsed.String(), port))
+	}
+	return targets, nil
+}
+
+func dialDirectGuarded(ctx context.Context, dialer *net.Dialer, network, addr string) (net.Conn, error) {
+	if !requiresPublicDialAddr(ctx) {
+		return dialer.DialContext(ctx, network, addr)
+	}
+	targets, err := resolvePublicDialAddresses(ctx, addr)
+	if err != nil {
+		return nil, err
+	}
+	var lastErr error
+	for _, target := range targets {
+		conn, dialErr := dialer.DialContext(ctx, network, target)
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+	}
+	return nil, lastErr
 }
 
 // h1TransportCloser adapts *http.Transport (which only has
@@ -211,7 +299,10 @@ func NewHttpClient() HTTPClient {
 	client.h1h2Client.Transport = &client.h1h2Transport
 	client.h1h2Client.CheckRedirect = validateRedirectPolicy
 	client.h1h2Transport.ForceAttemptHTTP2 = true
-	client.h1h2Transport.DialContext = (&net.Dialer{Timeout: 10 * time.Second}).DialContext
+	baseDialer := &net.Dialer{Timeout: 10 * time.Second}
+	client.h1h2Transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return dialDirectGuarded(ctx, baseDialer, network, addr)
+	}
 	client.h1h2Transport.TLSHandshakeTimeout = 10 * time.Second
 	client.h1h2Transport.ResponseHeaderTimeout = 10 * time.Second
 	// Note: DisableKeepAlives is true by default (short-lived requests, no idle sockets).
@@ -258,12 +349,24 @@ func (c *httpClient) PinnedTLS12() {
 func (c *httpClient) PinnedSHA256(sumHex string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	cleanHex := strings.ReplaceAll(strings.TrimSpace(sumHex), ":", "")
+	expectedSum, decodeErr := hex.DecodeString(cleanHex)
 	c.tls.VerifyPeerCertificate = func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
-		for _, rawCert := range rawCerts {
-			certSum := sha256.Sum256(rawCert)
-			if sumHex == hex.EncodeToString(certSum[:]) {
-				return nil
-			}
+		if decodeErr != nil || len(expectedSum) != sha256.Size {
+			return errors.New("invalid pinned sha256 sum")
+		}
+		var leafRaw []byte
+		if len(verifiedChains) > 0 && len(verifiedChains[0]) > 0 && verifiedChains[0][0] != nil {
+			leafRaw = verifiedChains[0][0].Raw
+		} else if len(rawCerts) > 0 {
+			leafRaw = rawCerts[0]
+		}
+		if len(leafRaw) == 0 {
+			return errors.New("missing peer leaf certificate")
+		}
+		certSum := sha256.Sum256(leafRaw)
+		if subtle.ConstantTimeCompare(certSum[:], expectedSum) == 1 {
+			return nil
 		}
 		return errors.New("pinned sha256 sum mismatch")
 	}
@@ -300,7 +403,7 @@ func (c *httpClient) TrySocks5(port int32) {
 			}
 			return socksConn, nil
 		}
-		return dialer.DialContext(ctx, network, addr)
+		return dialDirectGuarded(ctx, dialer, network, addr)
 	}
 	c.trySocks5 = true
 	c.forceSocks5 = false
@@ -604,9 +707,12 @@ func (r *httpRequest) doH3Direct() (HTTPResponse, error) {
 			if err != nil {
 				return nil, nil, err
 			}
+			echDialer := &net.Dialer{Timeout: handshakeTimeout}
 			echTransport := &http.Transport{
-				DisableKeepAlives:     true,
-				DialContext:           (&net.Dialer{Timeout: handshakeTimeout}).DialContext,
+				DisableKeepAlives: true,
+				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					return dialDirectGuarded(ctx, echDialer, network, addr)
+				},
 				TLSHandshakeTimeout:   handshakeTimeout,
 				ResponseHeaderTimeout: handshakeTimeout,
 			}
@@ -616,21 +722,20 @@ func (r *httpRequest) doH3Direct() (HTTPResponse, error) {
 				CheckRedirect: validateRedirectPolicy,
 			}
 			echTransport.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-				d := net.Dialer{Timeout: handshakeTimeout}
-				c, err := d.DialContext(ctx, network, addr)
-				if err != nil {
-					return c, err
-				}
 				domain := addr
 				if host, _, _ := net.SplitHostPort(addr); host != "" {
 					domain = host
+				}
+				c, err := dialDirectGuarded(ctx, echDialer, network, addr)
+				if err != nil {
+					return c, err
 				}
 				tlsConfig := tlsCfg.Clone()
 				// Restrict ALPN to HTTP/1.1 because echTransport is an H1 transport
 				// without H2 frame decoding. Allowing H2 ALPN causes servers to send
 				// HTTP/2 SETTINGS frames, which triggers 'malformed HTTP response'.
 				tlsConfig.NextProtos = []string{"http/1.1"}
-				echTls := ech.NewECHClientConfig(domain, tlsConfig, gLocalDNSTransport)
+				echTls := ech.NewECHClientConfig(domain, tlsConfig, currentLocalDNSTransport())
 				tlsConn, err := echTls.Client(ctx, c)
 				if err != nil {
 					_ = c.Close()
@@ -656,6 +761,24 @@ func (r *httpRequest) doH3Direct() (HTTPResponse, error) {
 				QUICConfig: &quic.Config{
 					HandshakeIdleTimeout: handshakeTimeout,
 					MaxIdleTimeout:       idleTimeout,
+				},
+				Dial: func(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
+					if !requiresPublicDialAddr(ctx) {
+						return quic.DialAddrEarly(ctx, addr, tlsCfg, cfg)
+					}
+					targets, err := resolvePublicDialAddresses(ctx, addr)
+					if err != nil {
+						return nil, err
+					}
+					var lastErr error
+					for _, target := range targets {
+						conn, dialErr := quic.DialAddrEarly(ctx, target, tlsCfg, cfg)
+						if dialErr == nil {
+							return conn, nil
+						}
+						lastErr = dialErr
+					}
+					return nil, lastErr
 				},
 			}
 			transport = h3Transport

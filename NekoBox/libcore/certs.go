@@ -70,7 +70,7 @@ func UpdateRootCACerts(pem []byte) bool {
 		customRootPool = nil
 		customCertPEM = ""
 		customCertGen.Add(1)
-		mihomoCA.ResetCertificate()
+		_ = mihomoCA.ReplaceCustomCertificates(nil)
 		log.Println("system root CAs restored")
 		return true
 	}
@@ -78,13 +78,13 @@ func UpdateRootCACerts(pem []byte) bool {
 		log.Println("failed to append certificates from pem")
 		return false
 	}
+	if err := mihomoCA.ReplaceCustomCertificates(pem); err != nil {
+		log.Println("failed to load internal ca.pem into mihomo CA pool:", err)
+		return false
+	}
 	customRootPool = roots
 	customCertPEM = string(pem)
 	customCertGen.Add(1)
-	mihomoCA.ResetCertificate()
-	if err := mihomoCA.AddCertificate(customCertPEM); err != nil {
-		log.Println("failed to load internal ca.pem into mihomo CA pool:", err)
-	}
 	log.Println("internal ca.pem was loaded")
 	return true
 }

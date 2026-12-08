@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	mihomoCA "github.com/metacubex/mihomo/component/ca"
 	"github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 )
@@ -138,4 +139,80 @@ func TestUpdateRootCACertsAppendsToSystemPoolAndPreservesKeepAlive(t *testing.T)
 		t.Fatalf("expected cloned transport after custom CA generation changed")
 	}
 	_ = closerAfterReset.Close()
+}
+
+func TestUpdateRootCACertsSynchronizesMihomoAndComposesWithOutboundCustomCA(t *testing.T) {
+	t.Cleanup(func() {
+		UpdateRootCACerts(nil)
+	})
+
+	makeSelfSigned := func(serial int64, dnsName string) (*x509.Certificate, []byte) {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber:          big.NewInt(serial),
+			Subject:               pkix.Name{CommonName: dnsName},
+			DNSNames:              []string{dnsName},
+			NotBefore:             time.Now().Add(-time.Hour),
+			NotAfter:              time.Now().Add(time.Hour),
+			KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			BasicConstraintsValid: true,
+			IsCA:                  true,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	}
+
+	appCert, appPEM := makeSelfSigned(101, "app-global-ca.internal")
+	nodeCert, nodePEM := makeSelfSigned(202, "per-node-ca.internal")
+
+	if !UpdateRootCACerts(appPEM) {
+		t.Fatal("UpdateRootCACerts(appPEM) returned false")
+	}
+
+	// 1. Default mihomo TLS config trusts appPEM (and does NOT trust nodePEM).
+	defaultTLS, err := mihomoCA.GetTLSConfig(mihomoCA.Option{})
+	if err != nil {
+		t.Fatalf("GetTLSConfig default: %v", err)
+	}
+	if _, err := appCert.Verify(x509.VerifyOptions{DNSName: "app-global-ca.internal", Roots: defaultTLS.RootCAs}); err != nil {
+		t.Fatalf("expected mihomo pool to trust app-imported CA, got %v", err)
+	}
+	if _, err := nodeCert.Verify(x509.VerifyOptions{DNSName: "per-node-ca.internal", Roots: defaultTLS.RootCAs}); err == nil {
+		t.Fatal("default mihomo pool unexpectedly trusted per-node CA")
+	}
+
+	// 2. Per-outbound CustomCA composes on top of app-imported CA without mutating default mihomo pool.
+	nodeTLS, err := mihomoCA.GetTLSConfig(mihomoCA.Option{CustomCA: string(nodePEM)})
+	if err != nil {
+		t.Fatalf("GetTLSConfig CustomCA: %v", err)
+	}
+	if _, err := appCert.Verify(x509.VerifyOptions{DNSName: "app-global-ca.internal", Roots: nodeTLS.RootCAs}); err != nil {
+		t.Fatalf("expected nodeTLS to still trust app-imported CA: %v", err)
+	}
+	if _, err := nodeCert.Verify(x509.VerifyOptions{DNSName: "per-node-ca.internal", Roots: nodeTLS.RootCAs}); err != nil {
+		t.Fatalf("expected nodeTLS to trust per-node CustomCA: %v", err)
+	}
+
+	// 3. Clearing UpdateRootCACerts(nil) removes appPEM from both libcore and mihomo pools.
+	if !UpdateRootCACerts(nil) {
+		t.Fatal("UpdateRootCACerts(nil) returned false")
+	}
+	resetTLS, err := mihomoCA.GetTLSConfig(mihomoCA.Option{})
+	if err != nil {
+		t.Fatalf("GetTLSConfig after reset: %v", err)
+	}
+	if _, err := appCert.Verify(x509.VerifyOptions{DNSName: "app-global-ca.internal", Roots: resetTLS.RootCAs}); err == nil {
+		t.Fatal("expected mihomo pool to drop app-imported CA after UpdateRootCACerts(nil)")
+	}
 }

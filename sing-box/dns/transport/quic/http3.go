@@ -25,7 +25,6 @@ import (
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-	sHTTP "github.com/sagernet/sing/protocol/http"
 
 	mDNS "github.com/miekg/dns"
 )
@@ -91,11 +90,7 @@ func NewHTTP3(ctx context.Context, logger log.ContextLogger, tag string, options
 	} else {
 		destinationURL.Host = destinationAddress.AddrString()
 	}
-	path := options.Path
-	if path == "" {
-		path = "/dns-query"
-	}
-	err = sHTTP.URLSetPath(&destinationURL, path)
+	err = transport.ApplyDNSQueryPath(&destinationURL, options.Path)
 	if err != nil {
 		return nil, err
 	}

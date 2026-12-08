@@ -109,9 +109,11 @@ func ResetAllConnections(system bool) {
 }
 
 type BoxInstance struct {
-	access sync.Mutex
+	access   sync.Mutex
+	inFlight sync.WaitGroup
 
 	*box.Box
+	ctx    context.Context
 	cancel context.CancelFunc
 	state  int
 
@@ -122,18 +124,36 @@ type BoxInstance struct {
 	dnsTransportManager adapter.DNSTransportManager
 }
 
+func (b *BoxInstance) acquireActiveBox() (*box.Box, context.Context, func(), error) {
+	if b == nil {
+		return nil, nil, nil, errors.New("box instance is nil")
+	}
+	b.access.Lock()
+	defer b.access.Unlock()
+	if b.state != boxStateStarted || b.Box == nil {
+		return nil, nil, nil, errors.New("box instance is not running")
+	}
+	b.inFlight.Add(1)
+	instCtx := b.ctx
+	var once sync.Once
+	release := func() {
+		once.Do(b.inFlight.Done)
+	}
+	return b.Box, instCtx, release, nil
+}
+
 func NewSingBoxInstance(config string, localTransport LocalDNSTransport) (b *BoxInstance, err error) {
 	defer device.DeferPanicToError("NewSingBoxInstance", func(err_ error) { err = err_ })
 
 	// create box context
-	ctx, cancel := context.WithCancel(context.Background())
-	ctx = box.Context(ctx,
+	baseCtx, cancel := context.WithCancel(context.Background())
+	ctx := box.Context(baseCtx,
 		nekoboxAndroidInboundRegistry(), nekoboxAndroidOutboundRegistry(), nekoboxAndroidEndpointRegistry(),
 		nekoboxAndroidDNSTransportRegistry(localTransport), nekoboxAndroidServiceRegistry(),
 		nekoboxAndroidCertificateProviderRegistry(),
 	)
 	ctx = service.ContextWithDefaultRegistry(ctx)
-	service.MustRegister[adapter.PlatformInterface](ctx, boxPlatformInterfaceInstance)
+	service.MustRegister[adapter.PlatformInterface](ctx, newBoxPlatformInterfaceWrapper(false))
 
 	// parse options
 	options, err := decodeLegacyDNSConfig(ctx, config)
@@ -156,6 +176,7 @@ func NewSingBoxInstance(config string, localTransport LocalDNSTransport) (b *Box
 
 	b = &BoxInstance{
 		Box:                 instance,
+		ctx:                 baseCtx,
 		cancel:              cancel,
 		pauseManager:        service.FromContext[pause.Manager](ctx),
 		dnsRouter:           service.FromContext[adapter.DNSRouter](ctx),
@@ -176,14 +197,14 @@ func NewSingBoxInstance(config string, localTransport LocalDNSTransport) (b *Box
 func NewTestSingBoxInstance(config string, localTransport LocalDNSTransport) (b *BoxInstance, err error) {
 	defer device.DeferPanicToError("NewTestSingBoxInstance", func(err_ error) { err = err_ })
 
-	ctx, cancel := context.WithCancel(context.Background())
-	ctx = box.Context(ctx,
+	baseCtx, cancel := context.WithCancel(context.Background())
+	ctx := box.Context(baseCtx,
 		nekoboxAndroidInboundRegistry(), nekoboxAndroidOutboundRegistry(), nekoboxAndroidEndpointRegistry(),
 		nekoboxAndroidDNSTransportRegistry(localTransport), nekoboxAndroidServiceRegistry(),
 		nekoboxAndroidCertificateProviderRegistry(),
 	)
 	ctx = service.ContextWithDefaultRegistry(ctx)
-	service.MustRegister[adapter.PlatformInterface](ctx, boxPlatformInterfaceInstance)
+	service.MustRegister[adapter.PlatformInterface](ctx, newBoxPlatformInterfaceWrapper(true))
 	// never let a temporary test instance take over the process-global
 	// mihomo protect/DNS hooks from the main instance
 	ctx = mihomo_adapter.ContextWithTestInstance(ctx)
@@ -206,6 +227,7 @@ func NewTestSingBoxInstance(config string, localTransport LocalDNSTransport) (b 
 
 	b = &BoxInstance{
 		Box:                 instance,
+		ctx:                 baseCtx,
 		cancel:              cancel,
 		pauseManager:        service.FromContext[pause.Manager](ctx),
 		dnsRouter:           service.FromContext[adapter.DNSRouter](ctx),
@@ -235,13 +257,15 @@ func (b *BoxInstance) Start() (err error) {
 }
 
 func (b *BoxInstance) Close() (err error) {
-	b.access.Lock()
-	defer b.access.Unlock()
-
+	if b == nil {
+		return nil
+	}
 	defer device.DeferPanicToError("box.Close", func(err_ error) { err = err_ })
 
+	b.access.Lock()
 	// no double close
 	if b.state == boxStateClosed {
+		b.access.Unlock()
 		return nil
 	}
 	b.state = boxStateClosed
@@ -254,12 +278,18 @@ func (b *BoxInstance) Close() (err error) {
 	}
 	mainInstanceAccess.Unlock()
 
-	// close box
-	if b.cancel != nil {
-		b.cancel()
+	cancel := b.cancel
+	rawBox := b.Box
+	b.access.Unlock()
+
+	// Cancel instance context first so in-flight UrlTest/probe dials abort promptly,
+	// then wait for active callers to drain before closing rawBox.
+	if cancel != nil {
+		cancel()
 	}
-	if b.Box != nil {
-		b.Box.Close()
+	b.inFlight.Wait()
+	if rawBox != nil {
+		_ = rawBox.Close()
 	}
 
 	return nil
@@ -332,44 +362,67 @@ func (b *BoxInstance) SelectOutbound(tag string) bool {
 
 func UrlTest(i *BoxInstance, link string, timeout int32) (latency int32, err error) {
 	defer device.DeferPanicToError("box.UrlTest", func(err_ error) { err = err_ })
-	var connectionTracker adapter.ConnectionTracker
+	if timeout <= 0 {
+		timeout = 5000
+	}
 	timeoutDur := time.Duration(timeout) * time.Millisecond
-	if timeoutDur <= 0 {
-		timeoutDur = 5 * time.Second
+
+	target := i
+	if target == nil {
+		mainInstanceAccess.RLock()
+		target = mainInstance
+		mainInstanceAccess.RUnlock()
 	}
-	// test i
-	if i != nil {
-		if svc := i.statsService.Load(); svc != nil {
-			connectionTracker = svc
-		}
-		client := createProxyHttpClient(i.Box, connectionTracker, timeoutDur)
-		defer client.CloseIdleConnections()
-		return speedtest.UrlTest(client, link, timeout, speedtest.UrlTestStandard_RTT)
-	}
-	// test direct
-	mainInstanceAccess.RLock()
-	instance := mainInstance
-	mainInstanceAccess.RUnlock()
-	if instance == nil {
+	if target == nil {
+		// test direct
 		client := createProxyHttpClient(nil, nil, timeoutDur)
 		defer client.CloseIdleConnections()
 		return speedtest.UrlTest(client, link, timeout, speedtest.UrlTestStandard_RTT)
 	}
-	// test mainInstance
-	if svc := instance.statsService.Load(); svc != nil {
+
+	rawBox, instCtx, release, acquireErr := target.acquireActiveBox()
+	if acquireErr != nil {
+		return 0, acquireErr
+	}
+	defer release()
+
+	var connectionTracker adapter.ConnectionTracker
+	if svc := target.statsService.Load(); svc != nil {
 		connectionTracker = svc
 	}
-	client := createProxyHttpClient(instance.Box, connectionTracker, timeoutDur)
+	client := createProxyHttpClientWithContext(rawBox, instCtx, connectionTracker, timeoutDur)
 	defer client.CloseIdleConnections()
+	if instCtx != nil {
+		stop := context.AfterFunc(instCtx, client.CloseIdleConnections)
+		defer stop()
+	}
 	return speedtest.UrlTest(client, link, timeout, speedtest.UrlTestStandard_RTT)
 }
 
 func createProxyHttpClient(instance *box.Box, tracker adapter.ConnectionTracker, timeout time.Duration) *http.Client {
+	return createProxyHttpClientWithContext(instance, nil, tracker, timeout)
+}
+
+func createProxyHttpClientWithContext(instance *box.Box, instCtx context.Context, tracker adapter.ConnectionTracker, timeout time.Duration) *http.Client {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if instCtx != nil {
+				if err := instCtx.Err(); err != nil {
+					return nil, err
+				}
+				var dialCancel context.CancelCauseFunc
+				ctx, dialCancel = context.WithCancelCause(ctx)
+				stop := context.AfterFunc(instCtx, func() {
+					dialCancel(instCtx.Err())
+				})
+				defer func() {
+					stop()
+					dialCancel(nil)
+				}()
+			}
 			if instance == nil {
 				var d net.Dialer
 				return d.DialContext(ctx, network, addr)

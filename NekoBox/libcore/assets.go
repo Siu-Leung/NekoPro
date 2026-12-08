@@ -10,6 +10,9 @@ const (
 	yacdVersion         = "yacd.version.txt"
 	metacubexdDstFolder = "metacubexd"
 	metacubexdVersion   = "metacubexd.version.txt"
+
+	assetsLockFileName       = ".assets.lock"
+	customAssetVersionMarker = "Custom"
 )
 
 var apkAssetPrefixSingBox = "sing-box/"

@@ -12,6 +12,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/matsuridayo/libneko/neko_log"
@@ -24,15 +25,32 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-var boxPlatformInterfaceInstance adapter.PlatformInterface = &boxPlatformInterfaceWrapper{}
+var boxPlatformInterfaceInstance adapter.PlatformInterface = newBoxPlatformInterfaceWrapper(false)
 
 type boxPlatformInterfaceWrapper struct {
+	mu             sync.RWMutex
+	forTest        bool
 	networkManager adapter.NetworkManager
 }
 
+func newBoxPlatformInterfaceWrapper(forTest bool) *boxPlatformInterfaceWrapper {
+	return &boxPlatformInterfaceWrapper{forTest: forTest}
+}
+
 func (w *boxPlatformInterfaceWrapper) Initialize(networkManager adapter.NetworkManager) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.forTest && w.networkManager != nil {
+		return nil
+	}
 	w.networkManager = networkManager
 	return nil
+}
+
+func (w *boxPlatformInterfaceWrapper) NetworkManager() adapter.NetworkManager {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.networkManager
 }
 
 func (w *boxPlatformInterfaceWrapper) UsePlatformAutoDetectInterfaceControl() bool {
