@@ -100,7 +100,9 @@ func applyXHTTPExtra(opts *outbound.XHTTPOptions, rawExtra string) error {
 	if v := getStr(extra, "xPaddingBytes", "x-padding-bytes"); v != "" {
 		opts.XPaddingBytes = v
 	}
-	if v, ok := extra["noGrpcHeader"].(bool); ok {
+	if v, ok := extra["noGRPCHeader"].(bool); ok {
+		opts.NoGRPCHeader = v
+	} else if v, ok := extra["noGrpcHeader"].(bool); ok {
 		opts.NoGRPCHeader = v
 	} else if v, ok := extra["no-grpc-header"].(bool); ok {
 		opts.NoGRPCHeader = v

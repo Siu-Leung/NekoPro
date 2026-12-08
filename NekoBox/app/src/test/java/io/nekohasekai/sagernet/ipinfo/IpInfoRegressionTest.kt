@@ -145,6 +145,16 @@ class IpInfoRegressionTest {
             "exchange failed for https+local://[REDACTED]",
             moe.matsuri.nb4a.Protocols.sanitizeErrorMessage("exchange failed for https+local://dns.secret-sub.xyz/token123"),
         )
+        assertEquals(
+            "open ••• and ••• and •••",
+            AddressRedactor.scrub("open api.ip.sb:443 and api.ipapi.is:443 and ipwho.is:443"),
+        )
+        assertEquals(
+            "com.vivo.aiengine, tw.com.example.main",
+            AddressRedactor.scrub("com.vivo.aiengine, tw.com.example.main"),
+        )
+        assertTrue(IpInfoStore.isFatalProxyDialFailure(IllegalStateException("dial tcp 1.2.3.4:443: connect: connection refused")))
+        assertFalse(IpInfoStore.isFatalProxyDialFailure(IllegalStateException("context deadline exceeded")))
     }
 
     @Test

@@ -3,6 +3,7 @@ package vless_xhttp
 import (
 	"testing"
 
+	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/transport/vless/encryption"
 )
 
@@ -36,5 +37,21 @@ func TestEncryptionClientStrings(t *testing.T) {
 	}
 	if _, err := encryption.NewClient("mlkem768x25519plus.native.0rtt"); err == nil {
 		t.Fatal("NewClient should reject an encryption string without keys")
+	}
+}
+
+func TestApplyXHTTPExtraNoGRPCHeader(t *testing.T) {
+	for _, payload := range []string{
+		`{"noGRPCHeader":true}`,
+		`{"noGrpcHeader":true}`,
+		`{"no-grpc-header":true}`,
+	} {
+		var opts outbound.XHTTPOptions
+		if err := applyXHTTPExtra(&opts, payload); err != nil {
+			t.Fatalf("applyXHTTPExtra(%s) returned error: %v", payload, err)
+		}
+		if !opts.NoGRPCHeader {
+			t.Fatalf("applyXHTTPExtra(%s) did not set NoGRPCHeader", payload)
+		}
 	}
 }

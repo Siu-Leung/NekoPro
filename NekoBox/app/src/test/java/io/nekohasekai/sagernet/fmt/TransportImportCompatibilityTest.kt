@@ -2,25 +2,74 @@ package io.nekohasekai.sagernet.fmt
 
 import io.nekohasekai.sagernet.fmt.mieru.buildSingBoxOutboundMieruBean
 import io.nekohasekai.sagernet.fmt.mieru.parseMieru
+import io.nekohasekai.sagernet.fmt.mieru.parseMieruLinks
 import io.nekohasekai.sagernet.fmt.mieru.toUri
 import io.nekohasekai.sagernet.fmt.v2ray.buildSingBoxOutboundStreamSettings
+import io.nekohasekai.sagernet.fmt.v2ray.normalizeUtlsFingerprint
 import io.nekohasekai.sagernet.fmt.v2ray.normalizeVlessEncryption
 import io.nekohasekai.sagernet.fmt.v2ray.parseV2Ray
+import io.nekohasekai.sagernet.fmt.v2ray.resolveSingBoxAlpn
 import io.nekohasekai.sagernet.fmt.v2ray.toUriVMessVLESSTrojan
 import moe.matsuri.nb4a.SingBoxOptions.V2RayTransportOptions_HTTPOptions
+import moe.matsuri.nb4a.SingBoxOptions.V2RayTransportOptions_WebsocketOptions
+import moe.matsuri.nb4a.proxy.snell.buildSingBoxOutboundSnellBean
+import moe.matsuri.nb4a.proxy.snell.parseSnell
+import moe.matsuri.nb4a.proxy.snell.toUri as snellToUri
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TransportImportCompatibilityTest {
     @Test
     fun mieruLinkRetainsTrafficPatternThroughStorageAndExport() {
-        val bean = parseMieru("mieru://user:pass@example.test:443?transport=UDP&traffic-pattern=AbCd%3D").apply {
+        val bean = parseMieru("mieru://user:pass@example.test:443?transport=UDP&traffic-pattern=Ab+Cd%3D").apply {
             initializeDefaultValues()
         }
         val stored = bean.clone()
-        assertEquals("AbCd=", buildSingBoxOutboundMieruBean(stored).traffic_pattern)
-        assertEquals("AbCd=", parseMieru(stored.toUri()).trafficPattern)
+        assertEquals("Ab+Cd=", buildSingBoxOutboundMieruBean(stored).traffic_pattern)
+        val exported = stored.toUri()
+        assertTrue(exported.startsWith("mierus://"))
+        assertEquals("Ab+Cd=", parseMieru(exported).trafficPattern)
+        assertFalse(stored.canTCPing())
+    }
+
+    @Test
+    fun mierusMultiBindingAndValidationMatchMihomo() {
+        val beans = parseMieruLinks(
+            "mierus://alice:secret@example.test?profile=hk&port=2010&protocol=TCP&port=2020-2030&protocol=UDP&multiplexing=low&handshake-mode=no_wait",
+        )
+        assertEquals(2, beans.size)
+        assertEquals("TCP", beans[0].protocol)
+        assertEquals(2010, beans[0].serverPort)
+        assertTrue(beans[0].canTCPing())
+        assertEquals("MULTIPLEXING_LOW", beans[0].multiplexing)
+        assertEquals("HANDSHAKE_NO_WAIT", beans[0].handshakeMode)
+
+        assertEquals("UDP", beans[1].protocol)
+        assertEquals("2020-2030", beans[1].portRange)
+        assertFalse(beans[1].canTCPing())
+
+        // Base64 protobuf mieru:// links without userinfo must fail cleanly instead of building a broken node.
+        assertTrue(runCatching { parseMieruLinks("mieru://CgR0ZXN0") }.isFailure)
+    }
+
+    @Test
+    fun snellReuseDefaultsOffAndRoundTripsWhenEnabled() {
+        val defaultNode = parseSnell("snell://secret@snell.example.test:8443?version=4#s4").apply {
+            initializeDefaultValues()
+        }
+        assertEquals(false, defaultNode.reuse)
+        assertEquals(false, buildSingBoxOutboundSnellBean(defaultNode).reuse)
+        assertFalse(defaultNode.snellToUri().contains("reuse="))
+
+        val reuseNode = parseSnell("snell://secret@snell.example.test:8443?version=4&reuse=1#s4r").apply {
+            initializeDefaultValues()
+        }
+        val stored = reuseNode.clone()
+        assertEquals(true, stored.reuse)
+        assertEquals(true, buildSingBoxOutboundSnellBean(stored).reuse)
+        assertEquals(true, parseSnell(stored.snellToUri()).reuse)
     }
 
     @Test
@@ -61,5 +110,35 @@ class TransportImportCompatibilityTest {
             "vless://00000000-0000-0000-0000-000000000001@example.test:443?type=tcp&security=tls&insecure=1",
         ).apply { initializeDefaultValues() }
         assertTrue(bean.allowInsecure == true)
+    }
+
+    @Test
+    fun vlessFingerprintAlpnEarlyDataAndXudpMatchMihomo() {
+        assertEquals("", normalizeUtlsFingerprint("none"))
+        assertEquals("", normalizeUtlsFingerprint("unknown-browser"))
+        assertEquals("chrome", normalizeUtlsFingerprint("chrome120"))
+        assertEquals("firefox", normalizeUtlsFingerprint("Firefox120"))
+        assertEquals("safari", normalizeUtlsFingerprint("safari16"))
+
+        val wsBean = parseV2Ray(
+            "vless://00000000-0000-0000-0000-000000000001@example.test:443?type=ws&security=tls&alpn=h2,http/1.1&ed=2048&fp=none",
+        ).apply { initializeDefaultValues() }
+        assertEquals("", wsBean.utlsFingerprint)
+        assertEquals(2, wsBean.packetEncoding)
+        assertEquals(listOf("http/1.1"), resolveSingBoxAlpn(wsBean))
+        val wsTransport = buildSingBoxOutboundStreamSettings(wsBean) as V2RayTransportOptions_WebsocketOptions
+        assertEquals(2048, wsTransport.max_early_data)
+        assertEquals("Sec-WebSocket-Protocol", wsTransport.early_data_header_name)
+
+        val grpcBean = parseV2Ray(
+            "vless://00000000-0000-0000-0000-000000000001@example.test:443?type=grpc&security=tls&alpn=http/1.1&packetEncoding=none",
+        ).apply { initializeDefaultValues() }
+        assertEquals(0, grpcBean.packetEncoding)
+        assertEquals(listOf("h2"), resolveSingBoxAlpn(grpcBean))
+
+        val tcpBean = parseV2Ray(
+            "vless://00000000-0000-0000-0000-000000000001@example.test:443?type=tcp&security=tls&alpn=h2,http/1.1",
+        ).apply { initializeDefaultValues() }
+        assertEquals(listOf("h2", "http/1.1"), resolveSingBoxAlpn(tcpBean))
     }
 }

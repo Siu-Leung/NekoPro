@@ -194,9 +194,9 @@ class VpnService : BaseVpnService(),
             }
 
             if (bypass) {
-                Logs.d("Add bypass: ${added.joinToString(", ")}")
+                Logs.d("Add bypass: ${added.size} apps")
             } else {
-                Logs.d("Add allow: ${added.joinToString(", ")}")
+                Logs.d("Add allow: ${added.size} apps")
             }
         }
 

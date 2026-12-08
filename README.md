@@ -53,7 +53,10 @@ NekoPro 是一个独立维护、面向 Android 的个人代理客户端开源派
 - 单节点测速可显示下载和上传期间的 HTTP 响应延迟。测试完成后点「网络质量」查看。
 - 仪表板可挑选活动连接，将目标域名或 IP 和端口带入规则编辑器，保存前可以修改。
 - JSON 编辑器保存前检查语法并指出行列。引用本 JSON 未声明的出站时，先提示检查。
-- 支持 VLESS Encryption（`encryption=mlkem768x25519plus…`，TCP / XHTTP 传输，经内置 Mihomo 桥接），链接与 Clash YAML 导入、导出保留该字段；其他传输会明确报错，不再静默丢弃加密参数。VLESS 链接兼容 `insecure=1`。（#17）
+- 支持 VLESS Encryption（`encryption=mlkem768x25519plus…`，TCP / XHTTP 传输，经内置 Mihomo 桥接），链接与 Clash YAML 导入、导出保留该字段；其他传输会明确报错，不再静默丢弃加密参数。VLESS 链接兼容 `insecure=1`、`ed` 自动补全 `Sec-WebSocket-Protocol`、默认 XUDP，规范化 `client-fingerprint`（兼容 `none`/`chrome120` 等），按传输类型自动修正 WS/gRPC/H2 的 ALPN。（#17）
+- Mieru 支持 `mierus://`（含多端口绑定）导入与导出、修复 `traffic-pattern` 中的 `+` 号解码，UDP 节点禁用 TCP Ping，导入时规范化枚举并校验账密与 MTU。（#17）
+- Snell 取消硬编码 `reuse = true`（改为可配置、默认关闭，避免长连接复用超时 `unexpected EOF` 与 `zero chunk has trailing data`）。
+- 优化 VPN 重载去重、死节点 IP 探测冷却与快速中止、私有网段 PTR 与 FakeIP 下 HTTPS/SVCB 本地 DNS 响应，以及日志脱敏（补齐 `.sb`/`.is` 等后缀、不误伤应用包名、精简绕过列表日志）。
 
 ## 主要改动
 

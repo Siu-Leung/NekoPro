@@ -428,6 +428,14 @@ object IpInfoStore {
         return owner(address)
     }
 
+    internal fun isFatalProxyDialFailure(err: Throwable?): Boolean {
+        val msg = err?.message?.lowercase().orEmpty()
+        return msg.contains("connection refused") ||
+            msg.contains("no route to host") ||
+            msg.contains("network is unreachable") ||
+            msg.contains("host is unreachable")
+    }
+
     /**
      * Probes the real egress IP and ASN/ISP strictly through [box]'s `"proxy"` outbound/endpoint
      * across 5 GeoIP/ASN providers plus Cloudflare `1.1.1.1` / `www.cloudflare.com` trace fallbacks.
@@ -437,12 +445,15 @@ object IpInfoStore {
         var bareExitCandidate: IpOwner? = null
 
         for (provider in buildExitProviders()) {
-            val raw = withContext(Dispatchers.IO) {
+            val result = withContext(Dispatchers.IO) {
                 runCatching {
                     box.fetchHttpsJson(provider.url.toString(), PROBE_USER_AGENT, MAX_OWNER, perCallTimeout)
-                }.getOrNull()
+                }
             }
-            val parsed = provider.parse(raw)?.takeIf { isPublicRoutableIp(it.ip) } ?: continue
+            if (isFatalProxyDialFailure(result.exceptionOrNull())) {
+                return null
+            }
+            val parsed = provider.parse(result.getOrNull())?.takeIf { isPublicRoutableIp(it.ip) } ?: continue
             if (parsed.asn.isNotBlank() || parsed.organization.isNotBlank()) {
                 return storeCachedOwner(parsed)
             }
@@ -453,10 +464,13 @@ object IpInfoStore {
 
         val traceOwner = bareExitCandidate ?: run {
             for (traceUrl in listOf(CF_ONE_TRACE_URL, CF_TRACE_URL)) {
-                val traceBytes = withContext(Dispatchers.IO) {
-                    runCatching { box.fetchHttpsJson(traceUrl, PROBE_USER_AGENT, MAX_OWNER, perCallTimeout) }.getOrNull()
+                val traceResult = withContext(Dispatchers.IO) {
+                    runCatching { box.fetchHttpsJson(traceUrl, PROBE_USER_AGENT, MAX_OWNER, perCallTimeout) }
                 }
-                val candidate = parseCloudflareTrace(traceBytes)?.takeIf { isPublicRoutableIp(it.ip) }
+                if (isFatalProxyDialFailure(traceResult.exceptionOrNull())) {
+                    return null
+                }
+                val candidate = parseCloudflareTrace(traceResult.getOrNull())?.takeIf { isPublicRoutableIp(it.ip) }
                 if (candidate != null) return@run candidate
             }
             null
