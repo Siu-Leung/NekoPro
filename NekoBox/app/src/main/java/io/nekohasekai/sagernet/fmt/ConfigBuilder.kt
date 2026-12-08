@@ -1020,7 +1020,46 @@ fun buildConfig(
                     server = "dns-fake"
                     disable_cache = true
                 })
+                dns.rules.add(DNSRule_DefaultOptions().apply {
+                    inbound = listOf("tun-in")
+                    query_type = listOf("HTTPS", "SVCB")
+                    action = "predefined"
+                    rcode = "NOERROR"
+                })
             }
+            // Answer RFC1918/link-local/ULA reverse DNS locally instead of waiting for remote DNS timeouts.
+            dns.rules.add(0, DNSRule_DefaultOptions().apply {
+                domain_suffix = listOf(
+                    "10.in-addr.arpa",
+                    "127.in-addr.arpa",
+                    "168.192.in-addr.arpa",
+                    "254.169.in-addr.arpa",
+                    "16.172.in-addr.arpa",
+                    "17.172.in-addr.arpa",
+                    "18.172.in-addr.arpa",
+                    "19.172.in-addr.arpa",
+                    "20.172.in-addr.arpa",
+                    "21.172.in-addr.arpa",
+                    "22.172.in-addr.arpa",
+                    "23.172.in-addr.arpa",
+                    "24.172.in-addr.arpa",
+                    "25.172.in-addr.arpa",
+                    "26.172.in-addr.arpa",
+                    "27.172.in-addr.arpa",
+                    "28.172.in-addr.arpa",
+                    "29.172.in-addr.arpa",
+                    "30.172.in-addr.arpa",
+                    "31.172.in-addr.arpa",
+                    "d.f.ip6.arpa",
+                    "c.f.ip6.arpa",
+                    "8.e.f.ip6.arpa",
+                    "9.e.f.ip6.arpa",
+                    "a.e.f.ip6.arpa",
+                    "b.e.f.ip6.arpa",
+                )
+                action = "predefined"
+                rcode = "NXDOMAIN"
+            })
             // Bootstrap and legacy direct targets keep their priority over ordinary DNS rules.
             if (domainListDNSDirectForce.isNotEmpty()) {
                 dns.rules.add(0, DNSRule_DefaultOptions().apply {

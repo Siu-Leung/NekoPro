@@ -16,6 +16,8 @@ class MieruBean : AbstractBean() {
     @JvmField var handshakeMode: String? = null
     @JvmField var trafficPattern: String? = null
 
+    override fun canTCPing(): Boolean = !protocol.equals("UDP", ignoreCase = true)
+
     override fun initializeDefaultValues() {
         if ((serverPort ?: 0) !in 1..65535 && !portRange.isNullOrBlank()) {
             serverPort = portRange!!.substringBefore('-').substringBefore(':').trim()

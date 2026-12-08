@@ -191,6 +191,8 @@ class ConfigurationFragment @JvmOverloads constructor(
         private const val DNS_PROBE_TIMEOUT_MS = 6_000
         private const val OWNER_PROBE_TIMEOUT_MS = 8_000
         private const val EXIT_PROBE_TIMEOUT_MS = 10_000
+        private const val AUTO_PROBE_FAILURE_COOLDOWN_MS = 5 * 60_000L
+        private val autoProbeFailureAt = java.util.concurrent.ConcurrentHashMap<Long, Long>()
     }
 
     private var ipInfoJob: Job? = null
@@ -1242,6 +1244,10 @@ class ConfigurationFragment @JvmOverloads constructor(
         if (select || !isAdded || !DataStore.ipProbeConsentGranted) return
         val selectedId = DataStore.selectedProxy
         if (selectedId <= 0L || ipInfoJob?.isActive == true || DataStore.runningTest) return
+        val lastFail = autoProbeFailureAt[selectedId] ?: 0L
+        if (lastFail > 0L && System.currentTimeMillis() - lastFail < AUTO_PROBE_FAILURE_COOLDOWN_MS) {
+            return
+        }
         runOnDefaultDispatcher {
             val entity = SagerDatabase.proxyDao.getById(selectedId) ?: return@runOnDefaultDispatcher
             val isMissingTelemetry = entity.exitIp.isBlank() ||
@@ -1281,6 +1287,11 @@ class ConfigurationFragment @JvmOverloads constructor(
             } catch (e: Exception) {
                 Logs.w(e)
             } finally {
+                if (outcome?.hasVerifiedExit == true) {
+                    autoProbeFailureAt.remove(id)
+                } else {
+                    autoProbeFailureAt[id] = System.currentTimeMillis()
+                }
                 probingProxyId = null
                 withContext(Dispatchers.Main.immediate + NonCancellable) {
                     applyTopologyOutcomeOnMain(id, outcome)

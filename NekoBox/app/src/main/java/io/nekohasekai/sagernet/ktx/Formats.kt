@@ -14,7 +14,7 @@ import io.nekohasekai.sagernet.fmt.trojan.parseTrojan
 import io.nekohasekai.sagernet.fmt.tuic.parseTuic
 import io.nekohasekai.sagernet.fmt.juicity.parseJuicity
 import io.nekohasekai.sagernet.fmt.masque.parseMasque
-import io.nekohasekai.sagernet.fmt.mieru.parseMieru
+import io.nekohasekai.sagernet.fmt.mieru.parseMieruLinks
 import io.nekohasekai.sagernet.fmt.trojan_go.parseTrojanGo
 import io.nekohasekai.sagernet.fmt.v2ray.parseV2Ray
 import moe.matsuri.nb4a.proxy.anytls.parseAnytls
@@ -272,10 +272,10 @@ suspend fun parseProxies(text: String, forSubscription: Boolean = false): List<A
             }.onFailure {
                 Logs.w(it)
             }
-        } else if (lower.startsWith("mieru://")) {
+        } else if (lower.startsWith("mieru://") || lower.startsWith("mierus://")) {
             Logs.d("Try parse mieru link")
             runCatching {
-                entities.add(parseMieru(this))
+                entities.addAll(parseMieruLinks(this))
             }.onFailure {
                 Logs.w(it)
             }

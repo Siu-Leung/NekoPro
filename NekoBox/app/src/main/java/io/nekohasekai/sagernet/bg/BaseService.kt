@@ -217,9 +217,17 @@ class BaseService {
                 return
             }
             data.serviceScope.launch {
+                val s = data.state
+                val proxy = data.proxy
+                Logs.d("reload($reason) state=$s active=${proxy?.profile?.id ?: 0L} selected=${DataStore.selectedProxy}")
                 if (!ReloadDecision.requiresFullRebuild(reason) && reason is ReloadReason.SelectorOnly) {
-                    val proxy = data.proxy
-                    if (data.state == State.Connected && proxy != null && proxy.isInitialized()) {
+                    if (proxy != null && proxy.profile.id == reason.profileId &&
+                        (s == State.Connecting || s == State.Connected)
+                    ) {
+                        Logs.d("Skip redundant SelectorOnly reload for already active profile ${reason.profileId}")
+                        return@launch
+                    }
+                    if (s == State.Connected && proxy != null && proxy.isInitialized()) {
                         val runningGroupId = proxy.config.selectorGroupId
                         if (runningGroupId >= 0L) {
                             val ent = withContext(Dispatchers.IO) {
@@ -241,12 +249,12 @@ class BaseService {
                         }
                     }
                 }
-                val s = data.state
+                val currentState = data.state
                 when {
-                    s == State.Stopped -> startRunner()
-                    s == State.Stopping -> data.pendingRestart = true
-                    s.canStop -> stopRunner(true)
-                    else -> Logs.w("Illegal state $s when invoking use")
+                    currentState == State.Stopped -> startRunner()
+                    currentState == State.Stopping -> data.pendingRestart = true
+                    currentState.canStop -> stopRunner(true)
+                    else -> Logs.w("Illegal state $currentState when invoking use")
                 }
             }
         }

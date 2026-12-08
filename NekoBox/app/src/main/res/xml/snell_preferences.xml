@@ -43,6 +43,11 @@
             app:key="mode"
             app:title="Snell v6 Mode"
             app:useSimpleSummaryProvider="true" />
+        <SwitchPreference
+            app:defaultValue="false"
+            app:icon="@drawable/ic_baseline_layers_24"
+            app:key="reuse"
+            app:title="Reuse (Multiplex)" />
     </PreferenceCategory>
 
     <PreferenceCategory app:title="Obfuscation">

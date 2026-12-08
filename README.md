@@ -46,6 +46,13 @@ NekoPro 是一个独立维护、面向 Android 的个人代理客户端开源派
 - **连接与测速诊断**：失败时显示 DNS、TLS 握手、超时或测速服务不可用等原因。可预览并复制脱敏摘要，摘要只包含版本、测试类型和错误类别。
 - **构建与升级**：构建会刷新过期的地理规则库，发布前核对 APK 版本和标签。模拟器回归覆盖旧版配置保留、VPN 启动、HTTPS 连通性、下载测速和手动剪贴板导入。
 
+### v1.5.2-rc2 测试版
+
+- **VLESS 兼容性修复（#17）**：支持 VLESS Encryption（`encryption=mlkem768x25519plus…`，TCP / XHTTP 传输，经内置 Mihomo 桥接），链接与 Clash YAML 导入导出保留该字段；兼容 `insecure=1`；规范化 `client-fingerprint`（兼容 `none`/`chrome120`/`firefox120`/`safari16`，未知指纹回退标准 TLS）；按传输类型强制 WS/HTTPUpgrade 用 `http/1.1`、gRPC/H2 用 `h2` ALPN；WS 链接带 `ed` 时默认补全 `Sec-WebSocket-Protocol`；链接默认 XUDP；修复 `h2-opts`/`http-opts` 列表分隔符与 `xhttp_extra` `noGRPCHeader`。
+- **Mieru 兼容性修复（#17）**：支持上游/Mihomo 的 `mierus://`（含多端口绑定）导入与导出，无账密 base64 `mieru://` 链接明确拒绝；修复 `traffic-pattern` 中的 `+` 号解码；UDP 节点禁用 TCP Ping；导入时规范化枚举并校验账密与 MTU。
+- **Snell 连接稳定性**：取消硬编码 `reuse = true`，改为可配置且默认关闭（支持 YAML、`snell://` 链接与节点编辑页开关），修复复用池超时引发的 `unexpected EOF` 与 `zero chunk has trailing data`。
+- **稳定性、DNS 与日志脱敏**：跳过同节点重复的 `SelectorOnly` VPN 重载；死节点 IP 探测增加 5 分钟冷却与 `connection refused` 快速中止；私有网段 PTR 本地返回 `NXDOMAIN`、FakeIP 下 `HTTPS`/`SVCB` 返回 `NOERROR`；精简绕过应用列表日志并修复脱敏器遗漏 `.sb`/`.is` 及误伤包名的问题。
+
 ### v1.5.2-rc1 测试版
 
 - 更新至 sing-box 1.14.8，合入 DNS 连接复用和网络恢复的修复，保留 Android VPN 和组级 DNS 补丁。

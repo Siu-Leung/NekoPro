@@ -10,7 +10,7 @@ object AddressRedactor {
     private val ipv6 = Regex("(?i)\\[?[0-9a-f:.]*:[0-9a-f:.]*:[0-9a-f:.]*(?:%[a-z0-9_.~-]+)?\\]?")
     private val ipv4 = Regex("(?<![0-9])(?:[0-9]{1,3}\\.){3}[0-9]{1,3}(?::[0-9]{1,5}\\b)?(?![0-9])")
     private val commonFqdn = Regex(
-        "(?i)(?<![a-z0-9-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+(?:com|net|org|io|me|cc|xyz|top|vip|club|icu|shop|site|online|tech|cloud|pro|dev|app|ai|co|uk|jp|kr|sg|hk|tw|us|de|fr|ru|nl|ca|au|cn|info|biz|link|click|work|live|fun|sbs|cfd|cyou|buzz|moe|one|run|place)\\b\\.?(?::[0-9]{1,5}\\b)?(?![a-z0-9-])"
+        "(?i)(?<![a-z0-9-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+(?:com|net|org|io|me|cc|xyz|top|vip|club|icu|shop|site|online|tech|cloud|pro|dev|app|ai|co|uk|jp|kr|sg|hk|tw|us|de|fr|ru|nl|ca|au|cn|info|biz|link|click|work|live|fun|sbs|cfd|cyou|buzz|moe|one|run|place|sb|is|in|tv|to|gg|la|so|sh|cx|im|ac|ch|se|no|fi|pl|cz|it|es|br|mx|id|vn|th|my|ph|nz|eu|gov|edu|mil|fm|am|ws|pw|su|ua|kz|tr|il|za|ar|cl|asia|mobi|name)\\b(?:\\.(?![a-z0-9]))?(?::[0-9]{1,5}\\b)?(?![a-z0-9.-])"
     )
 
     fun redactAddress(address: String): String = if (address.isBlank()) "" else HIDDEN

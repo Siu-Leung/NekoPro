@@ -21,6 +21,7 @@ NekoPro vendors upstream `SagerNet/sing-box` (`v1.14.8`) and `MetaCubeX/mihomo` 
   - Process-global Android VPN socket protection (`InstallProtectHook`), `installSingBoxResolverOnce()` wiring, strict DNS router bridge (`activeDNSRouter`, `strict: true` fail-closed lookup/exchange blocking both `SystemResolver` and non-test `dns-direct`/`dns-local` fallback), per-outbound `NewOutboundResolver` bridge for QUIC/ECH server resolution, per-instance `NewTargetResolver` for UDP/MASQUE target resolution (`IPVersion` honored), init-only `resolver.DisableIPv6 = false`, and UDP resolved packet wrapper.
 - `protocol/vless_xhttp/`:
   - VLESS-XHTTP (`splithttp`) outbound adapter backed by mihomo XHTTP transport (`DialerForAPI`, `BasicOption.Resolver`, UDP `TargetResolver`, REALITY, XMUX `extra`, ECH with per-outbound `Resolver`, uTLS).
+  - Also carries VLESS Encryption (`encryption`) and a `network: tcp` mode so VLESS Encryption nodes on raw TCP use the mihomo VLESS client; other networks are rejected.
 - `protocol/masque/`:
   - Cloudflare WARP / MASQUE (CONNECT-IP over HTTP/3) outbound adapter backed by mihomo MASQUE outbound (`DialerForAPI`, `BasicOption.Resolver` for QUIC server domain resolution, and `MasqueOption.TargetResolver` for instance-scoped remote/local DNS resolution).
 - `protocol/mieru/`:

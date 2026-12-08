@@ -51,15 +51,17 @@ else:
   echo "Timed out waiting for $attr=$value" >&2
   printf '%s\n' "${xml:-No UI hierarchy captured}" >&2
   "${adb_cmd[@]}" shell dumpsys activity services "$pkg" >&2 || true
-  "${adb_cmd[@]}" exec-out tail -n 80 "/data/user/0/$pkg/cache/neko.log" >&2 || true
+  "${adb_cmd[@]}" exec-out tail -n 80 "/data/user/0/$pkg/cache/neko.log" 2>/dev/null >&2 || true
   return 1
 }
 
 "${adb_cmd[@]}" install -g "$old_apk"
 # Let the baseline complete startup and initialize its profile store before sending
 # the synthetic import. The upgrade gate is about persisted data on an installed app.
+# Wait for the main FAB (present in both v1.2.2 and newer builds; "Add Profile" is
+# inside the overflow menu on v1.2.2).
 "${adb_cmd[@]}" shell am start -W -n "$activity"
-wait_for_view content-desc 'Add Profile' >/dev/null
+wait_for_view resource-id "$pkg:id/fab" >/dev/null
 "${adb_cmd[@]}" shell am start -W -n "$activity" -a android.intent.action.VIEW -d "socks://$proxy_address#$marker"
 wait_for_view text 'Import profile' >/dev/null
 read -r x y <<< "$(wait_for_view resource-id android:id/button1)"

@@ -14,6 +14,7 @@ class SnellBean : AbstractBean() {
     @JvmField var obfsHost: String? = null
     @JvmField var obfsMode: String? = null // "none", "http", "tls"
     @JvmField var clientFingerprint: String? = null
+    @JvmField var reuse: Boolean? = null
 
     override fun initializeDefaultValues() {
         if (serverPort == null) serverPort = 443
@@ -25,15 +26,17 @@ class SnellBean : AbstractBean() {
         if (obfsHost == null) obfsHost = ""
         obfsMode = obfsMode?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: "none"
         if (clientFingerprint == null) clientFingerprint = ""
+        if (reuse == null) reuse = false
     }
 
     override fun serialize(output: ByteBufferOutput) {
-        output.writeInt(3); super.serialize(output)
+        output.writeInt(4); super.serialize(output)
         output.writeString(psk); output.writeInt(version ?: 4)
         output.writeString(obfsHost); output.writeString(obfsMode)
         output.writeString(clientFingerprint)
         output.writeString(mode)
         output.writeString(userkey)
+        output.writeBoolean(reuse == true)
     }
 
     override fun deserialize(input: ByteBufferInput) {
@@ -45,6 +48,7 @@ class SnellBean : AbstractBean() {
         }
         if (v >= 2) mode = input.readString()
         if (v >= 3) userkey = input.readString()
+        if (v >= 4) reuse = input.readBoolean()
     }
 
     override fun clone(): SnellBean =
