@@ -1743,7 +1743,7 @@ class ConfigurationFragment @JvmOverloads constructor(
             .setCancelable(false)
             .show()
 
-        val runner = SpeedTestQueueRunner(
+        val runner = SpeedTestQueueRunner<ProxyEntity>(
             sessionFactory = { AndroidSpeedTestSession(it, measureLoadedLatency = isSingle) },
             failureSnapshot = { profile, error ->
                 SpeedTestSnapshot(
