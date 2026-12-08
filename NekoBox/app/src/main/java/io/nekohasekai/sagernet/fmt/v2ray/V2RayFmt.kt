@@ -224,7 +224,7 @@ fun StandardV2RayBean.parseDuckSoft(url: HttpUrl) {
             (url.queryParameter("allowInsecure") ?: url.queryParameter("insecure"))?.let {
                 allowInsecure = it == "1" || it.equals("true", ignoreCase = true)
             }
-            url.queryParameter("sni")?.let {
+            (url.queryParameter("sni") ?: url.queryParameter("peer") ?: url.queryParameter("servername"))?.let {
                 sni = it
             }
             url.queryParameter("host")?.let {
@@ -526,7 +526,7 @@ fun StandardV2RayBean.toUriVMessVLESSTrojan(isTrojan: Boolean): String {
 
     if (isVLESS) {
         builder.addQueryParameter("encryption", vlessEncryption?.trim()?.takeIf { it.isNotEmpty() } ?: "none")
-        if (encryption != "auto") builder.addQueryParameter("flow", encryption)
+        if (!encryption.isNullOrBlank() && encryption != "auto") builder.addQueryParameter("flow", encryption)
     }
 
     when (normalizedType) {
@@ -600,7 +600,9 @@ fun StandardV2RayBean.toUriVMessVLESSTrojan(isTrojan: Boolean): String {
                 if (realityPubKey!!.isNotBlank()) {
                     builder.setQueryParameter("security", "reality")
                     builder.addQueryParameter("pbk", realityPubKey!!)
-                    builder.addQueryParameter("sid", realityShortId)
+                    if (!realityShortId.isNullOrBlank()) {
+                        builder.addQueryParameter("sid", realityShortId)
+                    }
                 }
             }
         }

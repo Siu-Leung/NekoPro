@@ -1827,17 +1827,19 @@ class ConfigurationFragment @JvmOverloads constructor(
                         downloadBitsPerSecond = sample.downloadBitsPerSecond,
                         uploadBitsPerSecond = sample.uploadBitsPerSecond,
                     )
+                    val measuredLatencyMs = sample.latencyMs.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
                     if (outcome != null && SagerDatabase.proxyDao.updateSpeedTestResult(
                             proxyId = sample.profileId,
                             mode = outcome.mode,
                             downloadBitsPerSecond = outcome.downloadBitsPerSecond,
                             uploadBitsPerSecond = outcome.uploadBitsPerSecond,
+                            latencyMs = measuredLatencyMs,
                         ) > 0
                     ) {
                         runOnMainDispatcher {
                             if (!DataStore.isTestTokenActive(testToken)) return@runOnMainDispatcher
                             adapter.groupFragments.values.forEach { fragment ->
-                                fragment.adapter?.updateSpeedTestResult(sample.profileId, outcome)
+                                fragment.adapter?.updateSpeedTestResult(sample.profileId, outcome, measuredLatencyMs)
                             }
                         }
                     } else if (sample.done && sanitizedSampleError.isNotBlank()) {
@@ -2957,12 +2959,16 @@ class ConfigurationFragment @JvmOverloads constructor(
             var configurationIdList: MutableList<Long> = mutableListOf()
             val configurationList = HashMap<Long, ProxyEntity>()
 
-            fun updateSpeedTestResult(profileId: Long, outcome: SpeedTestOutcome) {
+            fun updateSpeedTestResult(profileId: Long, outcome: SpeedTestOutcome, latencyMs: Int = 0) {
                 val profile = configurationList[profileId] ?: return
                 profile.speedTestMode = outcome.mode
                 profile.speedTestDownloadBitsPerSecond = outcome.downloadBitsPerSecond
                 profile.speedTestUploadBitsPerSecond = outcome.uploadBitsPerSecond
-                if (profile.status != 1) {
+                if (latencyMs > 0) {
+                    profile.ping = latencyMs
+                    profile.status = 1
+                    profile.error = null
+                } else if (profile.status != 1) {
                     profile.status = 0
                     profile.error = null
                 }

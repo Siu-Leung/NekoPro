@@ -231,6 +231,8 @@ abstract class StandardV2RayBean : AbstractBean() {
         packetEncoding = other.packetEncoding
         xhttpMode = other.xhttpMode
         xhttpExtra = other.xhttpExtra
+        httpMethod = other.httpMethod
+        vlessEncryption = other.vlessEncryption
     }
 
     val isVLESS: Boolean

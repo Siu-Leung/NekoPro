@@ -1033,6 +1033,8 @@ fun buildConfig(
                     "10.in-addr.arpa",
                     "127.in-addr.arpa",
                     "168.192.in-addr.arpa",
+                    "18.198.in-addr.arpa",
+                    "19.198.in-addr.arpa",
                     "254.169.in-addr.arpa",
                     "16.172.in-addr.arpa",
                     "17.172.in-addr.arpa",

@@ -141,4 +141,31 @@ class TransportImportCompatibilityTest {
         ).apply { initializeDefaultValues() }
         assertEquals(listOf("h2", "http/1.1"), resolveSingBoxAlpn(tcpBean))
     }
+
+    @Test
+    fun wrappedAndHtmlEscapedVlessRealityLinksRetainAllParameters() {
+        val wrapped = """
+            vless://00000000-0000-0000-0000-000000000001@216.23.80.204:28443?type=tcp&encryption=none&security=reality&pbk=PubKey123
+            &flow=xtls-rprx-vision&sni=www.apple.com
+            &fp=chrome&sid=2800f99682fd630c#ZT-SG-Vision
+        """.trimIndent()
+        val stitched = io.nekohasekai.sagernet.ktx.joinWrappedProxyLines(wrapped)
+        assertEquals(1, stitched.size)
+        val bean = parseV2Ray(stitched.single()).apply { initializeDefaultValues() }
+        assertEquals("ZT-SG-Vision", bean.name)
+        assertEquals("xtls-rprx-vision", bean.encryption)
+        assertEquals("www.apple.com", bean.sni)
+        assertEquals("chrome", bean.utlsFingerprint)
+        assertEquals("PubKey123", bean.realityPubKey)
+        assertEquals("2800f99682fd630c", bean.realityShortId)
+
+        val escaped = "vless://00000000-0000-0000-0000-000000000001@216.23.80.204:28443?security=reality&amp;pbk=PubKey123&amp;peer=www.apple.com&amp;fp=chrome&amp;sid=abcd#Escaped"
+        val unescaped = io.nekohasekai.sagernet.ktx.joinWrappedProxyLines(escaped).single()
+        val parsedEscaped = parseV2Ray(unescaped).apply { initializeDefaultValues() }
+        assertEquals("www.apple.com", parsedEscaped.sni)
+        assertEquals("abcd", parsedEscaped.realityShortId)
+
+        val noFlowExport = parsedEscaped.toUriVMessVLESSTrojan(false)
+        assertFalse(noFlowExport.contains("flow="))
+    }
 }

@@ -123,9 +123,48 @@ fun String.redactLink(): String {
 
 class SubscriptionFoundException(val link: String) : RuntimeException()
 
+private val PROXY_SCHEME_PREFIX = Regex("^[a-z][a-z0-9+.-]*://", RegexOption.IGNORE_CASE)
+private val VALID_URI_CONTINUATION = Regex("^[A-Za-z0-9._~:/?#\\[\\]@!$&'()*+,;=%-]+$")
+
+/**
+ * Stitches terminal-wrapped continuation lines back onto a preceding proxy URI (for example
+ * a long `vless://...&pbk=...\n&flow=...&sni=...#name` copied from a narrow phone terminal)
+ * and unescapes HTML `&amp;` in query strings.
+ */
+internal fun joinWrappedProxyLines(text: String): List<String> {
+    val merged = ArrayList<String>()
+    for (raw in text.lineSequence()) {
+        val line = raw.trim()
+        if (line.isEmpty()) continue
+        val prev = merged.lastOrNull()
+        val isContinuation = prev != null &&
+            PROXY_SCHEME_PREFIX.containsMatchIn(prev) &&
+            !PROXY_SCHEME_PREFIX.containsMatchIn(line) &&
+            !line.any { it.isWhitespace() } &&
+            (
+                line.startsWith("&") ||
+                    line.startsWith("?") ||
+                    line.startsWith("#") ||
+                    ('?' in prev && '#' !in prev && VALID_URI_CONTINUATION.matches(line))
+                )
+        if (isContinuation) {
+            merged[merged.lastIndex] = prev + line
+        } else {
+            merged.add(line)
+        }
+    }
+    return merged.map { candidate ->
+        if (PROXY_SCHEME_PREFIX.containsMatchIn(candidate) && candidate.contains("&amp;", ignoreCase = true)) {
+            candidate.replace("&amp;", "&", ignoreCase = true)
+        } else {
+            candidate
+        }
+    }
+}
+
 suspend fun parseProxies(text: String, forSubscription: Boolean = false): List<AbstractBean> {
-    val links = text.lineSequence().flatMap { it.trim().splitToSequence(' ') }.filter { it.isNotEmpty() }.toList()
-    val linksByLine = text.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+    val linksByLine = joinWrappedProxyLines(text)
+    val links = linksByLine.flatMap { it.split(' ') }.filter { it.isNotEmpty() }
 
     val entities = ArrayList<AbstractBean>()
     val entitiesByLine = ArrayList<AbstractBean>()
