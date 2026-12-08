@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.26.7'
+          go-version: '1.26.11'
           cache-dependency-path: |
             mihomo/go.sum
             sing-box/go.sum
@@ -76,7 +76,7 @@ jobs:
           cache: gradle
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.26.7'
+          go-version: '1.26.11'
           cache-dependency-path: NekoBox/libcore/go.sum
       - name: Install Android NDK
         run: |
@@ -116,7 +116,7 @@ jobs:
           cache: gradle
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.26.7'
+          go-version: '1.26.11'
           cache-dependency-path: NekoBox/libcore/go.sum
       - name: Install Android NDK
         run: |
@@ -247,14 +247,14 @@ jobs:
           target: google_apis
           disable-linux-hw-accel: false
           script: bash .github/scripts/check-android-upgrade.sh "$RUNNER_TEMP/nekopro-v1.2.2-x86_64.apk"
-      - name: Prepare v1.5.0 upgrade baseline
+      - name: Prepare v1.5.1 upgrade baseline
         run: |
-          curl --fail --location --retry 3 --max-time 90 -o "$RUNNER_TEMP/nekopro-v1.5.0-x86_64.apk" \
-            'https://github.com/Siu-Leung/NekoPro/releases/download/v1.5.0/NekoBox-Neko-Pro-1.5.0-x86_64.apk'
-          printf '%s  %s\n' '460e59a76e68f3e33d53ee67fa489b106ce9b8650b7d16104d967dbae3c4cb7a' "$RUNNER_TEMP/nekopro-v1.5.0-x86_64.apk" | sha256sum --check
+          curl --fail --location --retry 3 --max-time 90 -o "$RUNNER_TEMP/nekopro-v1.5.1-x86_64.apk" \
+            'https://github.com/Siu-Leung/NekoPro/releases/download/v1.5.1/NekoBox-Neko-Pro-1.5.1-x86_64.apk'
+          printf '%s  %s\n' '8bad11bcaa8ddf6a6835757c72791686b04ea8491af8ec911097fbcc7a0a4e58' "$RUNNER_TEMP/nekopro-v1.5.1-x86_64.apk" | sha256sum --check
           test -c /dev/kvm
           sudo chmod a+rw /dev/kvm
-      - name: Verify signed v1.5.0 upgrade, VPN, HTTPS and download test
+      - name: Verify signed v1.5.1 upgrade, VPN, HTTPS and download test
         uses: ReactiveCircus/android-emulator-runner@e89f39f1abbbd05b1113a29cf4db69e7540cae5a # v2.37.0
         env:
           NEKO_SMOKE_TRAFFIC: 'true'
@@ -263,7 +263,7 @@ jobs:
           arch: x86_64
           target: google_apis
           disable-linux-hw-accel: false
-          script: bash .github/scripts/check-android-upgrade.sh "$RUNNER_TEMP/nekopro-v1.5.0-x86_64.apk"
+          script: bash .github/scripts/check-android-upgrade.sh "$RUNNER_TEMP/nekopro-v1.5.1-x86_64.apk"
       - name: Resolve release metadata
         id: release_meta
         env:

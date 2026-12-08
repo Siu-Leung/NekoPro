@@ -1,8 +1,8 @@
 # NekoPro Vendored Upstream Patch & Asset Inventory
 
-NekoPro vendors upstream `SagerNet/sing-box` (`v1.14.6`) and `MetaCubeX/mihomo` (`v1.19.34` merged with upstream `Alpha@5807ee08`) source trees directly in the repository (alongside offline web dashboard archives) for reproducible offline Android builds. This document tracks NekoPro-specific additions, patches, and bundled asset checksums so future upstream updates can be audited and merged cleanly.
+NekoPro vendors upstream `SagerNet/sing-box` (`v1.14.8`) and `MetaCubeX/mihomo` (`v1.19.34` merged with upstream `Alpha@5807ee08`) source trees directly in the repository (alongside offline web dashboard archives) for reproducible offline Android builds. This document tracks NekoPro-specific additions, patches, and bundled asset checksums so future upstream updates can be audited and merged cleanly.
 
-## `sing-box/` (based on `SagerNet/sing-box v1.14.6`)
+## `sing-box/` (based on `SagerNet/sing-box v1.14.8`)
 - `dns/`, `option/dns.go`, `dns/transport_fallback.go`, `dns/transport/multiplexer.go`:
   - Registers NekoPro's `fallback` DNS transport with explicit ordered member tags, shared by native/bridged node dialers and exact TUN DNS rules. Transport errors and transient DNS responses try the next configured member; successful replies and `NXDOMAIN` are terminal. Final-member timeout honors the caller's remaining deadline without artificial 1.2s truncation, and never adds a global/system fallback.
   - Implements `Upstream()` on `multiplexConn` so UoT UDP DNS stream desync errors are unwrapped and fall back cleanly to DNS-over-TCP.
