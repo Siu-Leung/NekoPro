@@ -109,8 +109,8 @@ class Batch4UiAndEditorRegressionTest {
             801L to listOf(800L),
         )
 
-        assertTrue(chainTransitivelyReaches(200L, 100L) { chainGraph[it] })
-        assertFalse(chainTransitivelyReaches(800L, 100L) { chainGraph[it] }) // terminates on cycle
+        assertTrue(chainTransitivelyReaches(200L, 100L, { chainGraph[it] }))
+        assertFalse(chainTransitivelyReaches(800L, 100L, { chainGraph[it] })) // terminates on cycle
 
         // Editing Chain 100: adding self (100) is rejected
         assertFalse(
