@@ -67,7 +67,7 @@ open class SimpleMenuPreference
         }
     }
 
-    override fun setEntries(entries: Array<out CharSequence>?) {
+    override fun setEntries(entries: Array<out CharSequence>) {
         super.setEntries(entries)
         ensureValuePresent(value)
     }

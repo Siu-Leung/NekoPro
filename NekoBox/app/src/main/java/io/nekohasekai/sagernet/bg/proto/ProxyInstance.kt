@@ -77,7 +77,7 @@ class ProxyInstance(profile: ProxyEntity, var service: BaseService.Interface? = 
         val currentLooper = synchronized(looperLock) { looper }
         if (currentLooper != null) {
             currentLooper.clearGroupTraffic(groupId)
-        } else if (::config.isInitialized) {
+        } else if (isConfigInitialized) {
             config.trafficMap.values.forEach { entities ->
                 for (ent in entities) {
                     if (ent.groupId == groupId) {
