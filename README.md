@@ -46,6 +46,13 @@ NekoPro 是一个独立维护、面向 Android 的个人代理客户端开源派
 - **连接与测速诊断**：失败时显示 DNS、TLS 握手、超时或测速服务不可用等原因。可预览并复制脱敏摘要，摘要只包含版本、测试类型和错误类别。
 - **构建与升级**：构建会刷新过期的地理规则库，发布前核对 APK 版本和标签。模拟器回归覆盖旧版配置保留、VPN 启动、HTTPS 连通性、下载测速和手动剪贴板导入。
 
+### v1.5.2-rc2 测试版
+
+- **VLESS 兼容性修复（#17）**：支持 VLESS Encryption（`encryption=mlkem768x25519plus…`，TCP / XHTTP 传输，经内置 Mihomo 桥接），链接与 Clash YAML 导入导出保留该字段；兼容 `insecure=1`；规范化 `client-fingerprint`（兼容 `none`/`chrome120`/`firefox120`/`safari16`，未知指纹回退标准 TLS）；按传输类型强制 WS/HTTPUpgrade 用 `http/1.1`、gRPC/H2 用 `h2` ALPN；WS 链接带 `ed` 时默认补全 `Sec-WebSocket-Protocol`；链接默认 XUDP；修复 `h2-opts`/`http-opts` 列表分隔符与 `xhttp_extra` `noGRPCHeader`。
+- **Mieru 兼容性修复（#17）**：支持上游/Mihomo 的 `mierus://`（含多端口绑定）导入与导出，无账密 base64 `mieru://` 链接明确拒绝；修复 `traffic-pattern` 中的 `+` 号解码；UDP 节点禁用 TCP Ping；导入时规范化枚举并校验账密与 MTU。
+- **Snell 连接稳定性**：取消硬编码 `reuse = true`，改为可配置且默认关闭（支持 YAML、`snell://` 链接与节点编辑页开关），修复复用池超时引发的 `unexpected EOF` 与 `zero chunk has trailing data`。
+- **稳定性、DNS 与日志脱敏**：跳过同节点重复的 `SelectorOnly` VPN 重载；死节点 IP 探测增加 5 分钟冷却与 `connection refused` 快速中止；私有网段 PTR 本地返回 `NXDOMAIN`、FakeIP 下 `HTTPS`/`SVCB` 返回 `NOERROR`；精简绕过应用列表日志并修复脱敏器遗漏 `.sb`/`.is` 及误伤包名的问题。
+
 ### v1.5.2-rc1 测试版
 
 - 更新至 sing-box 1.14.8，合入 DNS 连接复用和网络恢复的修复，保留 Android VPN 和组级 DNS 补丁。
@@ -53,10 +60,6 @@ NekoPro 是一个独立维护、面向 Android 的个人代理客户端开源派
 - 单节点测速可显示下载和上传期间的 HTTP 响应延迟。测试完成后点「网络质量」查看。
 - 仪表板可挑选活动连接，将目标域名或 IP 和端口带入规则编辑器，保存前可以修改。
 - JSON 编辑器保存前检查语法并指出行列。引用本 JSON 未声明的出站时，先提示检查。
-- 支持 VLESS Encryption（`encryption=mlkem768x25519plus…`，TCP / XHTTP 传输，经内置 Mihomo 桥接），链接与 Clash YAML 导入、导出保留该字段；其他传输会明确报错，不再静默丢弃加密参数。VLESS 链接兼容 `insecure=1`、`ed` 自动补全 `Sec-WebSocket-Protocol`、默认 XUDP，规范化 `client-fingerprint`（兼容 `none`/`chrome120` 等），按传输类型自动修正 WS/gRPC/H2 的 ALPN。（#17）
-- Mieru 支持 `mierus://`（含多端口绑定）导入与导出、修复 `traffic-pattern` 中的 `+` 号解码，UDP 节点禁用 TCP Ping，导入时规范化枚举并校验账密与 MTU。（#17）
-- Snell 取消硬编码 `reuse = true`（改为可配置、默认关闭，避免长连接复用超时 `unexpected EOF` 与 `zero chunk has trailing data`）。
-- 优化 VPN 重载去重、死节点 IP 探测冷却与快速中止、私有网段 PTR 与 FakeIP 下 HTTPS/SVCB 本地 DNS 响应，以及日志脱敏（补齐 `.sb`/`.is` 等后缀、不误伤应用包名、精简绕过列表日志）。
 
 ## 主要改动
 
