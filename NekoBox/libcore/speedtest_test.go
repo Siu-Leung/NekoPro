@@ -119,12 +119,12 @@ func TestDeriveSpeedTestURLs(t *testing.T) {
 
 func TestExecuteSpeedTestModesAndOutboundDialer(t *testing.T) {
 	testCases := []struct {
-		name             string
-		mode             string
-		expectDiscovery  bool
-		expectDownload   bool
-		expectUpload     bool
-		expectSimple     bool
+		name            string
+		mode            string
+		expectDiscovery bool
+		expectDownload  bool
+		expectUpload    bool
+		expectSimple    bool
 	}{
 		{name: "download and upload", mode: SpeedTestModeDownloadUpload, expectDiscovery: true, expectDownload: true, expectUpload: true},
 		{name: "download only", mode: SpeedTestModeDownload, expectDiscovery: true, expectDownload: true},
@@ -367,3 +367,41 @@ func TestIsBenignTransferError(t *testing.T) {
 	}
 }
 
+func TestSimpleDownloadSamplesLatencyWhileTransferring(t *testing.T) {
+	headProbes := make(chan struct{}, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodHead {
+			select {
+			case headProbes <- struct{}{}:
+			default:
+			}
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "start")
+		w.(http.Flusher).Flush()
+		for probe := 0; probe < 2; probe++ {
+			select {
+			case <-headProbes:
+			case <-req.Context().Done():
+				return
+			}
+		}
+		_, _ = io.WriteString(w, "finish")
+	}))
+	defer server.Close()
+
+	config, err := newSpeedTestConfig(SpeedTestModeSimpleDownload, 5000, "", "", server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.measureLoadedLatency = true
+	outcome, err := executeSpeedTest(context.Background(), config, (&net.Dialer{}).DialContext, func(speedTestProgress) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome.downloadBytes != int64(len("startfinish")) || outcome.downloadLatencyMs <= 0 {
+		t.Fatalf("download bytes and latency under load were not reported: %+v", outcome)
+	}
+}

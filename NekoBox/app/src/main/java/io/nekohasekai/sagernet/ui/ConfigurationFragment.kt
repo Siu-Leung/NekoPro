@@ -1744,7 +1744,7 @@ class ConfigurationFragment @JvmOverloads constructor(
             .show()
 
         val runner = SpeedTestQueueRunner(
-            sessionFactory = ::AndroidSpeedTestSession,
+            sessionFactory = { AndroidSpeedTestSession(it, measureLoadedLatency = isSingle) },
             failureSnapshot = { profile, error ->
                 SpeedTestSnapshot(
                     profileId = profile.id,
@@ -1783,6 +1783,7 @@ class ConfigurationFragment @JvmOverloads constructor(
         workerJob = runOnDefaultDispatcher {
             val failures = mutableMapOf<Long, TestFailure>()
             var testFailure: TestFailure? = null
+            var singleResult: SpeedTestSnapshot? = null
             try {
                 val profiles = targetProfiles ?: if (targetProfile != null) listOf(targetProfile) else SagerDatabase.proxyDao.getByGroup(group.id)
                 if (profiles.isEmpty()) {
@@ -1797,6 +1798,7 @@ class ConfigurationFragment @JvmOverloads constructor(
                 }
                 runner.run(profiles) { index, total, sample ->
                     if (!DataStore.isTestTokenActive(testToken)) return@run
+                    if (isSingle && sample.done && !sample.cancelled) singleResult = sample
                     if (sample.done && !sample.cancelled && sample.error.isNotBlank()) {
                         failures[sample.profileId] = TestFailure.fromError(sample.error, speedTest = true)
                     }
@@ -1906,7 +1908,14 @@ class ConfigurationFragment @JvmOverloads constructor(
                     if (isAdded && DataStore.isTestTokenActive(testToken)) {
                         val counts = failures.values.groupingBy { it }.eachCount().toMutableMap()
                         testFailure?.let { counts[it] = counts.getOrDefault(it, 0) + 1 }
-                        if (counts.isNotEmpty()) showSpeedTestFailures(counts)
+                        if (counts.isNotEmpty()) {
+                            val phase = singleResult?.failureStage?.takeIf { it.isNotBlank() }
+                            showSpeedTestFailures(
+                                counts, targetProfile?.diagnosticProtocol(), phase?.let(::speedTestStageLabel),
+                            )
+                        } else if (singleResult?.let { it.downloadLatencyMs > 0 || it.uploadLatencyMs > 0 } == true) {
+                            showLoadedSpeedResult(requireNotNull(singleResult), targetProfile)
+                        }
                     }
                 }
                 DataStore.releaseTestToken(testToken)
@@ -2053,10 +2062,28 @@ class ConfigurationFragment @JvmOverloads constructor(
         else -> getString(R.string.speed_test_stage_pending)
     }
 
-    private fun showSpeedTestFailures(failures: Map<TestFailure, Int>) {
+    private fun showSpeedTestFailures(
+        failures: Map<TestFailure, Int>,
+        protocol: String?,
+        phase: String?,
+    ) {
         val label = failures.keys.singleOrNull()?.label ?: R.string.speed_test_stage_error
         snackbar(label).setAction(R.string.test_diagnostics) {
-            context?.showTestDiagnostics(R.string.speed_test_group, failures)
+            context?.showTestDiagnostics(R.string.speed_test_group, failures, protocol = protocol, phase = phase)
+        }.show()
+    }
+
+    private fun showLoadedSpeedResult(snapshot: SpeedTestSnapshot, profile: ProxyEntity?) {
+        snackbar(R.string.speed_test_stage_complete).setAction(R.string.speed_test_loaded_details) {
+            val ctx = context ?: return@setAction
+            val hideNow = DataStore.hideNodeAddress
+            val name = profile?.let { AddressRedactor.beanTitle(it.requireBean(), hideNow) }
+                ?: if (hideNow) AddressRedactor.scrub(snapshot.profileName) else snapshot.profileName
+            MaterialAlertDialogBuilder(ctx)
+                .setTitle(R.string.speed_test_loaded_details)
+                .setMessage(formatSpeedTestSnapshot(snapshot, name, hideNow))
+                .setPositiveButton(android.R.string.ok, null)
+                .show()
         }.show()
     }
 
@@ -2085,6 +2112,12 @@ class ConfigurationFragment @JvmOverloads constructor(
             )
             if (snapshot.latencyMs > 0) append('\n').append(
                 getString(R.string.speed_test_latency_format, snapshot.latencyMs)
+            )
+            if (snapshot.downloadLatencyMs > 0) append('\n').append(
+                getString(R.string.speed_test_download_latency, snapshot.downloadLatencyMs)
+            )
+            if (snapshot.uploadLatencyMs > 0) append('\n').append(
+                getString(R.string.speed_test_upload_latency, snapshot.uploadLatencyMs)
             )
             val server = listOf(snapshot.serverName, snapshot.serverCountry)
                 .filter { it.isNotBlank() }
@@ -3401,6 +3434,7 @@ class ConfigurationFragment @JvmOverloads constructor(
                                     if (reason == TestFailure.DNS) {
                                         { pf.openDohManagerFromMainMenu(proxyEntity.groupId) }
                                     } else null,
+                                    protocol = proxyEntity.diagnosticProtocol(),
                                 )
                             }
                         }

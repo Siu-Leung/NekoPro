@@ -16,12 +16,12 @@ NekoPro 是一个独立维护、面向 Android 的个人代理客户端开源派
 
 ## 主要特性
 
-- 基于上游 [`SagerNet/sing-box`](https://github.com/SagerNet/sing-box) `v1.14.6` 源码集成构建并维护本地适配补丁的核心网络栈（原生 Snell v4–v6 / 原生 AnyTLS / 原生 `uTLS v1.9.0-alpha.1` 与 REALITY 后量子 `X25519MLKEM768` / Typed DNS Schema / 乐观 DNS 缓存 / `quic-go v0.61`；本地补丁清单见 [`docs/VENDORED_PATCHES.md`](docs/VENDORED_PATCHES.md)）
+- 基于上游 [`SagerNet/sing-box`](https://github.com/SagerNet/sing-box) `v1.14.8` 源码集成构建并维护本地适配补丁的核心网络栈（原生 Snell v4–v6 / 原生 AnyTLS / 原生 `uTLS v1.9.0-alpha.1` 与 REALITY 后量子 `X25519MLKEM768` / Typed DNS Schema / 乐观 DNS 缓存 / `quic-go v0.61`；本地补丁清单见 [`docs/VENDORED_PATCHES.md`](docs/VENDORED_PATCHES.md)）
 - 基于上游 [`MetaCubeX/mihomo`](https://github.com/MetaCubeX/mihomo) `v1.19.34+`（同步至上游 `Alpha@5807ee08`）源码集成的协议桥接层（内置 `mieru v3.40.0`、XHTTP HTTP/2 接收窗口扩展与时钟初始化修复、Hysteria UDP 分片重组修复）
 - **MASQUE (CONNECT-IP over HTTP/3 / Cloudflare WARP)** 协议集成
 - **VLESS-XHTTP + REALITY** 完整支持（兼容 `splithttp`、`mode`、`extra` XMUX、自定义证书与 ECH）
 - **Mieru `v3.40.0` 协议内置原生出站**（无需外部 `mieru-plugin`）
-- **Snell 原生集成**（采用上游 `SagerNet/sing-box v1.14.6` 原生 `protocol/snell` 与最新 `SagerNet/sing-snell`，支持 v4/v5 兼容客户端与 v6）
+- **Snell 原生集成**（采用上游 `SagerNet/sing-box v1.14.8` 原生 `protocol/snell` 与最新 `SagerNet/sing-snell`，支持 v4/v5 兼容客户端与 v6）
 - **Juicity 协议原生集成**（升级 `sing-juicity v0.3.1`，支持拥塞控制算法配置）
 - **真·速度测试与五源 BGP/ASN 拓扑探测**（支持按下载/上传速度排序、一键重测失败节点与出入口 IP/服务商持久化展示）
 - **订阅配置文件管理、多格式私有 DoH 提取与候选 UA 智能回退链**
@@ -45,6 +45,14 @@ NekoPro 是一个独立维护、面向 Android 的个人代理客户端开源派
 - **导入**：保留手动剪贴板导入。只有点击「从剪贴板导入」时才读取。新增 Android 分享导入，可从其他 App 分享节点或订阅文本，确认后导入。
 - **连接与测速诊断**：失败时显示 DNS、TLS 握手、超时或测速服务不可用等原因。可预览并复制脱敏摘要，摘要只包含版本、测试类型和错误类别。
 - **构建与升级**：构建会刷新过期的地理规则库，发布前核对 APK 版本和标签。模拟器回归覆盖旧版配置保留、VPN 启动、HTTPS 连通性、下载测速和手动剪贴板导入。
+
+### v1.5.2-rc1 测试版
+
+- 更新至 sing-box 1.14.8，合入 DNS 连接复用和网络恢复的修复，保留 Android VPN 和组级 DNS 补丁。
+- Mieru 导入和导出保留 `traffic-pattern`，VLESS HTTP 传输可沿用链接或订阅中的 `method`。脱敏诊断可显示协议、传输类型和测速失败阶段。
+- 单节点测速可显示下载和上传期间的 HTTP 响应延迟。测试完成后点「网络质量」查看。
+- 仪表板可挑选活动连接，将目标域名或 IP 和端口带入规则编辑器，保存前可以修改。
+- JSON 编辑器保存前检查语法并指出行列。引用本 JSON 未声明的出站时，先提示检查。
 
 ## 主要改动
 

@@ -29,6 +29,7 @@ import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.databinding.LayoutWebviewBinding
 import io.nekohasekai.sagernet.ktx.Logs
 import io.nekohasekai.sagernet.security.ClashApiSecret
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -1138,6 +1139,43 @@ class WebviewFragment : ToolbarFragment(R.layout.layout_webview), Toolbar.OnMenu
         loadDashboardUrl(targetUrl, forceControllerReload = false)
     }
 
+    private fun openConnectionRulePicker() {
+        if (DataStore.hideNodeAddress) {
+            Toast.makeText(requireContext(), R.string.connection_rule_addresses_hidden, Toast.LENGTH_SHORT).show()
+            return
+        }
+        viewLifecycleOwner.lifecycleScope.launch {
+            val drafts = try {
+                withContext(Dispatchers.IO) { fetchConnectionRuleDrafts(ClashApiSecret.refresh()) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (isAdded) Toast.makeText(
+                    requireContext(), R.string.connection_rule_unavailable, Toast.LENGTH_SHORT,
+                ).show()
+                return@launch
+            }
+            if (!isAdded || DataStore.hideNodeAddress) return@launch
+            if (drafts.isEmpty()) {
+                Toast.makeText(requireContext(), R.string.connection_rule_empty, Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            val labels = drafts.map { "${it.displayName}:${it.port}" }.toTypedArray()
+            MaterialAlertDialogBuilder(requireContext())
+                .setTitle(R.string.connection_rule_select)
+                .setItems(labels) { _, selected ->
+                    val draft = drafts[selected]
+                    startActivity(Intent(requireContext(), RouteSettingsActivity::class.java).apply {
+                        putExtra(RouteSettingsActivity.EXTRA_TARGET_HOST, draft.domain)
+                        putExtra(RouteSettingsActivity.EXTRA_TARGET_IP, draft.ip)
+                        putExtra(RouteSettingsActivity.EXTRA_TARGET_PORT, draft.port)
+                    })
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+        }
+    }
+
     @SuppressLint("CheckResult")
     override fun onMenuItemClick(item: MenuItem): Boolean {
         when (item.itemId) {
@@ -1151,6 +1189,7 @@ class WebviewFragment : ToolbarFragment(R.layout.layout_webview), Toolbar.OnMenu
             R.id.action_use_yacd -> {
                 switchBuiltInPanel(DASHBOARD_PANEL_YACD, "Yacd")
             }
+            R.id.action_connection_rule_draft -> openConnectionRulePicker()
             R.id.action_copy_api_secret -> {
                 viewLifecycleOwnerLiveData.value?.lifecycleScope?.launch {
                     val secret = withContext(Dispatchers.IO) {

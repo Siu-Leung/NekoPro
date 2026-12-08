@@ -146,6 +146,7 @@ wait_for_view text-prefix '↓ ' >/dev/null
 grep -Fq 'SOCKS CONNECT neko-smoke.test:18443' "$smoke_dir/fixture.log"
 grep -Fq '"GET /check HTTP/1.1" 204' "$smoke_dir/fixture.log"
 grep -Fq 'served test download' "$smoke_dir/fixture.log"
+grep -Fq '"HEAD /download HTTP/1.1" 200' "$smoke_dir/fixture.log"
 printf 'The upgraded app reached the named HTTPS fixture through SOCKS and recorded a download rate.\n'
 
 profile_count() {

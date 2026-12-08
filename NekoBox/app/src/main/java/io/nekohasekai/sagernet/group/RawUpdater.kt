@@ -873,6 +873,7 @@ object RawUpdater : GroupUpdater() {
                                 (proxy["http-opts"] as? Map<*, *>)?.also { http ->
                                     for ((hk, hv) in http) {
                                         when (hk?.toString()) {
+                                            "method" -> bean.httpMethod = hv?.toString()
                                             "path" -> bean.path = (hv as? List<*>)?.mapNotNull { it?.toString() }?.joinToString("\n")
                                                 ?: hv?.toString()
 
@@ -945,6 +946,7 @@ object RawUpdater : GroupUpdater() {
                                         "mtu" -> bean.mtu = rawVal.toString().toIntOrNull() ?: 1400
                                         "multiplexing" -> bean.multiplexing = rawVal.toString().trim().uppercase()
                                         "handshake-mode" -> bean.handshakeMode = rawVal.toString().trim().uppercase()
+                                        "traffic-pattern" -> bean.trafficPattern = rawVal.toString().trim()
                                     }
                                 }
                                 if (bean.serverAddress.isNullOrBlank()) return@runCatching

@@ -48,6 +48,7 @@ fun buildSingBoxOutboundMieruBean(bean: MieruBean): SingBoxOptions.Outbound_Mier
         password = bean.password ?: ""
         bean.multiplexing?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }?.let { multiplexing = it }
         bean.handshakeMode?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }?.let { handshake_mode = it }
+        traffic_pattern = bean.trafficPattern?.trim()?.takeIf { it.isNotEmpty() }
     }
 }
 
@@ -78,6 +79,9 @@ fun MieruBean.toUri(): String {
     }
     handshakeMode?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }?.let {
         builder.addQueryParameter("handshake-mode", it)
+    }
+    trafficPattern?.trim()?.takeIf { it.isNotEmpty() }?.let {
+        builder.addQueryParameter("traffic-pattern", it)
     }
     return builder.toLink("mieru")
 }
@@ -139,5 +143,7 @@ fun parseMieru(url: String): MieruBean {
         multiplexing = link.queryParameter("multiplexing")?.trim()?.uppercase() ?: ""
         handshakeMode = (link.queryParameter("handshake-mode") ?: link.queryParameter("handshakeMode"))
             ?.trim()?.uppercase() ?: ""
+        trafficPattern = (link.queryParameter("traffic-pattern") ?: link.queryParameter("traffic_pattern"))
+            ?.trim().orEmpty()
     }
 }

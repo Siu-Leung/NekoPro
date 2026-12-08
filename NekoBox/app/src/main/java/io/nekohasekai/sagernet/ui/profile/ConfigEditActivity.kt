@@ -23,14 +23,14 @@ import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.databinding.LayoutEditConfigBinding
 import io.nekohasekai.sagernet.ktx.getColorAttr
 import io.nekohasekai.sagernet.ktx.getColour
-import io.nekohasekai.sagernet.ktx.readableMessage
-import io.nekohasekai.sagernet.ktx.toStringPretty
 import io.nekohasekai.sagernet.ui.ThemedActivity
 import io.nekohasekai.sagernet.widget.ListListener
 import moe.matsuri.nb4a.ui.ExtendedKeyboard
-import org.json.JSONObject
+import com.google.gson.GsonBuilder
 
 class ConfigEditActivity : ThemedActivity() {
+
+    private val configFormatter = GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create()
 
     var dirty = false
     var key = Key.SERVER_CONFIG
@@ -141,29 +141,55 @@ class ConfigEditActivity : ThemedActivity() {
         ViewCompat.setOnApplyWindowInsetsListener(binding.root, ListListener)
     }
 
-    fun formatText(): String? {
-        try {
-            val txt = binding.editor.text.toString()
-            if (txt.isBlank()) {
-                return ""
-            }
-            return JSONObject(txt).toStringPretty()
-        } catch (e: Exception) {
-            MaterialAlertDialogBuilder(this).setTitle(R.string.error_title)
-                .setMessage(e.readableMessage).show()
+    private fun showSyntaxError(error: ConfigSyntaxError) {
+        MaterialAlertDialogBuilder(this).setTitle(R.string.error_title)
+            .setMessage(getString(R.string.config_json_error_at, error.line, error.column))
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
+    }
+
+    private fun formatText(): String? {
+        val raw = binding.editor.text.toString()
+        if (raw.isBlank()) return ""
+        val validation = ConfigJsonValidation.parse(raw)
+        validation.syntaxError?.let {
+            showSyntaxError(it)
             return null
         }
+        return configFormatter.toJson(validation.config)
     }
 
     fun saveAndExit() {
-        formatText()?.let {
-            if (useConfigStore) {
-                DataStore.configurationStore.putString(key, it)
-            } else {
-                DataStore.profileCacheStore.putString(key, it)
-            }
-            finish()
+        val raw = binding.editor.text.toString()
+        if (raw.isBlank()) {
+            saveConfig("")
+            return
         }
+        val validation = ConfigJsonValidation.parse(raw)
+        validation.syntaxError?.let {
+            showSyntaxError(it)
+            return
+        }
+        val formatted = configFormatter.toJson(validation.config)
+        val referencePath = validation.config?.let(::firstUnknownOutbound)
+        if (referencePath == null) {
+            saveConfig(formatted)
+        } else {
+            MaterialAlertDialogBuilder(this).setTitle(R.string.config_json_reference_title)
+                .setMessage(getString(R.string.config_json_reference_warning, referencePath))
+                .setPositiveButton(R.string.config_json_save_anyway) { _, _ -> saveConfig(formatted) }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+        }
+    }
+
+    private fun saveConfig(formatted: String) {
+        if (useConfigStore) {
+            DataStore.configurationStore.putString(key, formatted)
+        } else {
+            DataStore.profileCacheStore.putString(key, formatted)
+        }
+        finish()
     }
 
     override fun onBackPressed() {

@@ -15,6 +15,7 @@ abstract class StandardV2RayBean : AbstractBean() {
     @JvmField var type: String? = null
     @JvmField var host: String? = null
     @JvmField var path: String? = null
+    @JvmField var httpMethod: String? = null
     // xhttp 专用: mode = auto / packet-up / stream-up / stream-one
     @JvmField var xhttpMode: String? = null
     @JvmField var xhttpExtra: String? = null
@@ -55,6 +56,7 @@ abstract class StandardV2RayBean : AbstractBean() {
         if (type == "splithttp") type = "xhttp"
         if (JavaUtil.isNullOrBlank(host)) host = ""
         if (JavaUtil.isNullOrBlank(path)) path = ""
+        if (httpMethod == null) httpMethod = ""
         if (JavaUtil.isNullOrBlank(security)) {
             security = if (this is TrojanBean) "tls" else "none"
         }
@@ -79,7 +81,7 @@ abstract class StandardV2RayBean : AbstractBean() {
     }
 
     override fun serialize(output: ByteBufferOutput) {
-        output.writeInt(7)
+        output.writeInt(8)
         super.serialize(output)
         output.writeString(uuid)
         output.writeString(encryption)
@@ -123,6 +125,7 @@ abstract class StandardV2RayBean : AbstractBean() {
         output.writeInt(muxConcurrency!!)
         output.writeString(xhttpMode)
         output.writeString(xhttpExtra)
+        output.writeString(httpMethod)
     }
 
     override fun deserialize(input: ByteBufferInput) {
@@ -207,6 +210,7 @@ abstract class StandardV2RayBean : AbstractBean() {
             xhttpExtra = input.readString()
             if (JavaUtil.isNullOrBlank(xhttpExtra)) xhttpExtra = ""
         }
+        if (version >= 8) httpMethod = input.readString()
     }
 
     open fun applyFeatureSettings(other: StandardV2RayBean) {

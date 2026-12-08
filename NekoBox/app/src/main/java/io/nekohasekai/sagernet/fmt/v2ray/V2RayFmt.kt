@@ -95,6 +95,7 @@ fun parseV2Ray(link: String): StandardV2RayBean {
 //                }
 //            }
             "http" -> {
+                bean.httpMethod = url.queryParameter("method")
                 url.queryParameter("path")?.let {
                     bean.path = it
                 }
@@ -190,6 +191,7 @@ fun StandardV2RayBean.parseDuckSoft(url: HttpUrl) {
 
     when (type) {
         "http" -> {
+            httpMethod = url.queryParameter("method")
             url.queryParameter("host")?.let {
                 host = it
             }
@@ -483,9 +485,14 @@ fun StandardV2RayBean.toUriVMessVLESSTrojan(isTrojan: Boolean): String {
                         builder.addQueryParameter("eh", earlyDataHeaderName!!)
                     }
                 }
-            } else if (normalizedType == "http" && !isTLS()) {
-                builder.setQueryParameter("type", "tcp")
-                builder.addQueryParameter("headerType", "http")
+            } else if (normalizedType == "http") {
+                httpMethod?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                    builder.addQueryParameter("method", it)
+                }
+                if (!isTLS()) {
+                    builder.setQueryParameter("type", "tcp")
+                    builder.addQueryParameter("headerType", "http")
+                }
             }
         }
 
@@ -592,7 +599,8 @@ fun buildSingBoxOutboundStreamSettings(bean: StandardV2RayBean): V2RayTransportO
         "http" -> {
             return V2RayTransportOptions_HTTPOptions().apply {
                 type = "http"
-                if (!bean.isTLS()) method = "GET" // v2ray tcp header
+                method = bean.httpMethod?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: if (!bean.isTLS()) "GET" else null // v2ray tcp header
                 if (bean.host!!.isNotBlank()) {
                     host = bean.host!!.split(",")
                 }
