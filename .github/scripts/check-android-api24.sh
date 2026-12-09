@@ -2,8 +2,10 @@
 set -euo pipefail
 
 # Empirical Android 7.0 (API 24, inside API 21-25) runtime gate on the signed release APK.
-# Exercises all API 21 atomic file paths (`SubscriptionConfigStore`, `InstallSecretStore`, `ca.pem`),
-# Clash subscription import, Selector fast-switching (`A -> B -> A`), VPN startup, and SOCKS HTTPS traffic.
+# Exercises API 21 atomic file paths (`SubscriptionConfigStore`, `InstallSecretStore`, `ca.pem`),
+# File <-> Room lockstep subscription import, Selector UI fast-switch (`A -> B`) + Clash Dashboard
+# API switch (`B -> A`), notification/DataStore reconciliation, distinct SOCKS wire egress, and
+# `A12` per-profile traffic settlement.
 serial=emulator-5554
 adb_cmd=(adb -s "$serial")
 [[ $("${adb_cmd[@]}" shell getprop ro.kernel.qemu | tr -d '\r') == 1 ]]
@@ -20,9 +22,15 @@ activity=$pkg/io.nekohasekai.sagernet.ui.MainActivity
 
 export ADB_SERIAL=$serial
 
+# Ensure enough vertical viewport height (480dp x 853dp) so both selector cards, status bar, and FAB
+# stay simultaneously visible without scrolling on the default 320x640 AVD skin.
+"${adb_cmd[@]}" shell wm size 720x1280
+"${adb_cmd[@]}" shell wm density 240
+
 smoke_dir=$(mktemp -d)
 fixture_pid=
 cleanup() {
+  "${adb_cmd[@]}" forward --remove-all >/dev/null 2>&1 || true
   if [[ -n "$fixture_pid" ]]; then
     kill "$fixture_pid" 2>/dev/null || true
     cat "$smoke_dir/fixture.log" || true
@@ -61,7 +69,7 @@ else:
 
 wait_for_view() {
   local attr=$1 value=$2 xml result
-  for ((attempt=0; attempt<18; attempt++)); do
+  for ((attempt=0; attempt<20; attempt++)); do
     if xml=$(ui_dump) && result=$(find_view_coords "$attr" "$value" "$xml"); then
       printf '%s\n' "$result"
       return 0
@@ -83,6 +91,59 @@ tap_view() {
   "${adb_cmd[@]}" shell input tap "$x" "$y"
 }
 
+wait_for_clash_selector() {
+  local expected_now=$1 secret=$2
+  python3 - "$expected_now" "$secret" <<'PYTHON'
+import json
+import sys
+import time
+import urllib.request
+
+expected, secret = sys.argv[1], sys.argv[2]
+deadline = time.time() + 12.0
+last_payload = None
+while time.time() < deadline:
+    try:
+        req = urllib.request.Request(
+            "http://127.0.0.1:19090/proxies/proxy",
+            headers={"Authorization": f"Bearer {secret}"},
+        )
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
+            last_payload = json.loads(resp.read().decode("utf-8"))
+            if last_payload.get("now") == expected:
+                sys.exit(0)
+    except Exception as exc:
+        last_payload = str(exc)
+    time.sleep(0.4)
+raise SystemExit(f"Clash API /proxies/proxy did not reach now={expected!r}; last={last_payload!r}")
+PYTHON
+}
+
+wait_for_notification_title() {
+  local expected_title=$1 dump
+  for ((attempt=0; attempt<12; attempt++)); do
+    dump=$("${adb_cmd[@]}" shell dumpsys notification --noredact 2>/dev/null | tr -d '\r' || true)
+    if [[ -z "$dump" || "$dump" == *"Unknown"* ]]; then
+      dump=$("${adb_cmd[@]}" shell dumpsys notification 2>/dev/null | tr -d '\r' || true)
+    fi
+    if python3 -c '
+import sys
+pkg, expected = sys.argv[1], sys.argv[2]
+text = sys.stdin.read()
+for block in text.split("NotificationRecord(")[1:]:
+    if f"pkg={pkg}" in block and expected in block:
+        sys.exit(0)
+sys.exit(1)
+' "$pkg" "$expected_title" <<< "$dump"; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "Foreground notification on API 24 did not display title=${expected_title}" >&2
+  grep -A 25 "pkg=$pkg" <<< "${dump:-}" >&2 || true
+  return 1
+}
+
 # 1. Install signed APK on Android 7.0 (API 24) and let initial DB/directories initialize.
 "${adb_cmd[@]}" install -r -g "$new_apk"
 package_info=$("${adb_cmd[@]}" shell dumpsys package "$pkg" | tr -d '\r')
@@ -93,7 +154,7 @@ fi
 "${adb_cmd[@]}" shell am start -W -n "$activity"
 wait_for_view resource-id "$pkg:id/fab" >/dev/null
 
-# 2. Seed Clash API = enabled (forces InstallSecretStore atomic write on VPN start), test URLs, and fixture CA.
+# 2. Seed Clash API = enabled (forces InstallSecretStore atomic write on VPN start), traffic stats, test URLs, and fixture CA.
 "${adb_cmd[@]}" shell am force-stop "$pkg"
 "${adb_cmd[@]}" root
 "${adb_cmd[@]}" wait-for-device
@@ -118,6 +179,7 @@ with sqlite3.connect(sys.argv[1]) as db:
         "INSERT OR REPLACE INTO KeyValuePair (key, valueType, value) VALUES (?, ?, ?)",
         [
             ("enableClashAPI", 1, b"\x01"),
+            ("profileTrafficStatistics", 1, b"\x01"),
             ("connectionTestURL", 5, b"https://neko-smoke.test:18443/check"),
             ("speedInterval", 5, b"0"),
             ("speedTestMode", 5, b"simple_download"),
@@ -143,7 +205,7 @@ openssl req -x509 -newkey rsa:2048 -noenc -days 1 -subj '/CN=neko-smoke.test' \
   restorecon '$db_path' '$ca_path' 2>/dev/null || true
   rm -f /data/local/tmp/neko-api24-config.db /data/local/tmp/neko-api24-ca.pem"
 
-# 3. Start local HTTPS + SOCKS5 + /sub.yaml fixture on host.
+# 3. Start local HTTPS + dual SOCKS5 (18080 for Node-A, 18081 for Node-B) + /sub.yaml fixture on host.
 python3 .github/scripts/android-smoke-fixture.py "$smoke_dir/cert.pem" "$smoke_dir/key.pem" > "$smoke_dir/fixture.log" 2>&1 &
 fixture_pid=$!
 for ((attempt=0; attempt<20; attempt++)); do
@@ -155,7 +217,8 @@ grep -Fq 'fixture ready' "$smoke_dir/fixture.log"
 
 "${adb_cmd[@]}" shell "appops set '$pkg' ACTIVATE_VPN allow 2>/dev/null || cmd appops set '$pkg' ACTIVATE_VPN allow 2>/dev/null || true"
 
-# 4. Import HTTPS Clash YAML subscription on API 24 -> exercises SubscriptionConfigStore (atomicReplaceFile / Os.rename).
+# 4. Import HTTPS Clash YAML subscription on API 24 -> exercises SubscriptionConfigStore (atomicReplaceFile / Os.rename)
+# and SubscriptionCommitCoordinator File <-> Room lockstep commit.
 "${adb_cmd[@]}" shell am start -W -n "$activity" -a android.intent.action.VIEW \
   -d 'clash://install-config?url=https%3A%2F%2F10.0.2.2%3A18443%2Fsub.yaml&name=API24Sub'
 wait_for_view text 'Import subscription' >/dev/null
@@ -164,53 +227,113 @@ tap_view resource-id android:id/button1
 sub_written=false
 for ((attempt=0; attempt<25; attempt++)); do
   if grep -Fq 'served test subscription' "$smoke_dir/fixture.log" &&
-     "${adb_cmd[@]}" shell "ls '$data_dir/no_backup/subscription_configs'/group_*.conf '$data_dir/no_backup/subscription_configs'/group_*.meta >/dev/null 2>&1"; then
-    sub_written=true
-    break
+     "${adb_cmd[@]}" shell "ls '$data_dir/no_backup/subscription_configs'/group_*.conf '$data_dir/no_backup/subscription_configs'/group_*.meta.json >/dev/null 2>&1"; then
+    "${adb_cmd[@]}" pull "$sager_db_path" "$smoke_dir/sager_check.db" >/dev/null 2>&1 || true
+    "${adb_cmd[@]}" pull "${sager_db_path}-wal" "$smoke_dir/sager_check.db-wal" >/dev/null 2>&1 || true
+    "${adb_cmd[@]}" pull "${sager_db_path}-shm" "$smoke_dir/sager_check.db-shm" >/dev/null 2>&1 || true
+    if python3 -c '
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    sys.exit(0 if db.execute("SELECT count(*) FROM proxy_entities").fetchone()[0] == 2 else 1)
+' "$smoke_dir/sager_check.db" >/dev/null 2>&1; then
+      sub_written=true
+      break
+    fi
   fi
   sleep 1
 done
 if [[ "$sub_written" != "true" ]]; then
-  echo "SubscriptionConfigStore atomic file write failed or timed out on API 24." >&2
+  echo "SubscriptionConfigStore atomic file or Room commit failed/timed out on API 24." >&2
   "${adb_cmd[@]}" shell ls -la "$data_dir/no_backup" "$data_dir/no_backup/subscription_configs" >&2 || true
   "${adb_cmd[@]}" logcat -d -t 120 >&2 || true
   exit 1
 fi
-"${adb_cmd[@]}" shell "grep -Fq 'API24-Node-A' '$data_dir/no_backup/subscription_configs'/group_*.conf"
-printf 'Verified SubscriptionConfigStore Os.rename atomic snapshot write on Android 7.0 (API 24).\n'
 
-# 5. Enable Selector mode on API24Sub so A -> B -> A fast-switching runs on API 24.
+"${adb_cmd[@]}" shell "cat '$data_dir/no_backup/subscription_configs'/group_*.conf" > "$smoke_dir/sub.conf"
+"${adb_cmd[@]}" shell "cat '$data_dir/no_backup/subscription_configs'/group_*.meta.json" > "$smoke_dir/sub.meta"
+python3 - "$smoke_dir/sub.conf" "$smoke_dir/sub.meta" <<'PYTHON'
+import pathlib
+import sys
+
+conf = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+meta = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
+if "API24-Node-A" not in conf or "API24-Node-B" not in conf:
+    raise SystemExit(f"Unexpected subscription conf content: {conf!r}")
+if "revision=1" not in meta:
+    raise SystemExit(f"Expected revision=1 in subscription meta: {meta!r}")
+PYTHON
+printf 'Verified SubscriptionConfigStore Os.rename atomic snapshot (revision=1) & Room lockstep on Android 7.0 (API 24).\n'
+
+# 5. Enable Selector mode on API24Sub and focus MainActivity on API24Sub / API24-Node-A.
 "${adb_cmd[@]}" shell am force-stop "$pkg"
+rm -f "$smoke_dir/sager_net.db" "$smoke_dir/sager_net.db-wal" "$smoke_dir/sager_net.db-shm"
+rm -f "$smoke_dir/configuration.db" "$smoke_dir/configuration.db-wal" "$smoke_dir/configuration.db-shm"
 "${adb_cmd[@]}" pull "$sager_db_path" "$smoke_dir/sager_net.db"
 "${adb_cmd[@]}" pull "${sager_db_path}-wal" "$smoke_dir/sager_net.db-wal" >/dev/null 2>&1 || true
 "${adb_cmd[@]}" pull "${sager_db_path}-shm" "$smoke_dir/sager_net.db-shm" >/dev/null 2>&1 || true
-python3 - "$smoke_dir/sager_net.db" <<'PYTHON'
+"${adb_cmd[@]}" pull "$db_path" "$smoke_dir/configuration.db"
+"${adb_cmd[@]}" pull "${db_path}-wal" "$smoke_dir/configuration.db-wal" >/dev/null 2>&1 || true
+"${adb_cmd[@]}" pull "${db_path}-shm" "$smoke_dir/configuration.db-shm" >/dev/null 2>&1 || true
+
+read -r group_id node_a_id node_b_id <<< "$(python3 - "$smoke_dir/sager_net.db" "$smoke_dir/configuration.db" <<'PYTHON'
 import sqlite3
+import struct
 import sys
 
-with sqlite3.connect(sys.argv[1]) as db:
+sager_path, config_path = sys.argv[1], sys.argv[2]
+with sqlite3.connect(sager_path) as db:
     db.execute("PRAGMA journal_mode=DELETE;")
-    updated = db.execute("UPDATE proxy_groups SET isSelector = 1 WHERE name = 'API24Sub'").rowcount
-    count = db.execute("SELECT count(*) FROM proxy_entities").fetchone()[0]
-    if updated != 1 or count != 2:
-        raise SystemExit(f"Unexpected DB state after API 24 subscription import: groups_updated={updated}, proxies={count}")
+    row = db.execute("SELECT id FROM proxy_groups WHERE name = 'API24Sub'").fetchone()
+    if not row:
+        raise SystemExit("API24Sub group missing in sager_net.db")
+    gid = row[0]
+    updated = db.execute("UPDATE proxy_groups SET isSelector = 1 WHERE id = ?", (gid,)).rowcount
+    proxies = db.execute(
+        "SELECT id, socksBean FROM proxy_entities WHERE groupId = ? ORDER BY userOrder ASC, id ASC",
+        (gid,),
+    ).fetchall()
+    if updated != 1 or len(proxies) != 2:
+        raise SystemExit(f"Unexpected DB state: updated={updated}, proxies={len(proxies)}")
+    (id_a, blob_a), (id_b, blob_b) = proxies
+    # Kryo UTF-8 sets bit 7 on the final ASCII char ('A' -> 0xC1, 'B' -> 0xC2).
+    if b"API24-Node-\xc1" not in bytes(blob_a) or b"API24-Node-\xc2" not in bytes(blob_b):
+        raise SystemExit("Proxy entity ordering did not match API24-Node-A / API24-Node-B")
+
+with sqlite3.connect(config_path) as cfg:
+    cfg.execute("PRAGMA journal_mode=DELETE;")
+    cfg.executemany(
+        "INSERT OR REPLACE INTO KeyValuePair (key, valueType, value) VALUES (?, 4, ?)",
+        [
+            ("profileGroup", struct.pack(">q", gid)),
+            ("profileId", struct.pack(">q", id_a)),
+        ],
+    )
+
+print(gid, id_a, id_b)
 PYTHON
+)"
+
 "${adb_cmd[@]}" push "$smoke_dir/sager_net.db" /data/local/tmp/neko-api24-sager.db
+"${adb_cmd[@]}" push "$smoke_dir/configuration.db" /data/local/tmp/neko-api24-config.db
 "${adb_cmd[@]}" shell "set -e
   uid_gid=\$(stat -c '%u:%g' '$sager_db_path' 2>/dev/null || ls -ln '$sager_db_path' | awk '{print \$3\":\"\$4}')
-  rm -f '${sager_db_path}-wal' '${sager_db_path}-shm'
+  rm -f '${sager_db_path}-wal' '${sager_db_path}-shm' '${db_path}-wal' '${db_path}-shm'
   cat /data/local/tmp/neko-api24-sager.db > '$sager_db_path'
-  chown \"\$uid_gid\" '$sager_db_path'
-  restorecon '$sager_db_path' 2>/dev/null || true
-  rm -f /data/local/tmp/neko-api24-sager.db"
+  cat /data/local/tmp/neko-api24-config.db > '$db_path'
+  chown \"\$uid_gid\" '$sager_db_path' '$db_path'
+  restorecon '$sager_db_path' '$db_path' 2>/dev/null || true
+  rm -f /data/local/tmp/neko-api24-sager.db /data/local/tmp/neko-api24-config.db"
 
-# 6. Connect VPN on API 24 -> exercises InstallSecretStore (atomicReplaceFile / Os.rename), selector A -> B -> A, and SOCKS HTTPS.
+# 6. Connect VPN on API 24 -> exercises InstallSecretStore (clash_api.secret via Os.rename),
+# UI fast-switch A -> B, Clash Dashboard API switch B -> A, notification/DataStore sync, and A12 traffic settlement.
 "${adb_cmd[@]}" shell am start -W -n "$activity"
+wait_for_view text 'API24-Node-A' >/dev/null
+wait_for_view text 'API24-Node-B' >/dev/null
 tap_view text 'API24-Node-A'
 tap_view resource-id "$pkg:id/fab"
 
 connected_ok=false
-for ((attempt=0; attempt<20; attempt++)); do
+for ((attempt=0; attempt<25; attempt++)); do
   if xml=$(ui_dump); then
     if find_view_coords text 'Connected, tap to check connection' "$xml" >/dev/null 2>&1; then
       connected_ok=true
@@ -231,20 +354,107 @@ if [[ "$connected_ok" != "true" ]]; then
   exit 1
 fi
 
-"${adb_cmd[@]}" shell "test -s '$data_dir/no_backup/clash_api_secret'"
-printf 'Verified InstallSecretStore Os.rename atomic secret creation on Android 7.0 (API 24).\n'
+"${adb_cmd[@]}" shell "test -s '$data_dir/no_backup/clash_api.secret'"
+clash_secret=$("${adb_cmd[@]}" shell "cat '$data_dir/no_backup/clash_api.secret'" | tr -d '\r\n ')
+test -n "$clash_secret"
+printf 'Verified InstallSecretStore Os.rename atomic secret creation (clash_api.secret) on Android 7.0 (API 24).\n'
 
-# Exercise Selector A -> B -> A fast-switch while connected, then run HTTPS check and download speed test.
+"${adb_cmd[@]}" forward tcp:19090 tcp:9090
+"${adb_cmd[@]}" forward tcp:17890 tcp:7890
+
+# 6a. Verify initial selector state is API24-Node-A and transfer 1 MiB through mixed-in -> TAG_PROXY -> Node-A (:18080).
+wait_for_clash_selector 'API24-Node-A' "$clash_secret"
+wait_for_notification_title 'API24-Node-A'
+curl --fail --silent --show-error --max-time 25 \
+  --socks5-hostname 127.0.0.1:17890 \
+  --cacert "$smoke_dir/cert.pem" \
+  https://neko-smoke.test:18443/download -o /dev/null
+grep -Fq 'SOCKS CONNECT neko-smoke.test:18443' "$smoke_dir/fixture.log"
+grep -Fq 'served test download' "$smoke_dir/fixture.log"
+
+# 6b. UI tap fast-switch API24-Node-A -> API24-Node-B (SelectorOnly):
+# settles Node-A's 1 MiB download, moves live outbound to Node-B (:18081), and updates notification.
 tap_view text 'API24-Node-B'
-sleep 1
-tap_view text 'API24-Node-A'
-sleep 1
+wait_for_clash_selector 'API24-Node-B' "$clash_secret"
+wait_for_notification_title 'API24-Node-B'
+curl --fail --silent --show-error --max-time 15 \
+  --socks5-hostname 127.0.0.1:17890 \
+  --cacert "$smoke_dir/cert.pem" \
+  https://neko-smoke.test:18443/check -o /dev/null
+grep -Fq 'SOCKS-B CONNECT neko-smoke.test:18443' "$smoke_dir/fixture.log"
+printf 'Verified UI SelectorOnly fast-switch A -> B updated Clash API, notification, and live SOCKS-B (:18081) egress.\n'
+
+# 6c. Clash Dashboard API switch API24-Node-B -> API24-Node-A (PUT /proxies/proxy -> selector_OnProxySelected):
+# reconciles live outbound back to Node-A (:18080), notification, and DataStore.selectedProxy.
+socks_a_before=$(grep -Fc 'SOCKS CONNECT neko-smoke.test:18443' "$smoke_dir/fixture.log")
+python3 - "$clash_secret" <<'PYTHON'
+import json
+import sys
+import urllib.request
+
+secret = sys.argv[1]
+body = json.dumps({"name": "API24-Node-A"}).encode("utf-8")
+req = urllib.request.Request(
+    "http://127.0.0.1:19090/proxies/proxy",
+    data=body,
+    method="PUT",
+    headers={
+        "Authorization": f"Bearer {secret}",
+        "Content-Type": "application/json",
+    },
+)
+with urllib.request.urlopen(req, timeout=5) as resp:
+    if resp.status not in (200, 204):
+        raise SystemExit(f"Unexpected PUT /proxies/proxy status: {resp.status}")
+PYTHON
+wait_for_clash_selector 'API24-Node-A' "$clash_secret"
+wait_for_notification_title 'API24-Node-A'
+
 tap_view text 'Connected, tap to check connection'
 wait_for_view text-prefix 'Success: HTTPS handshake took ' >/dev/null
-tap_view resource-id "$pkg:id/profile_speed_test"
-wait_for_view text-prefix '↓ ' >/dev/null
+socks_a_after=$(grep -Fc 'SOCKS CONNECT neko-smoke.test:18443' "$smoke_dir/fixture.log")
+if (( socks_a_after <= socks_a_before )); then
+  echo "Expected Node-A (:18080) SOCKS connection count to increment after Dashboard switch B -> A ($socks_a_before -> $socks_a_after)" >&2
+  exit 1
+fi
+printf 'Verified Clash Dashboard PUT /proxies/proxy B -> A reconciled notification and live SOCKS (:18080) egress.\n'
 
-grep -Fq 'SOCKS CONNECT neko-smoke.test:18443' "$smoke_dir/fixture.log"
-grep -Fq '"GET /check HTTP/1.1" 204' "$smoke_dir/fixture.log"
-grep -Fq 'served test download' "$smoke_dir/fixture.log"
-printf 'Signed %s passed full Android 7.0 (API 24) atomic file, subscription, selector A->B->A, VPN, and HTTPS smoke suite.\n' "$expected_version"
+# 6d. Disconnect VPN so TrafficLooper.stop() performs final settlement, then assert DataStore & A12 Room attribution.
+tap_view resource-id "$pkg:id/fab"
+wait_for_view content-desc 'Connect' >/dev/null
+sleep 1
+
+rm -f "$smoke_dir/sager_final.db" "$smoke_dir/sager_final.db-wal" "$smoke_dir/sager_final.db-shm"
+rm -f "$smoke_dir/config_final.db" "$smoke_dir/config_final.db-wal" "$smoke_dir/config_final.db-shm"
+"${adb_cmd[@]}" pull "$sager_db_path" "$smoke_dir/sager_final.db"
+"${adb_cmd[@]}" pull "${sager_db_path}-wal" "$smoke_dir/sager_final.db-wal" >/dev/null 2>&1 || true
+"${adb_cmd[@]}" pull "${sager_db_path}-shm" "$smoke_dir/sager_final.db-shm" >/dev/null 2>&1 || true
+"${adb_cmd[@]}" pull "$db_path" "$smoke_dir/config_final.db"
+"${adb_cmd[@]}" pull "${db_path}-wal" "$smoke_dir/config_final.db-wal" >/dev/null 2>&1 || true
+"${adb_cmd[@]}" pull "${db_path}-shm" "$smoke_dir/config_final.db-shm" >/dev/null 2>&1 || true
+
+python3 - "$smoke_dir/sager_final.db" "$smoke_dir/config_final.db" "$node_a_id" "$node_b_id" <<'PYTHON'
+import sqlite3
+import struct
+import sys
+
+sager_path, config_path, id_a, id_b = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+with sqlite3.connect(config_path) as cfg:
+    row = cfg.execute("SELECT value FROM KeyValuePair WHERE key = 'profileId'").fetchone()
+    if not row:
+        raise SystemExit("profileId missing in configuration.db")
+    selected_id = struct.unpack(">q", row[0])[0]
+    if selected_id != id_a:
+        raise SystemExit(f"Expected DataStore.selectedProxy={id_a} after Dashboard B->A switch, got {selected_id}")
+
+with sqlite3.connect(sager_path) as db:
+    tx_a, rx_a = db.execute("SELECT tx, rx FROM proxy_entities WHERE id = ?", (id_a,)).fetchone()
+    tx_b, rx_b = db.execute("SELECT tx, rx FROM proxy_entities WHERE id = ?", (id_b,)).fetchone()
+    if rx_a < 900_000:
+        raise SystemExit(f"Expected API24-Node-A rx >= 900000 (1 MiB download settled on A->B switch), got tx={tx_a}, rx={rx_a}")
+    if rx_b <= 0 or rx_b >= 65_536:
+        raise SystemExit(f"Expected API24-Node-B 0 < rx < 65536 (/check only, without stealing A's 1 MiB), got tx={tx_b}, rx={rx_b}")
+    print(f"Verified A12 traffic attribution in Room: Node-A tx={tx_a} rx={rx_a}, Node-B tx={tx_b} rx={rx_b}")
+PYTHON
+
+printf 'Signed %s passed full Android 7.0 (API 24) atomic file, subscription lockstep, UI+Dashboard selector reconciliation, A12 traffic settlement, and HTTPS smoke suite.\n' "$expected_version"

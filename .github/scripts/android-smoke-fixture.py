@@ -9,6 +9,7 @@ import threading
 
 HOST = b"neko-smoke.test"
 SOCKS_PORT = 18080
+SOCKS_PORT_B = 18081
 HTTPS_PORT = 18443
 
 
@@ -41,8 +42,8 @@ class HealthHandler(http.server.BaseHTTPRequestHandler):
         elif self.path == "/sub.yaml":
             sub = (
                 "proxies:\n"
-                "  - { name: API24-Node-A, type: socks5, server: 10.0.2.2, port: 18080 }\n"
-                "  - { name: API24-Node-B, type: socks5, server: 10.0.2.2, port: 18080 }\n"
+                f"  - {{ name: API24-Node-A, type: socks5, server: 10.0.2.2, port: {SOCKS_PORT} }}\n"
+                f"  - {{ name: API24-Node-B, type: socks5, server: 10.0.2.2, port: {SOCKS_PORT_B} }}\n"
             ).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/yaml; charset=utf-8")
@@ -57,6 +58,7 @@ class HealthHandler(http.server.BaseHTTPRequestHandler):
 class SocksHandler(socketserver.StreamRequestHandler):
     # Use a non-buffered reader because the relay takes over the underlying socket.
     rbufsize = 0
+    label = "SOCKS"
 
     def handle(self):
         self.connection.settimeout(15)
@@ -77,7 +79,7 @@ class SocksHandler(socketserver.StreamRequestHandler):
         if (host, port) != (HOST, HTTPS_PORT):
             self.wfile.write(b"\x05\x02\x00\x01" + bytes(6))
             return
-        print(f"SOCKS CONNECT {host.decode()}:{port}", flush=True)
+        print(f"{self.label} CONNECT {host.decode()}:{port}", flush=True)
         with socket.create_connection(("127.0.0.1", HTTPS_PORT), timeout=15) as upstream:
             self.wfile.write(b"\x05\x00\x00\x01" + bytes(6))
             peers = {self.connection: upstream, upstream: self.connection}
@@ -93,6 +95,10 @@ class SocksHandler(socketserver.StreamRequestHandler):
                         peers[reader].sendall(data)
 
 
+class SocksHandlerB(SocksHandler):
+    label = "SOCKS-B"
+
+
 class SocksServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -104,9 +110,11 @@ def main(cert, key):
     with http.server.ThreadingHTTPServer(("127.0.0.1", HTTPS_PORT), HealthHandler) as https:
         https.socket = tls.wrap_socket(https.socket, server_side=True)
         threading.Thread(target=https.serve_forever, daemon=True).start()
-        with SocksServer(("127.0.0.1", SOCKS_PORT), SocksHandler) as socks:
-            print("fixture ready", flush=True)
-            socks.serve_forever()
+        with SocksServer(("127.0.0.1", SOCKS_PORT_B), SocksHandlerB) as socks_b:
+            threading.Thread(target=socks_b.serve_forever, daemon=True).start()
+            with SocksServer(("127.0.0.1", SOCKS_PORT), SocksHandler) as socks:
+                print("fixture ready", flush=True)
+                socks.serve_forever()
 
 
 if __name__ == "__main__":
