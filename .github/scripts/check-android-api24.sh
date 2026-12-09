@@ -227,8 +227,7 @@ grep -Fq 'fixture ready' "$smoke_dir/fixture.log"
 
 # 4. Import HTTPS Clash YAML subscription on API 24 -> exercises SubscriptionConfigStore (atomicReplaceFile / Os.rename)
 # and SubscriptionCommitCoordinator File <-> Room lockstep commit.
-"${adb_cmd[@]}" shell am start -W -n "$activity" -a android.intent.action.VIEW \
-  -d 'clash://install-config?url=https%3A%2F%2F10.0.2.2%3A18443%2Fsub.yaml&name=API24Sub'
+"${adb_cmd[@]}" shell "am start -W -n '$activity' -a android.intent.action.VIEW -d 'clash://install-config?url=https%3A%2F%2F10.0.2.2%3A18443%2Fsub.yaml&name=API24Sub'"
 wait_for_view text 'Import subscription' >/dev/null
 tap_view resource-id android:id/button1
 
@@ -283,7 +282,7 @@ rm -f "$smoke_dir/configuration.db" "$smoke_dir/configuration.db-wal" "$smoke_di
 "${adb_cmd[@]}" pull "${db_path}-wal" "$smoke_dir/configuration.db-wal" >/dev/null 2>&1 || true
 "${adb_cmd[@]}" pull "${db_path}-shm" "$smoke_dir/configuration.db-shm" >/dev/null 2>&1 || true
 
-read -r group_id node_a_id node_b_id <<< "$(python3 - "$smoke_dir/sager_net.db" "$smoke_dir/configuration.db" <<'PYTHON'
+db_ids=$(python3 - "$smoke_dir/sager_net.db" "$smoke_dir/configuration.db" <<'PYTHON'
 import sqlite3
 import struct
 import sys
@@ -319,7 +318,8 @@ with sqlite3.connect(config_path) as cfg:
 
 print(gid, id_a, id_b)
 PYTHON
-)"
+)
+read -r group_id node_a_id node_b_id <<< "$db_ids"
 
 "${adb_cmd[@]}" push "$smoke_dir/sager_net.db" /data/local/tmp/neko-api24-sager.db
 "${adb_cmd[@]}" push "$smoke_dir/configuration.db" /data/local/tmp/neko-api24-config.db
