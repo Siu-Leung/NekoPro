@@ -3,8 +3,25 @@ package io.nekohasekai.sagernet.fmt.naive
 import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.fmt.LOCALHOST
 import io.nekohasekai.sagernet.ktx.*
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
+import java.net.URLDecoder
+
+private fun HttpUrl.rawQueryParameterPreservingPlus(name: String): String? {
+    val rawQuery = encodedQuery ?: return null
+    for (part in rawQuery.split('&')) {
+        if (part.isEmpty()) continue
+        val eq = part.indexOf('=')
+        val rawKey = if (eq >= 0) part.substring(0, eq) else part
+        if (URLDecoder.decode(rawKey.replace("+", "%2B"), "UTF-8") == name) {
+            if (eq < 0) return ""
+            val rawValue = part.substring(eq + 1)
+            return URLDecoder.decode(rawValue.replace("+", "%2B"), "UTF-8")
+        }
+    }
+    return null
+}
 
 fun parseNaive(link: String): NaiveBean {
     val trimmed = link.trim()
@@ -20,7 +37,7 @@ fun parseNaive(link: String): NaiveBean {
         password = url.password
         sni = url.queryParameter("sni")
         certificates = url.queryParameter("cert")
-        extraHeaders = url.queryParameter("extra-headers")?.replace("\r\n", "\n")
+        extraHeaders = url.rawQueryParameterPreservingPlus("extra-headers")?.replace("\r\n", "\n")
         insecureConcurrency = url.queryParameter("insecure-concurrency")?.toIntOrNull()
         name = url.fragment
         initializeDefaultValues()

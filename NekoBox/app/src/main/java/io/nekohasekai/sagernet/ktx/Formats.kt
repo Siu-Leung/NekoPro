@@ -174,8 +174,23 @@ internal fun isIgnoredSubscriptionMetadataLine(rawLine: String): Boolean {
 }
 
 internal fun hasExplicitProxyPortOrCredentials(rawUri: String): Boolean {
-    val parsed = runCatching { java.net.URI(rawUri.trim()) }.getOrNull() ?: return false
-    return parsed.port in 1..65535 || !parsed.rawUserInfo.isNullOrBlank()
+    val trimmed = rawUri.trim()
+    val schemeEnd = trimmed.indexOf("://")
+    if (schemeEnd <= 0) return false
+    val authority = trimmed.substring(schemeEnd + 3)
+        .substringBefore('#')
+        .substringBefore('?')
+        .substringBefore('/')
+    if (authority.isEmpty()) return false
+    val atIdx = authority.lastIndexOf('@')
+    if (atIdx > 0) return true
+    val hostPort = if (atIdx >= 0) authority.substring(atIdx + 1) else authority
+    val portPart = if (hostPort.startsWith("[")) {
+        hostPort.substringAfter(']', "").removePrefix(":")
+    } else {
+        hostPort.substringAfter(':', "")
+    }
+    return portPart.isNotEmpty()
 }
 
 internal fun isRecognizedSubscriptionProxyUri(candidate: String): Boolean {

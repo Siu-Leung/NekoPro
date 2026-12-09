@@ -60,10 +60,10 @@ class Batch4ProtocolAndChainRegressionTest {
         // IPv6 host on default port 443
         val ipv6Built = linkBuilder()
             .username("uuid-14514")
-            .host("2001:db8::14514")
+            .host("2001:db8::4514")
             .port(443)
             .toLink("vless")
-        assertEquals("vless://uuid-14514@[2001:db8::14514]:443/", ipv6Built)
+        assertEquals("vless://uuid-14514@[2001:db8::4514]:443/", ipv6Built)
 
         // appendDefaultPort = false omits :443
         val noDefaultPort = linkBuilder()

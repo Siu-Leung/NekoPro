@@ -209,6 +209,9 @@ fun StandardV2RayBean.parseDuckSoft(url: HttpUrl) {
         }
     } else {
         uuid = url.username
+        require(!uuid.isNullOrBlank()) {
+            "Missing user ID in V2Ray/VLESS link"
+        }
     }
 
     // not ducksoft fmt path
