@@ -44,7 +44,15 @@ data class SubscriptionSnapshotToken(
  * inside Android's `noBackupFilesDir` so private DoH tokens and node credentials are never
  * exported to cloud backups while remaining inspectable and editable by the user.
  */
-class SubscriptionConfigFileStore(private val baseDirectory: File) {
+class SubscriptionConfigFileStore internal constructor(
+    private val baseDirectory: File,
+    private val writer: (File, ByteArray) -> Unit,
+) {
+
+    constructor(baseDirectory: File) : this(
+        baseDirectory = baseDirectory,
+        writer = { target, bytes -> atomicReplaceFile(target = target, bytes = bytes, ownerOnly = true) },
+    )
 
     /**
      * Atomically writes [content] and its metadata for [groupId], incrementing its revision.
@@ -217,12 +225,12 @@ class SubscriptionConfigFileStore(private val baseDirectory: File) {
             val cf = configFile(groupId)
             val mf = metaFile(groupId)
             if (backup.configBytes != null) {
-                writeAtomically(cf, backup.configBytes)
+                atomicReplaceFile(target = cf, bytes = backup.configBytes, ownerOnly = true)
             } else {
                 runCatching { cf.delete() }
             }
             if (backup.metaBytes != null) {
-                writeAtomically(mf, backup.metaBytes)
+                atomicReplaceFile(target = mf, bytes = backup.metaBytes, ownerOnly = true)
             } else {
                 runCatching { mf.delete() }
             }
@@ -323,7 +331,7 @@ class SubscriptionConfigFileStore(private val baseDirectory: File) {
     }
 
     private fun writeAtomically(target: File, bytes: ByteArray) {
-        atomicReplaceFile(target = target, bytes = bytes, ownerOnly = true)
+        writer(target, bytes)
     }
 
     private fun restrictToOwner(file: File, allowExecute: Boolean) {

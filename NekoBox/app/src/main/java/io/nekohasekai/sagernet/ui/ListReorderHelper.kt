@@ -81,7 +81,7 @@ internal fun parseClipboardAppList(raw: String?): ClipboardAppList? {
     for (idx in 1 until lines.size) {
         val candidate = lines[idx].trim()
         if (candidate.isEmpty()) continue
-        if (!ANDROID_PACKAGE_NAME_REGEX.matches(candidate)) {
+        if (candidate != "android" && !ANDROID_PACKAGE_NAME_REGEX.matches(candidate)) {
             return null
         }
         packages.add(candidate)

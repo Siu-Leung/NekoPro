@@ -19,6 +19,8 @@ internal data class SettledProfileTraffic(
     val profileId: Long,
     val tx: Long,
     val rx: Long,
+    val groupId: Long = 0L,
+    val clearGeneration: Long = 0L,
 )
 
 internal data class TrafficTickSample(
@@ -57,6 +59,16 @@ internal class SelectorTrafficTracker(
 
     var selectorNowId: Long = -114514L
     var selectorNowFakeTag: String = ""
+
+    var clearGeneration: Long = 0L
+        private set
+    private val groupClearGenerations = HashMap<Long, Long>()
+
+    fun clearGenerationForGroup(groupId: Long): Long =
+        groupClearGenerations[groupId] ?: 0L
+
+    fun isStaleSettlement(groupId: Long, capturedGroupGeneration: Long): Boolean =
+        clearGenerationForGroup(groupId) != capturedGroupGeneration
 
     val isInitialized: Boolean
         get() = trafficUpdater != null
@@ -150,7 +162,16 @@ internal class SelectorTrafficTracker(
                     ent.rx = oldData.rx
                 }
                 if (oldId >= 0L) {
-                    settled.add(SettledProfileTraffic(profileId = oldId, tx = oldData.tx, rx = oldData.rx))
+                    val entGroupId = matchedEntities.firstOrNull()?.groupId ?: 0L
+                    settled.add(
+                        SettledProfileTraffic(
+                            profileId = oldId,
+                            tx = oldData.tx,
+                            rx = oldData.rx,
+                            groupId = entGroupId,
+                            clearGeneration = clearGenerationForGroup(entGroupId),
+                        )
+                    )
                 }
             }
         }
@@ -211,6 +232,10 @@ internal class SelectorTrafficTracker(
     }
 
     fun clearGroupTraffic(groupId: Long, trafficMap: Map<String, List<ProxyEntity>>?) {
+        // Drain unread read-and-reset byte deltas accumulated in sing-box StatsService
+        // up to this instant BEFORE zeroing in-memory counters so pre-clear bytes are never resurrected.
+        trafficUpdater?.updateAll()
+        val clearedAt = clockMs()
         trafficMap?.values?.forEach { entities ->
             for (ent in entities) {
                 if (ent.groupId == groupId) {
@@ -221,10 +246,15 @@ internal class SelectorTrafficTracker(
                         rx = 0L
                         txBase = 0L
                         rxBase = 0L
+                        txRate = 0L
+                        rxRate = 0L
+                        lastUpdate = clearedAt
                     }
                 }
             }
         }
+        clearGeneration++
+        groupClearGenerations[groupId] = clearGeneration
     }
 }
 
@@ -269,15 +299,29 @@ class TrafficLooper(
             runningJob?.join()
         }
         if (!DataStore.profileTrafficStatistics) return
-        val snapshots = synchronized(stateLock) {
+        val (snapshots, capturedGroupGens) = synchronized(stateLock) {
             ensureInitializedLocked()
-            tracker.settleAllSnapshots()
+            val settledMap = tracker.settleAllSnapshots()
+            val groupGens = HashMap<Long, Long>()
+            data.proxy?.config?.trafficMap?.values?.forEach { ents ->
+                for (ent in ents) {
+                    if (!groupGens.containsKey(ent.groupId)) {
+                        groupGens[ent.groupId] = tracker.clearGenerationForGroup(ent.groupId)
+                    }
+                }
+            }
+            settledMap to groupGens
         }
         val traffic = mutableMapOf<Long, TrafficData>()
         persistMutex.withLock {
             data.proxy?.config?.trafficMap?.forEach { (_, ents) ->
                 for (ent in ents) {
                     val (txVal, rxVal) = snapshots[ent.id] ?: continue
+                    val capturedGen = capturedGroupGens[ent.groupId] ?: 0L
+                    val isStale = synchronized(stateLock) {
+                        tracker.isStaleSettlement(ent.groupId, capturedGen)
+                    }
+                    if (isStale) continue
                     ent.rx = rxVal
                     ent.tx = txVal
                     ProfileManager.updateTraffic(ent.id, txVal, rxVal)
@@ -318,7 +362,12 @@ class TrafficLooper(
             sc.launch {
                 persistMutex.withLock {
                     for (settled in settledRecords) {
-                        ProfileManager.updateTraffic(settled.profileId, settled.tx, settled.rx)
+                        val isStale = synchronized(stateLock) {
+                            tracker.isStaleSettlement(settled.groupId, settled.clearGeneration)
+                        }
+                        if (!isStale) {
+                            ProfileManager.updateTraffic(settled.profileId, settled.tx, settled.rx)
+                        }
                     }
                 }
             }
@@ -326,12 +375,19 @@ class TrafficLooper(
     }
 
     /**
-     * Zeroes in-memory byte counters and session baselines for all tracked profiles in [groupId]
-     * so `selectMain` and `stop()` never write stale pre-clear totals back to Room.
+     * Drains unread core stats, zeroes in-memory byte counters and session baselines for all
+     * tracked profiles in [groupId], and increments the group's clear generation under
+     * [persistMutex] so in-flight `selectMain` and `stop()` coroutines never write stale
+     * pre-clear totals back to Room.
      */
     fun clearGroupTraffic(groupId: Long) {
-        synchronized(stateLock) {
-            tracker.clearGroupTraffic(groupId, data.proxy?.config?.trafficMap)
+        runBlocking {
+            persistMutex.withLock {
+                synchronized(stateLock) {
+                    ensureInitializedLocked()
+                    tracker.clearGroupTraffic(groupId, data.proxy?.config?.trafficMap)
+                }
+            }
         }
     }
 

@@ -301,14 +301,16 @@ object RawUpdater : GroupUpdater() {
         ) { commitDisk ->
             commitPreparedSnapshotLocked(
                 proxyGroup = proxyGroup,
-                subscription = subscription,
+                downloadedSub = SubscriptionBean(),
                 prepared = prepared,
                 adoptedNodeDnsCandidate = adoptedNodeDnsCandidate,
+                remoteDispositionName = null,
                 userInterface = GroupManager.userInterface,
                 byUser = byUser,
                 clearAdoptedDnsWhenEmpty = true,
+                verifySubscriptionLink = false,
                 commitDisk = commitDisk,
-            )
+            ) ?: error("Subscription group no longer exists")
         }
         outcome.runPostCommitEffects()
         return outcome.committedCount
@@ -320,7 +322,14 @@ object RawUpdater : GroupUpdater() {
         userInterface: GroupManager.Interface?,
         byUser: Boolean
     ) {
-        if (proxyGroup.id > 0L && SubscriptionConfigStore.isLocalEdit(proxyGroup.id)) {
+        // Capture pre-download edit revision token once up front so local-edit evaluation and
+        // post-download CAS compare the exact same snapshot without a TOCTOU window.
+        val preDownloadToken = if (proxyGroup.id > 0L) {
+            SubscriptionConfigStore.snapshotToken(proxyGroup.id)
+        } else {
+            null
+        }
+        if (preDownloadToken?.isLocalEdit == true) {
             if (!byUser) {
                 Logs.d("Skipping background auto-update for locally edited subscription group ${proxyGroup.id}")
                 return
@@ -331,19 +340,16 @@ object RawUpdater : GroupUpdater() {
                 return
             }
         }
-        // Capture pre-download edit revision token so an in-flight refresh never overwrites
-        // a newer local edit saved while the HTTP download is running.
-        val preDownloadToken = if (proxyGroup.id > 0L) {
-            SubscriptionConfigStore.snapshotToken(proxyGroup.id)
-        } else {
-            null
-        }
         val link = subscription.link.orEmpty()
         val requireAdoptedDns = proxyGroup.requiresNodeDnsAdoption()
         var adoptedNodeDnsCandidate: List<String> = emptyList()
         var proxies: List<AbstractBean>
         var downloadedRawText: String? = null
         var winningUserAgent = ""
+        var remoteDispositionName: String? = null
+        val downloadedSubMeta = SubscriptionBean().apply {
+            this.link = subscription.link
+        }
 
         if (link.startsWith("content://")) {
             val contentText = try {
@@ -364,6 +370,8 @@ object RawUpdater : GroupUpdater() {
             if (requireAdoptedDns) {
                 adoptedNodeDnsCandidate = extractClashProxyServerNameservers(contentText)
                 if (adoptedNodeDnsCandidate.isEmpty()) error(app.getString(R.string.group_dns_candidates_auto_missing))
+            } else if (subscription.autoAdoptNodeDns == true) {
+                adoptedNodeDnsCandidate = extractClashProxyServerNameservers(contentText)
             }
             downloadedRawText = contentText
             winningUserAgent = "content-uri"
@@ -425,12 +433,12 @@ object RawUpdater : GroupUpdater() {
                 error(app.getString(R.string.group_dns_candidates_refresh_failed))
             }
 
-            subscription.subscriptionUserinfo = lastUserinfo
+            downloadedSubMeta.subscriptionUserinfo = lastUserinfo
 
             if (proxyGroup.name?.startsWith("Subscription #") == true && lastDisposition.isNotBlank()) {
                 val remoteName = Util.decodeFilename(lastDisposition)
                 if (remoteName.isNotBlank()) {
-                    proxyGroup.name = remoteName
+                    remoteDispositionName = remoteName
                 }
             }
         }
@@ -453,20 +461,23 @@ object RawUpdater : GroupUpdater() {
             preDownloadToken = preDownloadToken,
             rawContent = downloadedRawText,
             userAgent = winningUserAgent,
+            allowOverwriteLocalEdit = byUser,
         ) { commitDisk ->
             commitPreparedSnapshotLocked(
                 proxyGroup = proxyGroup,
-                subscription = subscription,
+                downloadedSub = downloadedSubMeta,
                 prepared = prepared,
                 adoptedNodeDnsCandidate = adoptedNodeDnsCandidate,
+                remoteDispositionName = remoteDispositionName,
                 userInterface = userInterface,
                 byUser = byUser,
                 clearAdoptedDnsWhenEmpty = false,
+                verifySubscriptionLink = true,
                 commitDisk = commitDisk,
             )
         }
         if (outcome == null) {
-            Logs.i("Discarding stale subscription refresh for group ${proxyGroup.id}: newer local edit saved concurrently")
+            Logs.i("Discarding stale subscription refresh for group ${proxyGroup.id}")
             return
         }
         outcome.runPostCommitEffects()
@@ -535,157 +546,300 @@ object RawUpdater : GroupUpdater() {
         return PreparedSubscriptionProxies(proxies = proxies, duplicate = duplicate)
     }
 
+    /**
+     * Pure field-ownership merge between the freshly re-read [liveGroup] from Room and
+     * [downloadedSub] metadata from an in-flight subscription refresh.
+     *
+     * Preserves all user-editable columns on [liveGroup] (`name`, `outboundDns`, manual `nodeDns`,
+     * `isSelector`, `frontProxy`, `landingProxy`, `order`, `userOrder`, `autoUpdate`,
+     * `autoUpdateDelay`, `customUserAgent`, `forceResolve`, `deduplication`,
+     * `updateWhenConnectedOnly`, `autoAdoptNodeDns`, `link`) while updating only refresh-owned
+     * metadata (`adoptedNodeDns`, `lastUpdated`, `bytesUsed`, `bytesRemaining`, `expiryDate`,
+     * `subscriptionUserinfo`). Returns `null` if the group is no longer a subscription or if
+     * [verifyLink] is `true` and the subscription URL changed while the old URL was downloading.
+     */
+    internal fun mergeSubscriptionFieldsIntoLiveGroup(
+        liveGroup: ProxyGroup,
+        downloadedSub: SubscriptionBean,
+        adoptedNodeDnsCandidate: List<String>,
+        clearAdoptedDnsWhenEmpty: Boolean,
+        updatedAtEpochSec: Int,
+        remoteDispositionName: String? = null,
+        verifyLink: Boolean = true,
+    ): ProxyGroup? {
+        if (liveGroup.type != io.nekohasekai.sagernet.GroupType.SUBSCRIPTION) {
+            return null
+        }
+        val liveSub = liveGroup.subscription
+            ?: SubscriptionBean().apply { initializeDefaultValues() }
+        if (verifyLink && liveSub.link.orEmpty() != downloadedSub.link.orEmpty()) {
+            return null
+        }
+        val mergedSub = SubscriptionBean().apply {
+            type = liveSub.type
+            link = liveSub.link
+            token = liveSub.token
+            forceResolve = liveSub.forceResolve
+            deduplication = liveSub.deduplication
+            updateWhenConnectedOnly = liveSub.updateWhenConnectedOnly
+            customUserAgent = liveSub.customUserAgent
+            autoUpdate = liveSub.autoUpdate
+            autoUpdateDelay = liveSub.autoUpdateDelay
+            nodeDns = liveSub.nodeDns
+            autoAdoptNodeDns = liveSub.autoAdoptNodeDns
+
+            lastUpdated = updatedAtEpochSec
+            bytesUsed = downloadedSub.bytesUsed ?: liveSub.bytesUsed
+            bytesRemaining = downloadedSub.bytesRemaining ?: liveSub.bytesRemaining
+            username = downloadedSub.username ?: liveSub.username
+            expiryDate = downloadedSub.expiryDate ?: liveSub.expiryDate
+            protocols = downloadedSub.protocols?.toMutableList() ?: liveSub.protocols?.toMutableList()
+            subscriptionUserinfo = downloadedSub.subscriptionUserinfo ?: liveSub.subscriptionUserinfo
+            adoptedNodeDns = when {
+                adoptedNodeDnsCandidate.isNotEmpty() -> adoptedNodeDnsCandidate.joinToString("\n")
+                clearAdoptedDnsWhenEmpty && liveSub.autoAdoptNodeDns == true && liveGroup.manualNodeDns() == null -> ""
+                else -> liveSub.adoptedNodeDns
+            }
+        }
+        val mergedName = if (
+            liveGroup.name?.startsWith("Subscription #") == true &&
+            !remoteDispositionName.isNullOrBlank()
+        ) {
+            remoteDispositionName
+        } else {
+            liveGroup.name
+        }
+        return liveGroup.copy(
+            name = mergedName,
+            subscription = mergedSub,
+        )
+    }
+
+    private class TxCommitData(
+        val mergedGroup: ProxyGroup,
+        val previousEffectiveDns: List<String>,
+        val serviceCanStop: Boolean,
+        val activeSelectedBefore: Long,
+        val activeCurrentBefore: Long,
+        val activeProfileInThisGroup: Boolean,
+        val changed: Int,
+        val added: List<String>,
+        val updated: Map<String, String>,
+        val deleted: List<String>,
+        val modifiedBeanIds: Set<Long>,
+        val deletedIds: Set<Long>,
+    )
+
     private suspend fun commitPreparedSnapshotLocked(
         proxyGroup: ProxyGroup,
-        subscription: SubscriptionBean,
+        downloadedSub: SubscriptionBean,
         prepared: PreparedSubscriptionProxies,
         adoptedNodeDnsCandidate: List<String>,
+        remoteDispositionName: String?,
         userInterface: GroupManager.Interface?,
         byUser: Boolean,
         clearAdoptedDnsWhenEmpty: Boolean = false,
+        verifySubscriptionLink: Boolean = true,
         commitDisk: () -> Unit,
-    ): SubscriptionCommitOutcome {
-        val savedManualDns = proxyGroup.manualNodeDns()
+    ): SubscriptionCommitOutcome? {
         val proxies = prepared.proxies
         val duplicate = prepared.duplicate
-        val exists = SagerDatabase.proxyDao.getByGroup(proxyGroup.id)
-
         Logs.d("New profiles: ${proxies.size}")
-        val nameMap = proxies.associateBy { bean -> bean.displayName() }
-        Logs.d("Unique profiles: ${nameMap.size}")
 
-        val toDelete = ArrayList<ProxyEntity>()
-        val toReplace = HashMap<String, ProxyEntity>()
-        for (entity in exists) {
-            val name = entity.displayName()
-            if (nameMap.contains(name) && !toReplace.containsKey(name)) {
-                toReplace[name] = entity
+        val txData = SagerDatabase.instance.withTransaction {
+            val liveGroup = if (proxyGroup.id > 0L) {
+                SagerDatabase.groupDao.getById(proxyGroup.id)
             } else {
-                toDelete.add(entity)
-            }
-        }
+                proxyGroup
+            } ?: return@withTransaction null
 
-        val toUpdate = ArrayList<ProxyEntity>()
-        val toAdd = ArrayList<ProxyEntity>()
-        val added = mutableListOf<String>()
-        val updated = mutableMapOf<String, String>()
-        val deleted = toDelete.map { it.displayName() }
+            val mergedGroup = mergeSubscriptionFieldsIntoLiveGroup(
+                liveGroup = liveGroup,
+                downloadedSub = downloadedSub,
+                adoptedNodeDnsCandidate = adoptedNodeDnsCandidate,
+                clearAdoptedDnsWhenEmpty = clearAdoptedDnsWhenEmpty,
+                updatedAtEpochSec = (System.currentTimeMillis() / 1000).toInt(),
+                remoteDispositionName = remoteDispositionName,
+                verifyLink = verifySubscriptionLink,
+            ) ?: return@withTransaction null
 
-        val previousEffectiveDns = proxyGroup.effectiveNodeDnsList()
-        val modifiedBeanIds = HashSet<Long>()
-        val deletedIds = toDelete.map { it.id }.filter { it > 0L }.toHashSet()
+            val previousEffectiveDns = liveGroup.effectiveNodeDnsList()
+            val exists = SagerDatabase.proxyDao.getByGroup(liveGroup.id)
+            // Clone each incoming bean before copying existing custom JSON overrides so retrying or
+            // inspecting prepared beans never leaks mutated state across attempts.
+            val nameMap = proxies.associate { bean -> bean.displayName() to bean.clone() }
+            Logs.d("Unique profiles: ${nameMap.size}")
 
-        var userOrder = 1L
-        var changed = toDelete.size
-        for ((name, bean) in nameMap.entries) {
-            if (toReplace.contains(name)) {
-                val entity = toReplace[name]!!
-                val existsBean = entity.requireBean()
-                bean.customOutboundJson = existsBean.customOutboundJson
-                bean.customConfigJson = existsBean.customConfigJson
-                when {
-                    existsBean != bean -> {
-                        changed++
-                        modifiedBeanIds.add(entity.id)
-                        val endpointChanged =
-                            existsBean.serverAddress?.trim() != bean.serverAddress?.trim() ||
-                                existsBean.serverPort != bean.serverPort
-                        entity.userOrder = userOrder
-                        entity.putBean(bean)
-                        if (endpointChanged) {
-                            entity.entryIp = ""
-                            entity.entryProvider = ""
-                            entity.exitIp = ""
-                            entity.exitProvider = ""
-                            entity.ipInfoUpdatedAt = 0L
-                        }
-                        toUpdate.add(entity)
-                        updated[entity.displayName()] = name
-                    }
-                    entity.userOrder != userOrder -> {
-                        entity.userOrder = userOrder
-                        entity.putBean(bean)
-                        toUpdate.add(entity)
-                    }
+            val toDelete = ArrayList<ProxyEntity>()
+            val toReplace = HashMap<String, ProxyEntity>()
+            for (entity in exists) {
+                val name = entity.displayName()
+                if (nameMap.contains(name) && !toReplace.containsKey(name)) {
+                    toReplace[name] = entity
+                } else {
+                    toDelete.add(entity)
                 }
-            } else {
-                changed++
-                toAdd.add(
-                    ProxyEntity(
-                        groupId = proxyGroup.id,
-                        userOrder = userOrder,
-                    ).apply {
-                        putBean(bean)
-                    }
-                )
-                added.add(name)
             }
-            userOrder++
-        }
 
-        val serviceCanStop = DataStore.serviceState.canStop
-        val activeSelectedBefore = DataStore.selectedProxy
-        val activeCurrentBefore = DataStore.currentProfile
-        val activeProfileInThisGroup = exists.any {
-            it.id == activeCurrentBefore || it.id == activeSelectedBefore
-        }
+            val toUpdate = ArrayList<ProxyEntity>()
+            val toReorderOnly = ArrayList<Pair<Long, Long>>()
+            val toAdd = ArrayList<ProxyEntity>()
+            val added = mutableListOf<String>()
+            val updated = mutableMapOf<String, String>()
+            val deleted = toDelete.map { it.displayName() }
 
-        SagerDatabase.instance.withTransaction {
+            val modifiedBeanIds = HashSet<Long>()
+            val deletedIds = toDelete.map { it.id }.filter { it > 0L }.toHashSet()
+
+            var userOrder = 1L
+            var changed = toDelete.size
+            for ((name, bean) in nameMap.entries) {
+                if (toReplace.contains(name)) {
+                    val entity = toReplace[name]!!
+                    val existsBean = entity.requireBean()
+                    bean.customOutboundJson = existsBean.customOutboundJson
+                    bean.customConfigJson = existsBean.customConfigJson
+                    when {
+                        existsBean != bean -> {
+                            changed++
+                            modifiedBeanIds.add(entity.id)
+                            val endpointChanged =
+                                existsBean.serverAddress?.trim() != bean.serverAddress?.trim() ||
+                                    existsBean.serverPort != bean.serverPort
+                            entity.userOrder = userOrder
+                            entity.putBean(bean)
+                            if (endpointChanged) {
+                                entity.entryIp = ""
+                                entity.entryProvider = ""
+                                entity.exitIp = ""
+                                entity.exitProvider = ""
+                                entity.ipInfoUpdatedAt = 0L
+                            }
+                            toUpdate.add(entity)
+                            updated[entity.displayName()] = name
+                        }
+                        entity.userOrder != userOrder -> {
+                            toReorderOnly.add(entity.id to userOrder)
+                        }
+                    }
+                } else {
+                    changed++
+                    toAdd.add(
+                        ProxyEntity(
+                            groupId = liveGroup.id,
+                            userOrder = userOrder,
+                        ).apply {
+                            putBean(bean)
+                        }
+                    )
+                    added.add(name)
+                }
+                userOrder++
+            }
+
+            val serviceCanStop = DataStore.serviceState.canStop
+            val activeSelectedBefore = DataStore.selectedProxy
+            val activeCurrentBefore = DataStore.currentProfile
+            val activeProfileInThisGroup = exists.any {
+                it.id == activeCurrentBefore || it.id == activeSelectedBefore
+            }
+
             if (toAdd.isNotEmpty()) {
                 SagerDatabase.proxyDao.insert(toAdd)
             }
-            SagerDatabase.proxyDao.updateProxy(toUpdate)
-            SagerDatabase.proxyDao.deleteProxy(toDelete)
+            if (toUpdate.isNotEmpty()) {
+                SagerDatabase.proxyDao.updateProxy(toUpdate)
+            }
+            for ((proxyId, newOrder) in toReorderOnly) {
+                SagerDatabase.proxyDao.updateUserOrder(proxyId, newOrder)
+            }
+            if (toDelete.isNotEmpty()) {
+                SagerDatabase.proxyDao.deleteProxy(toDelete)
+            }
 
             val currentSelected = DataStore.selectedProxy
             if (currentSelected != 0L && currentSelected in deletedIds) {
                 DataStore.selectedProxy = if (serviceCanStop) {
-                    SagerDatabase.proxyDao.getByGroup(proxyGroup.id).firstOrNull()?.id ?: 0L
+                    SagerDatabase.proxyDao.getByGroup(liveGroup.id).firstOrNull()?.id ?: 0L
                 } else {
                     0L
                 }
             }
 
-            if (adoptedNodeDnsCandidate.isNotEmpty()) {
-                subscription.adoptedNodeDns = adoptedNodeDnsCandidate.joinToString("\n")
-            } else if (clearAdoptedDnsWhenEmpty && subscription.autoAdoptNodeDns == true && savedManualDns == null) {
-                subscription.adoptedNodeDns = ""
-            }
-            subscription.lastUpdated = (System.currentTimeMillis() / 1000).toInt()
-            SagerDatabase.groupDao.updateGroup(proxyGroup)
+            SagerDatabase.groupDao.updateGroup(mergedGroup)
             commitDisk()
-        }
+
+            TxCommitData(
+                mergedGroup = mergedGroup,
+                previousEffectiveDns = previousEffectiveDns,
+                serviceCanStop = serviceCanStop,
+                activeSelectedBefore = activeSelectedBefore,
+                activeCurrentBefore = activeCurrentBefore,
+                activeProfileInThisGroup = activeProfileInThisGroup,
+                changed = changed,
+                added = added,
+                updated = updated,
+                deleted = deleted,
+                modifiedBeanIds = modifiedBeanIds,
+                deletedIds = deletedIds,
+            )
+        } ?: return null
 
         return SubscriptionCommitOutcome(
             committedCount = proxies.size,
             runPostCommitEffects = {
-                if (deletedIds.isNotEmpty()) {
+                if (txData.deletedIds.isNotEmpty()) {
                     runCatching {
-                        io.nekohasekai.sagernet.database.ProfileManager.cleanupDanglingProfileReferences(deletedIds)
+                        io.nekohasekai.sagernet.database.ProfileManager.cleanupDanglingProfileReferences(
+                            deletedIds = txData.deletedIds,
+                            affectedGroupIds = setOf(txData.mergedGroup.id),
+                            triggerReloadIfActiveAffected = false,
+                        )
                     }.onFailure { Logs.w(it) }
                 }
 
-                if (serviceCanStop) {
+                if (txData.serviceCanStop) {
                     val activeDeletedOrModified =
-                        activeCurrentBefore in deletedIds ||
-                            activeSelectedBefore in deletedIds ||
-                            activeCurrentBefore in modifiedBeanIds ||
-                            activeSelectedBefore in modifiedBeanIds
+                        txData.activeCurrentBefore in txData.deletedIds ||
+                            txData.activeSelectedBefore in txData.deletedIds ||
+                            txData.activeCurrentBefore in txData.modifiedBeanIds ||
+                            txData.activeSelectedBefore in txData.modifiedBeanIds
                     val activeGroupDnsChanged =
-                        activeProfileInThisGroup && proxyGroup.effectiveNodeDnsList() != previousEffectiveDns
-                    if (activeDeletedOrModified) {
+                        txData.activeProfileInThisGroup &&
+                            txData.mergedGroup.effectiveNodeDnsList() != txData.previousEffectiveDns
+                    val activeSelectorGraphChanged =
+                        txData.activeProfileInThisGroup &&
+                            txData.mergedGroup.isSelector &&
+                            (txData.changed > 0 ||
+                                txData.added.isNotEmpty() ||
+                                txData.modifiedBeanIds.isNotEmpty() ||
+                                txData.deletedIds.isNotEmpty())
+                    val deps = io.nekohasekai.sagernet.database.ProfileManager.collectActiveServiceGraphDependencies()
+                    val referencedHopOrGroupChanged = deps != null && (
+                        txData.modifiedBeanIds.any { it in deps.referencedProfileIds } ||
+                            txData.deletedIds.any { it in deps.referencedProfileIds } ||
+                            (txData.mergedGroup.id in deps.referencedGroupIds &&
+                                txData.mergedGroup.effectiveNodeDnsList() != txData.previousEffectiveDns)
+                    )
+                    if (activeDeletedOrModified ||
+                        activeSelectorGraphChanged ||
+                        activeGroupDnsChanged ||
+                        referencedHopOrGroupChanged
+                    ) {
                         io.nekohasekai.sagernet.SagerNet.reloadService(
                             io.nekohasekai.sagernet.bg.ReloadReason.CoreConfigChanged
-                        )
-                    } else if (activeGroupDnsChanged) {
-                        io.nekohasekai.sagernet.SagerNet.reloadService(
-                            io.nekohasekai.sagernet.bg.ReloadReason.DnsChanged
                         )
                     }
                 }
 
                 userInterface?.onUpdateSuccess(
-                    proxyGroup, changed, added, updated, deleted, duplicate, byUser
+                    txData.mergedGroup,
+                    txData.changed,
+                    txData.added,
+                    txData.updated,
+                    txData.deleted,
+                    duplicate,
+                    byUser,
                 )
             },
         )
@@ -850,6 +1004,9 @@ object RawUpdater : GroupUpdater() {
 
                                 var rawNetwork = "tcp"
                                 bean.type = "tcp"
+                                var sawPacketEncoding = false
+                                var legacyPacketAddr: Boolean? = null
+                                var legacyXudp: Boolean? = null
                                 // Pass 1: parse core scalar options before transport/reality sub-maps
                                 // so field ordering in YAML cannot overwrite derived settings.
                                 for ((rawKey, rawVal) in proxy) {
@@ -880,12 +1037,21 @@ object RawUpdater : GroupUpdater() {
                                             }
                                         }
 
-                                        "packet-encoding" -> if (bean is VMessBean) {
-                                            bean.packetEncoding = when (rawVal?.toString()?.trim()?.lowercase()) {
+                                        "packet-encoding" -> if (bean is VMessBean && rawVal != null) {
+                                            sawPacketEncoding = true
+                                            bean.packetEncoding = when (rawVal.toString().trim().lowercase()) {
                                                 "packetaddr", "packet" -> 1
                                                 "xudp" -> 2
                                                 else -> 0
                                             }
+                                        }
+
+                                        "packet-addr" -> if (bean is VMessBean && rawVal != null) {
+                                            legacyPacketAddr = proxy.optBool(key)
+                                        }
+
+                                        "xudp" -> if (bean is VMessBean && rawVal != null) {
+                                            legacyXudp = proxy.optBool(key)
                                         }
 
                                         "tls" -> if (bean is VMessBean) {
@@ -936,6 +1102,23 @@ object RawUpdater : GroupUpdater() {
                                             ech.optStr("config")?.trim()?.takeIf { it.isNotEmpty() }?.let { cfg ->
                                                 bean.echConfig = cfg
                                             }
+                                        }
+                                    }
+                                }
+
+                                if (bean is VMessBean && !sawPacketEncoding) {
+                                    if (bean.isVLESS) {
+                                        bean.packetEncoding = when {
+                                            legacyXudp == true -> 2
+                                            legacyPacketAddr == true -> 1
+                                            legacyXudp == false -> 0
+                                            else -> 2
+                                        }
+                                    } else if (legacyXudp != null || legacyPacketAddr != null) {
+                                        bean.packetEncoding = when {
+                                            legacyXudp == true -> 2
+                                            legacyPacketAddr == true -> 1
+                                            else -> 0
                                         }
                                     }
                                 }

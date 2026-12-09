@@ -184,14 +184,31 @@ func buildMetadata(network C.NetWork, destination M.Socksaddr) *C.Metadata {
 	return meta
 }
 
+func (h *Outbound) isClosed() bool {
+	h.hookMu.Lock()
+	defer h.hookMu.Unlock()
+	return h.closed
+}
+
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	if h.isClosed() {
+		return nil, net.ErrClosed
+	}
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.Outbound = h.Tag()
 	metadata.Destination = destination
 	switch N.NetworkName(network) {
 	case N.NetworkTCP:
 		h.logger.InfoContext(ctx, "mieru outbound connection to ", destination)
-		return h.proxy.DialContext(ctx, buildMetadata(C.TCP, destination))
+		conn, err := h.proxy.DialContext(ctx, buildMetadata(C.TCP, destination))
+		if err != nil {
+			return nil, err
+		}
+		if h.isClosed() {
+			_ = conn.Close()
+			return nil, net.ErrClosed
+		}
+		return conn, nil
 	case N.NetworkUDP:
 		pc, err := h.ListenPacket(ctx, destination)
 		if err != nil {
@@ -204,6 +221,9 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 }
 
 func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	if h.isClosed() {
+		return nil, net.ErrClosed
+	}
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.Outbound = h.Tag()
 	metadata.Destination = destination
@@ -212,6 +232,10 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	pc, err := h.proxy.ListenPacketContext(ctx, meta)
 	if err != nil {
 		return nil, err
+	}
+	if h.isClosed() {
+		_ = pc.Close()
+		return nil, net.ErrClosed
 	}
 	// mihomo resolved a domain destination into meta.DstIP and the returned
 	// connection only accepts IP addresses; translate between them.

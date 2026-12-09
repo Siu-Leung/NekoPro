@@ -719,7 +719,7 @@ func defaultParseNameServer(servers []string) ([]NameServer, error) {
 			addr, err = defaultHostWithPort(u.Host, defPort)
 			dnsNetType = "https"
 			if err == nil {
-				clearURL := url.URL{Scheme: u.Scheme, Host: addr, Path: u.Path, RawQuery: u.RawQuery, User: u.User}
+				clearURL := url.URL{Scheme: u.Scheme, Host: addr, Path: u.Path, RawPath: u.RawPath, RawQuery: u.RawQuery, User: u.User}
 				addr = clearURL.String()
 			}
 		case "quic":

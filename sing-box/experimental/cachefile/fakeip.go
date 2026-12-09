@@ -23,7 +23,7 @@ var (
 func (c *CacheFile) FakeIPMetadata() *adapter.FakeIPMetadata {
 	var metadata adapter.FakeIPMetadata
 	err := c.view(func(tx *bbolt.Tx) error {
-		bucket := tx.Bucket(bucketFakeIP)
+		bucket := c.bucket(tx, bucketFakeIP)
 		if bucket == nil {
 			return os.ErrNotExist
 		}
@@ -41,22 +41,22 @@ func (c *CacheFile) FakeIPMetadata() *adapter.FakeIPMetadata {
 
 func (c *CacheFile) FakeIPSaveMetadata(metadata *adapter.FakeIPMetadata) error {
 	return c.batch(func(tx *bbolt.Tx) error {
-		return putFakeIPMetadata(tx, metadata)
+		return c.putFakeIPMetadata(tx, metadata)
 	})
 }
 
 func (c *CacheFile) FakeIPReserve(metadata *adapter.FakeIPMetadata, current netip.Addr, reservedEnd netip.Addr) error {
 	return c.batch(func(tx *bbolt.Tx) error {
-		err := putFakeIPMetadata(tx, metadata)
+		err := c.putFakeIPMetadata(tx, metadata)
 		if err != nil {
 			return err
 		}
-		return deleteFakeIPRange(tx, current, reservedEnd)
+		return c.deleteFakeIPRange(tx, current, reservedEnd)
 	})
 }
 
-func putFakeIPMetadata(tx *bbolt.Tx, metadata *adapter.FakeIPMetadata) error {
-	bucket, err := tx.CreateBucketIfNotExists(bucketFakeIP)
+func (c *CacheFile) putFakeIPMetadata(tx *bbolt.Tx, metadata *adapter.FakeIPMetadata) error {
+	bucket, err := c.createBucket(tx, bucketFakeIP)
 	if err != nil {
 		return err
 	}
@@ -67,16 +67,16 @@ func putFakeIPMetadata(tx *bbolt.Tx, metadata *adapter.FakeIPMetadata) error {
 	return bucket.Put(keyMetadata, metadataBinary)
 }
 
-func deleteFakeIPRange(tx *bbolt.Tx, current netip.Addr, reservedEnd netip.Addr) error {
-	bucket := tx.Bucket(bucketFakeIP)
+func (c *CacheFile) deleteFakeIPRange(tx *bbolt.Tx, current netip.Addr, reservedEnd netip.Addr) error {
+	bucket := c.bucket(tx, bucketFakeIP)
 	if bucket == nil {
 		return nil
 	}
 	var domainBucket *bbolt.Bucket
 	if current.Is4() {
-		domainBucket = tx.Bucket(bucketFakeIPDomain4)
+		domainBucket = c.bucket(tx, bucketFakeIPDomain4)
 	} else {
-		domainBucket = tx.Bucket(bucketFakeIPDomain6)
+		domainBucket = c.bucket(tx, bucketFakeIPDomain6)
 	}
 	from := current.AsSlice()
 	to := reservedEnd.AsSlice()
@@ -117,7 +117,7 @@ func deleteFakeIPRange(tx *bbolt.Tx, current netip.Addr, reservedEnd netip.Addr)
 
 func (c *CacheFile) FakeIPStore(address netip.Addr, domain string) error {
 	return c.batch(func(tx *bbolt.Tx) error {
-		bucket, err := tx.CreateBucketIfNotExists(bucketFakeIP)
+		bucket, err := c.createBucket(tx, bucketFakeIP)
 		if err != nil {
 			return err
 		}
@@ -127,9 +127,9 @@ func (c *CacheFile) FakeIPStore(address netip.Addr, domain string) error {
 			return err
 		}
 		if address.Is4() {
-			bucket, err = tx.CreateBucketIfNotExists(bucketFakeIPDomain4)
+			bucket, err = c.createBucket(tx, bucketFakeIPDomain4)
 		} else {
-			bucket, err = tx.CreateBucketIfNotExists(bucketFakeIPDomain6)
+			bucket, err = c.createBucket(tx, bucketFakeIPDomain6)
 		}
 		if err != nil {
 			return err
@@ -185,7 +185,7 @@ func (c *CacheFile) FakeIPLoad(address netip.Addr) (string, bool) {
 	}
 	var domain string
 	_ = c.view(func(tx *bbolt.Tx) error {
-		bucket := tx.Bucket(bucketFakeIP)
+		bucket := c.bucket(tx, bucketFakeIP)
 		if bucket == nil {
 			return nil
 		}
@@ -214,9 +214,9 @@ func (c *CacheFile) FakeIPLoadDomain(domain string, isIPv6 bool) (netip.Addr, bo
 	_ = c.view(func(tx *bbolt.Tx) error {
 		var bucket *bbolt.Bucket
 		if isIPv6 {
-			bucket = tx.Bucket(bucketFakeIPDomain6)
+			bucket = c.bucket(tx, bucketFakeIPDomain6)
 		} else {
-			bucket = tx.Bucket(bucketFakeIPDomain4)
+			bucket = c.bucket(tx, bucketFakeIPDomain4)
 		}
 		if bucket == nil {
 			return nil
@@ -228,12 +228,14 @@ func (c *CacheFile) FakeIPLoadDomain(domain string, isIPv6 bool) (netip.Addr, bo
 }
 
 func (c *CacheFile) FakeIPReset() error {
+	c.saveFakeIPAccess.Lock()
+	clear(c.saveDomain)
+	clear(c.saveAddress4)
+	clear(c.saveAddress6)
+	c.saveFakeIPAccess.Unlock()
 	return c.batch(func(tx *bbolt.Tx) error {
 		for _, bucketName := range [][]byte{bucketFakeIP, bucketFakeIPDomain4, bucketFakeIPDomain6} {
-			if tx.Bucket(bucketName) == nil {
-				continue
-			}
-			err := tx.DeleteBucket(bucketName)
+			err := c.deleteBucket(tx, bucketName)
 			if err != nil {
 				return err
 			}

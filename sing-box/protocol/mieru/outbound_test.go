@@ -2,6 +2,8 @@ package mieru
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/netip"
 	"os"
 	"testing"
@@ -13,6 +15,8 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/mihomo_adapter"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
 )
 
@@ -154,8 +158,8 @@ func TestMieruProtectHookLifecycleAndAsyncCloseOrdering(t *testing.T) {
 	}
 	out.proxy = slowProxy
 
-	var scope adapter.Scope
-	if err := out.Start(adapter.StartStateInitialize, &scope); err != nil {
+	scope := adapter.NewScope(ctx, log.NewNOPFactory().Logger())
+	if err := out.Start(adapter.StartStateInitialize, scope); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 	if !mihomo_adapter.HasActiveHookForContext(ctx) {
@@ -167,6 +171,15 @@ func TestMieruProtectHookLifecycleAndAsyncCloseOrdering(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 	<-slowProxy.started
+
+	// Any late DialContext or ListenPacket after Close() must immediately return net.ErrClosed.
+	dest := M.ParseSocksaddrHostPort("example.com", 443)
+	if _, err := out.DialContext(ctx, N.NetworkTCP, dest); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("DialContext after Close = %v, want net.ErrClosed", err)
+	}
+	if _, err := out.ListenPacket(ctx, dest); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("ListenPacket after Close = %v, want net.ErrClosed", err)
+	}
 
 	// Protect hook MUST remain active while background proxy.Close() is still sending teardown packets!
 	if !mihomo_adapter.HasActiveHookForContext(ctx) {

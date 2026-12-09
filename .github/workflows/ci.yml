@@ -51,9 +51,9 @@ jobs:
       - name: Test libneko (-race)
         working-directory: libneko
         run: go test -race ./...
-      - name: Test mihomo CA, outbounds, XHTTP, and MASQUE (-race)
+      - name: Test mihomo CA, DNS, outbounds, XHTTP, and MASQUE (-race)
         working-directory: mihomo
-        run: go test -race ./component/ca/... ./adapter/outbound/... ./transport/xhttp/... ./transport/masque/...
+        run: go test -race ./component/ca/... ./dns/... ./adapter/outbound/... ./transport/xhttp/... ./transport/masque/...
       - name: Test sing-box (-race on fork-critical packages + full sweep)
         working-directory: sing-box
         shell: bash
@@ -61,10 +61,12 @@ jobs:
           set -euo pipefail
           tags='with_conntrack,with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,no_tailscale'
           go test -race -ldflags='-checklinkname=0' -tags="$tags" \
+            ./protocol/group/... \
             ./protocol/mieru/... \
             ./protocol/vless_xhttp/... \
             ./protocol/masque/... \
             ./protocol/mihomo_adapter/... \
+            ./experimental/cachefile/... \
             ./experimental/clashapi/... \
             ./dns/transport/... \
             ./route/...
@@ -72,7 +74,7 @@ jobs:
           packages=()
           while IFS= read -r pkg; do
             case "$pkg" in
-              ""|*/common/netns|*/protocol/mieru*|*/protocol/vless_xhttp*|*/protocol/masque*|*/protocol/mihomo_adapter*|*/experimental/clashapi*|*/dns/transport*|*/route|*/route/*)
+              ""|*/common/netns|*/protocol/group*|*/protocol/mieru*|*/protocol/vless_xhttp*|*/protocol/masque*|*/protocol/mihomo_adapter*|*/experimental/cachefile*|*/experimental/clashapi*|*/dns/transport*|*/route|*/route/*)
                 continue
                 ;;
             esac
@@ -263,12 +265,10 @@ jobs:
             NekoBox/app/build/outputs/apk/oss/release/checksums/*.txt
           if-no-files-found: error
       - name: Prepare KVM for Android 7.0 (API 24) compatibility gate
-        if: startsWith(github.ref, 'refs/heads/feat/') || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         run: |
           test -c /dev/kvm
           sudo chmod a+rw /dev/kvm
       - name: Verify signed APK on Android 7.0 (API 24) atomic file, subscription, selector and VPN smoke
-        if: startsWith(github.ref, 'refs/heads/feat/') || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         uses: ReactiveCircus/android-emulator-runner@e89f39f1abbbd05b1113a29cf4db69e7540cae5a # v2.37.0
         with:
           api-level: 24
@@ -278,7 +278,6 @@ jobs:
           disable-linux-hw-accel: false
           script: bash .github/scripts/check-android-api24.sh
       - name: Prepare v1.2.2 upgrade baseline
-        if: startsWith(github.ref, 'refs/heads/feat/') || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         run: |
           curl --fail --location --retry 3 --max-time 90 -o "$RUNNER_TEMP/nekopro-v1.2.2-x86_64.apk" \
             'https://github.com/Siu-Leung/NekoPro/releases/download/v1.2.2/NekoBox-Neko-Pro-1.2.2-x86_64.apk'
@@ -286,7 +285,6 @@ jobs:
           test -c /dev/kvm
           sudo chmod a+rw /dev/kvm
       - name: Verify signed v1.2.2 upgrade preserves saved profile
-        if: startsWith(github.ref, 'refs/heads/feat/') || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         uses: ReactiveCircus/android-emulator-runner@e89f39f1abbbd05b1113a29cf4db69e7540cae5a # v2.37.0
         with:
           api-level: 35

@@ -65,6 +65,7 @@ class SubscriptionConfigActivity : ThemedActivity() {
     private var hasUnsavedEdits: Boolean = false
     private var restoredUnsavedDraft: Boolean = false
     private var isSuppressingDirtyTracking: Boolean = false
+    private var editorEditGeneration: Long = 0L
     private var isBusy: Boolean = false
     private var manualDnsSaved: Boolean = false
     private var savedManualDns: String = ""
@@ -88,6 +89,19 @@ class SubscriptionConfigActivity : ThemedActivity() {
     private fun draftFile(): java.io.File {
         val dir = java.io.File(cacheDir, "sub_config_drafts").apply { mkdirs() }
         return java.io.File(dir, "draft_$groupId.tmp")
+    }
+
+    private fun persistDraftFile(content: String) {
+        if (groupId > 0L) {
+            runCatching {
+                val file = draftFile()
+                file.writeText(content)
+                file.setReadable(false, false)
+                file.setReadable(true, true)
+                file.setWritable(false, false)
+                file.setWritable(true, true)
+            }
+        }
     }
 
     private fun deleteDraftFile() {
@@ -119,14 +133,7 @@ class SubscriptionConfigActivity : ThemedActivity() {
         outState.putBoolean(STATE_ADOPTED_DNS_UPDATED, adoptedDnsUpdated)
         outState.putBoolean(STATE_HAS_ADOPTED_DNS, hasAdoptedDns)
         if (::binding.isInitialized && hasUnsavedEdits && groupId > 0L) {
-            runCatching {
-                val file = draftFile()
-                file.writeText(binding.editor.text?.toString().orEmpty())
-                file.setReadable(false, false)
-                file.setReadable(true, true)
-                file.setWritable(false, false)
-                file.setWritable(true, true)
-            }
+            persistDraftFile(binding.editor.text?.toString().orEmpty())
         }
     }
 
@@ -175,6 +182,7 @@ class SubscriptionConfigActivity : ThemedActivity() {
                 }
                 hasUnsavedEdits = true
                 restoredUnsavedDraft = true
+                editorEditGeneration++
             }
         }
         loadInitialSubscriptionConfig()
@@ -186,6 +194,7 @@ class SubscriptionConfigActivity : ThemedActivity() {
             addTextChangedListener {
                 if (!isSuppressingDirtyTracking) {
                     hasUnsavedEdits = true
+                    editorEditGeneration++
                 }
             }
         }
@@ -282,7 +291,7 @@ class SubscriptionConfigActivity : ThemedActivity() {
                 }
             } else {
                 // Automatically download the raw configuration on first open if not yet cached on disk.
-                fetchRemoteSubscriptionConfig(preferredUserAgents = null)
+                fetchRemoteSubscriptionConfig(preferredUserAgents = null, isAutoLoad = true)
             }
         }
     }
@@ -380,8 +389,12 @@ class SubscriptionConfigActivity : ThemedActivity() {
         }
     }
 
-    private fun fetchRemoteSubscriptionConfig(preferredUserAgents: List<String>?) {
+    private fun fetchRemoteSubscriptionConfig(
+        preferredUserAgents: List<String>?,
+        isAutoLoad: Boolean,
+    ) {
         if (isBusy) return
+        val startEditGeneration = editorEditGeneration
         lifecycleScope.launch {
             val group = withContext(Dispatchers.IO) { SagerDatabase.groupDao.getById(groupId) }
             val link = group?.subscription?.link.orEmpty()
@@ -394,23 +407,67 @@ class SubscriptionConfigActivity : ThemedActivity() {
             val customUa = group.subscription?.customUserAgent?.trim()?.takeIf { it.isNotEmpty() }
             val forceProxy = DataStore.serviceState.connected
             try {
-                val stored = withContext(Dispatchers.IO) {
-                    val (body, winningUa) = RawUpdater.fetchSubscriptionConfigText(
-                        link = link,
-                        userAgents = preferredUserAgents ?: RawUpdater.DNS_CANDIDATE_USER_AGENTS,
-                        forceProxy = forceProxy,
-                        customUserAgent = if (preferredUserAgents == null) customUa else null,
-                    )
-                    SubscriptionConfigStore.save(groupId, body, winningUa)
-                    SubscriptionConfigStore.read(groupId)
-                }
-                if (stored != null && !isFinishing && !isDestroyed) {
-                    restoredUnsavedDraft = false
-                    deleteDraftFile()
-                    updateMetaBanner(group, stored)
-                    setEditorTextCleanly(stored.content)
-                    if (focusDnsOnLoad) {
-                        binding.editor.post { jumpToDnsSection(showToastWhenMissing = false) }
+                if (isAutoLoad) {
+                    val (body, stored) = withContext(Dispatchers.IO) {
+                        val preToken = SubscriptionConfigStore.snapshotToken(groupId)
+                        val (fetchedBody, winningUa) = RawUpdater.fetchSubscriptionConfigText(
+                            link = link,
+                            userAgents = preferredUserAgents ?: RawUpdater.DNS_CANDIDATE_USER_AGENTS,
+                            forceProxy = forceProxy,
+                            customUserAgent = if (preferredUserAgents == null) customUa else null,
+                        )
+                        RawUpdater.commitCoordinator.seedInspectionCacheIfEmpty(
+                            store = SubscriptionConfigStore.fileStore,
+                            groupId = groupId,
+                            preInspectToken = preToken,
+                            content = fetchedBody,
+                            userAgent = winningUa,
+                        )
+                        fetchedBody to SubscriptionConfigStore.read(groupId)
+                    }
+                    if (!isFinishing && !isDestroyed) {
+                        updateMetaBanner(group, stored)
+                        if (canPopulateAutoLoadedConfig(
+                                hasUnsavedEdits = hasUnsavedEdits,
+                                restoredUnsavedDraft = restoredUnsavedDraft,
+                                startEditGeneration = startEditGeneration,
+                                currentEditGeneration = editorEditGeneration,
+                            )
+                        ) {
+                            deleteDraftFile()
+                            setEditorTextCleanly(stored?.content ?: body)
+                            if (focusDnsOnLoad) {
+                                binding.editor.post { jumpToDnsSection(showToastWhenMissing = false) }
+                            }
+                        }
+                    }
+                } else {
+                    // Explicit user re-download: stage into editor draft without mutating
+                    // SubscriptionConfigStore behind Room's back; disk + Room commit together on Save & Apply.
+                    val (body, existingStored) = withContext(Dispatchers.IO) {
+                        val (fetchedBody, _) = RawUpdater.fetchSubscriptionConfigText(
+                            link = link,
+                            userAgents = preferredUserAgents ?: RawUpdater.DNS_CANDIDATE_USER_AGENTS,
+                            forceProxy = forceProxy,
+                            customUserAgent = if (preferredUserAgents == null) customUa else null,
+                        )
+                        persistDraftFile(fetchedBody)
+                        fetchedBody to SubscriptionConfigStore.read(groupId)
+                    }
+                    if (!isFinishing && !isDestroyed) {
+                        isSuppressingDirtyTracking = true
+                        try {
+                            binding.editor.setTextContent(body)
+                        } finally {
+                            isSuppressingDirtyTracking = false
+                        }
+                        hasUnsavedEdits = true
+                        restoredUnsavedDraft = true
+                        editorEditGeneration++
+                        updateMetaBanner(group, existingStored)
+                        if (focusDnsOnLoad) {
+                            binding.editor.post { jumpToDnsSection(showToastWhenMissing = false) }
+                        }
                     }
                 }
             } catch (e: CancellationException) {
@@ -436,7 +493,7 @@ class SubscriptionConfigActivity : ThemedActivity() {
                 SubscriptionConfigStore.isLocalEdit(groupId)
             }
             if (!hasLocalEdit) {
-                fetchRemoteSubscriptionConfig(preferredUserAgents)
+                fetchRemoteSubscriptionConfig(preferredUserAgents, isAutoLoad = false)
                 return@launch
             }
             if (isFinishing || isDestroyed) return@launch
@@ -444,7 +501,7 @@ class SubscriptionConfigActivity : ThemedActivity() {
                 .setTitle(R.string.subscription_config_overwrite_title)
                 .setMessage(R.string.subscription_config_overwrite_message)
                 .setPositiveButton(android.R.string.ok) { _, _ ->
-                    fetchRemoteSubscriptionConfig(preferredUserAgents)
+                    fetchRemoteSubscriptionConfig(preferredUserAgents, isAutoLoad = false)
                 }
                 .setNegativeButton(android.R.string.cancel, null)
                 .show()
@@ -580,3 +637,10 @@ class SubscriptionConfigActivity : ThemedActivity() {
         private const val STATE_HAS_ADOPTED_DNS = "state_sub_config_has_adopted_dns"
     }
 }
+
+internal fun canPopulateAutoLoadedConfig(
+    hasUnsavedEdits: Boolean,
+    restoredUnsavedDraft: Boolean,
+    startEditGeneration: Long,
+    currentEditGeneration: Long,
+): Boolean = !hasUnsavedEdits && !restoredUnsavedDraft && startEditGeneration == currentEditGeneration

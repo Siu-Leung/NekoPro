@@ -228,12 +228,22 @@ func getProxyDelay(server *Server) func(w http.ResponseWriter, r *http.Request) 
 		}
 
 		proxy := r.Context().Value(CtxKeyProxy).(adapter.Outbound)
+		realTag := group.RealTag(proxy, N.NetworkTCP)
+		targetProxy := proxy
+		if realTag != "" && realTag != proxy.Tag() {
+			if leaf, loaded := server.outbound.Outbound(realTag); loaded {
+				targetProxy = leaf
+			}
+		}
+
 		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(timeout))
 		defer cancel()
 
-		delay, err := urltest.URLTest(ctx, url, proxy)
+		delay, err := urltest.URLTest(ctx, url, targetProxy)
 		defer func() {
-			realTag := group.RealTag(proxy, N.NetworkTCP)
+			if realTag == "" {
+				return
+			}
 			if err != nil {
 				server.urlTestHistory.DeleteURLTestHistory(realTag)
 			} else {

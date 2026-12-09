@@ -17,6 +17,12 @@ internal sealed interface SelectorSwitchOutcome {
     data object RequiresFullReload : SelectorSwitchOutcome
 }
 
+internal sealed interface SelectorCallbackOutcome {
+    data class Reconciled(val liveProfileId: Long) : SelectorCallbackOutcome
+    data object NoOp : SelectorCallbackOutcome
+    data object RequiresFullReload : SelectorCallbackOutcome
+}
+
 internal data class SelectorRuntimeSnapshot(
     val isConnectingOrConnected: Boolean,
     val isConnectedAndInitialized: Boolean,
@@ -66,6 +72,7 @@ internal class SelectorSwitchCoordinator(
         val currentProfileDigest = ent?.let { computeTargetDigest(it, group) }
         // Re-read runtime snapshot after suspending IO in case the service stopped or replaced ProxyInstance.
         val latest = readSnapshot() ?: return@withLock SelectorSwitchOutcome.RequiresFullReload
+        val currentCoreTag = runCatching { querySelectedCoreTag() }.getOrDefault("")
         val targetTag = latest.profileTagMap[targetProfileId]?.takeIf { it.isNotBlank() }
         val builtProfileDigest = latest.profileConfigDigests[targetProfileId] ?: ""
         val builtGroupMetaDigest = latest.selectorGroupMetaDigest
@@ -83,6 +90,7 @@ internal class SelectorSwitchCoordinator(
             currentProfileDigest = currentProfileDigest,
             builtGroupMetaDigest = builtGroupMetaDigest,
             currentGroupMetaDigest = currentGroupMetaDigest,
+            currentCoreTag = currentCoreTag,
         )
         if (action == SelectorReloadAction.SKIP_ALREADY_ACTIVE) {
             return@withLock SelectorSwitchOutcome.SkippedAlreadyActive
@@ -113,28 +121,58 @@ internal class SelectorSwitchCoordinator(
         readSnapshot: () -> SelectorRuntimeSnapshot?,
         querySelectedCoreTag: () -> String,
         loadProfile: suspend (profileId: Long) -> ProxyEntity?,
+        loadGroup: suspend (groupId: Long) -> ProxyGroup?,
+        computeTargetDigest: suspend (ProxyEntity, ProxyGroup?) -> String? = { entity, _ ->
+            computeProfileConfigDigest(entity)
+        },
         generateTitle: suspend (ProxyEntity) -> String,
         needsSync: (liveProfileId: Long, expectedTitle: String) -> Boolean,
         commitSelection: suspend (liveProfileId: Long, title: String) -> Unit,
-    ): Long? = mutex.withLock {
-        val snapshot = readSnapshot() ?: return@withLock null
+    ): SelectorCallbackOutcome = mutex.withLock {
+        val snapshot = readSnapshot() ?: return@withLock SelectorCallbackOutcome.NoOp
         if (!snapshot.isConnectingOrConnected || snapshot.runningSelectorGroupId < 0L) {
-            return@withLock null
+            return@withLock SelectorCallbackOutcome.NoOp
         }
         val liveTag = runCatching { querySelectedCoreTag() }.getOrDefault("").ifEmpty { callbackTag }
-        val liveId = snapshot.tagToProfileId[liveTag] ?: return@withLock null
-        val ent = loadProfile(liveId) ?: return@withLock null
-        // Re-verify after suspending loadProfile that the core didn't move again or shut down.
-        val latest = readSnapshot() ?: return@withLock null
-        if (!latest.isConnectingOrConnected) return@withLock null
-        val confirmedTag = runCatching { querySelectedCoreTag() }.getOrDefault("").ifEmpty { liveTag }
-        val confirmedId = latest.tagToProfileId[confirmedTag] ?: liveId
-        val confirmedEnt = if (confirmedId == ent.id) ent else (loadProfile(confirmedId) ?: return@withLock null)
-        val expectedTitle = generateTitle(confirmedEnt)
-        if (!needsSync(confirmedId, expectedTitle)) {
-            return@withLock confirmedId
+        val liveId = snapshot.tagToProfileId[liveTag]
+            ?: return@withLock SelectorCallbackOutcome.RequiresFullReload
+        val ent = loadProfile(liveId)
+        val group = loadGroup(snapshot.runningSelectorGroupId)
+
+        // Re-verify after suspending IO that the core didn't move again or shut down.
+        val latest = readSnapshot() ?: return@withLock SelectorCallbackOutcome.NoOp
+        if (!latest.isConnectingOrConnected || latest.runningSelectorGroupId < 0L) {
+            return@withLock SelectorCallbackOutcome.NoOp
         }
-        commitSelection(confirmedId, expectedTitle)
-        confirmedId
+        val confirmedTag = runCatching { querySelectedCoreTag() }.getOrDefault("").ifEmpty { liveTag }
+        val confirmedId = latest.tagToProfileId[confirmedTag]
+            ?: return@withLock SelectorCallbackOutcome.RequiresFullReload
+        val confirmedEnt = if (confirmedId == liveId) ent else loadProfile(confirmedId)
+        val confirmedGroup = if (latest.runningSelectorGroupId == snapshot.runningSelectorGroupId) {
+            group
+        } else {
+            loadGroup(latest.runningSelectorGroupId)
+        }
+        if (confirmedEnt == null ||
+            confirmedGroup == null ||
+            !confirmedGroup.isSelector ||
+            confirmedEnt.groupId != latest.runningSelectorGroupId
+        ) {
+            return@withLock SelectorCallbackOutcome.RequiresFullReload
+        }
+        if (computeGroupMetaDigest(confirmedGroup) != latest.selectorGroupMetaDigest) {
+            return@withLock SelectorCallbackOutcome.RequiresFullReload
+        }
+        val builtProfileDigest = latest.profileConfigDigests[confirmedId]
+        if (builtProfileDigest.isNullOrEmpty() ||
+            computeTargetDigest(confirmedEnt, confirmedGroup) != builtProfileDigest
+        ) {
+            return@withLock SelectorCallbackOutcome.RequiresFullReload
+        }
+        val expectedTitle = generateTitle(confirmedEnt)
+        if (needsSync(confirmedId, expectedTitle)) {
+            commitSelection(confirmedId, expectedTitle)
+        }
+        SelectorCallbackOutcome.Reconciled(confirmedId)
     }
 }

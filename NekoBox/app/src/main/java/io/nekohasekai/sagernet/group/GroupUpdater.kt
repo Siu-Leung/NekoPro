@@ -222,7 +222,11 @@ abstract class GroupUpdater {
         suspend fun finishUpdate(proxyGroup: ProxyGroup) {
             updating.remove(proxyGroup.id)
             progress.remove(proxyGroup.id)
-            GroupManager.postUpdate(proxyGroup)
+            if (proxyGroup.id > 0L) {
+                GroupManager.postUpdate(proxyGroup.id)
+            } else {
+                GroupManager.postUpdate(proxyGroup)
+            }
         }
 
     }

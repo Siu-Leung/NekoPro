@@ -1,6 +1,7 @@
 package cachefile
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/netip"
@@ -214,23 +215,45 @@ func (c *CacheFile) start() error {
 		return E.Cause(err, "platform chown")
 	}
 	err = db.Batch(func(tx *bbolt.Tx) error {
-		return tx.ForEach(func(name []byte, b *bbolt.Bucket) error {
-			if name[0] == 0 {
-				return b.ForEachBucket(func(k []byte) error {
+		var deleteRootBuckets [][]byte
+		err := tx.ForEach(func(name []byte, b *bbolt.Bucket) error {
+			if len(name) > 0 && name[0] == 0 {
+				isCurrentCacheID := bytes.Equal(name, c.cacheID)
+				var deleteSubBuckets [][]byte
+				err := b.ForEachBucket(func(k []byte) error {
 					bucketName := string(k)
-					if !common.Contains(bucketNameList, bucketName) {
-						_ = b.DeleteBucket(name)
+					isFakeIPBucket := strings.HasPrefix(bucketName, fakeipBucketPrefix)
+					if !(common.Contains(bucketNameList, bucketName) || isFakeIPBucket) {
+						deleteSubBuckets = append(deleteSubBuckets, append([]byte(nil), k...))
+					} else if isFakeIPBucket && isCurrentCacheID && !c.storeFakeIP {
+						deleteSubBuckets = append(deleteSubBuckets, append([]byte(nil), k...))
 					}
 					return nil
 				})
+				if err != nil {
+					return err
+				}
+				for _, k := range deleteSubBuckets {
+					_ = b.DeleteBucket(k)
+				}
 			} else {
 				bucketName := string(name)
-				if !(common.Contains(bucketNameList, bucketName) || strings.HasPrefix(bucketName, fakeipBucketPrefix)) {
-					_ = tx.DeleteBucket(name)
+				isFakeIPBucket := strings.HasPrefix(bucketName, fakeipBucketPrefix)
+				if !(common.Contains(bucketNameList, bucketName) || isFakeIPBucket) {
+					deleteRootBuckets = append(deleteRootBuckets, append([]byte(nil), name...))
+				} else if isFakeIPBucket && c.cacheID == nil && !c.storeFakeIP {
+					deleteRootBuckets = append(deleteRootBuckets, append([]byte(nil), name...))
 				}
 			}
 			return nil
 		})
+		if err != nil {
+			return err
+		}
+		for _, name := range deleteRootBuckets {
+			_ = tx.DeleteBucket(name)
+		}
+		return nil
 	})
 	if err != nil {
 		db.Close()
@@ -390,6 +413,20 @@ func (c *CacheFile) createBucket(t *bbolt.Tx, key []byte) (*bbolt.Bucket, error)
 		return nil, err
 	}
 	return bucket.CreateBucketIfNotExists(key)
+}
+
+func (c *CacheFile) deleteBucket(t *bbolt.Tx, key []byte) error {
+	if c.cacheID == nil {
+		if t.Bucket(key) == nil {
+			return nil
+		}
+		return t.DeleteBucket(key)
+	}
+	bucket := t.Bucket(c.cacheID)
+	if bucket == nil || bucket.Bucket(key) == nil {
+		return nil
+	}
+	return bucket.DeleteBucket(key)
 }
 
 func (c *CacheFile) LoadSelected(group string) string {

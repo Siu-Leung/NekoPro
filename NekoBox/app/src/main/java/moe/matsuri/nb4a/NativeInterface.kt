@@ -96,7 +96,7 @@ class NativeInterface : BoxPlatformInterface, NB4AInterface {
         DataStore.baseService?.apply {
             runOnDefaultDispatcher {
                 var targetProxyRef: io.nekohasekai.sagernet.bg.proto.ProxyInstance? = null
-                data.selectorCoordinator.reconcileCoreCallback(
+                val outcome = data.selectorCoordinator.reconcileCoreCallback(
                     callbackTag = tag,
                     readSnapshot = {
                         targetProxyRef = data.proxy
@@ -112,6 +112,12 @@ class NativeInterface : BoxPlatformInterface, NB4AInterface {
                     },
                     loadProfile = { profileId ->
                         SagerDatabase.proxyDao.getById(profileId)
+                    },
+                    loadGroup = { groupId ->
+                        SagerDatabase.groupDao.getById(groupId)
+                    },
+                    computeTargetDigest = { entity, group ->
+                        io.nekohasekai.sagernet.fmt.computeLiveProfileConfigDigestFromDb(entity, group)
                     },
                     generateTitle = { ent ->
                         ServiceNotification.genTitle(ent)
@@ -133,6 +139,13 @@ class NativeInterface : BoxPlatformInterface, NB4AInterface {
                         }
                     },
                 )
+                if (outcome is io.nekohasekai.sagernet.bg.SelectorCallbackOutcome.RequiresFullReload) {
+                    val activeProxy = targetProxyRef
+                    if (activeProxy != null && activeProxy === data.proxy) {
+                        Logs.w("Clash Dashboard selected deleted or stale outbound '$tag'; forcing full reload")
+                        reload(io.nekohasekai.sagernet.bg.ReloadReason.CoreConfigChanged)
+                    }
+                }
             }
         }
     }

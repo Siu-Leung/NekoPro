@@ -60,29 +60,35 @@ internal class SubscriptionCommitCoordinator {
         preDownloadToken: SubscriptionSnapshotToken?,
         rawContent: String?,
         userAgent: String,
+        allowOverwriteLocalEdit: Boolean = false,
         commitRoomAndDisk: suspend (commitDisk: () -> Unit) -> R,
     ): R? {
         suspend fun executeUnlocked(): R? {
+            if (!allowOverwriteLocalEdit &&
+                (preDownloadToken?.isLocalEdit == true || (groupId > 0L && store.isLocalEdit(groupId)))
+            ) {
+                return null
+            }
             if (groupId > 0L && preDownloadToken != null && !store.matchesToken(groupId, preDownloadToken)) {
                 return null
             }
             val backup = if (groupId > 0L) store.captureBackup(groupId) else null
-            var diskWritten = false
+            var diskTouchStarted = false
             return try {
                 commitRoomAndDisk {
                     if (groupId > 0L && preDownloadToken != null) {
                         if (!rawContent.isNullOrEmpty()) {
-                            check(
-                                store.saveIfUnchanged(
-                                    groupId = groupId,
-                                    expectedToken = preDownloadToken,
-                                    content = rawContent,
-                                    userAgent = userAgent,
-                                )
-                            ) {
-                                "Concurrent subscription config modification detected for group $groupId"
+                            diskTouchStarted = true
+                            val saved = store.saveIfUnchanged(
+                                groupId = groupId,
+                                expectedToken = preDownloadToken,
+                                content = rawContent,
+                                userAgent = userAgent,
+                            )
+                            if (!saved) {
+                                diskTouchStarted = false
+                                error("Concurrent subscription config modification detected for group $groupId")
                             }
-                            diskWritten = true
                         } else {
                             check(store.matchesToken(groupId, preDownloadToken)) {
                                 "Concurrent subscription config modification detected for group $groupId"
@@ -91,7 +97,7 @@ internal class SubscriptionCommitCoordinator {
                     }
                 }
             } catch (t: Throwable) {
-                if (diskWritten && groupId > 0L && backup != null) {
+                if (diskTouchStarted && groupId > 0L && backup != null) {
                     runCatching { store.restoreBackup(groupId, backup) }
                 }
                 throw t
@@ -107,8 +113,8 @@ internal class SubscriptionCommitCoordinator {
 
     /**
      * Commits a user-edited subscription configuration under [groupCommitMutex], rolling back
-     * the on-disk snapshot to its prior bytes/revision if the Room transaction throws after
-     * invoking `commitDisk`.
+     * the on-disk snapshot to its prior bytes/revision if either file write or the Room
+     * transaction throws after `commitDisk` begins touching disk.
      */
     suspend fun <R> commitLocalEditAtomically(
         store: SubscriptionConfigFileStore,
@@ -118,20 +124,20 @@ internal class SubscriptionCommitCoordinator {
     ): R {
         suspend fun executeUnlocked(): R {
             val backup = if (groupId > 0L) store.captureBackup(groupId) else null
-            var diskWritten = false
+            var diskTouchStarted = false
             return try {
                 commitRoomAndDisk {
                     if (groupId > 0L) {
+                        diskTouchStarted = true
                         store.save(
                             groupId = groupId,
                             content = editedText,
                             userAgent = SubscriptionConfigFileStore.LOCAL_EDIT_USER_AGENT,
                         )
-                        diskWritten = true
                     }
                 }
             } catch (t: Throwable) {
-                if (diskWritten && groupId > 0L && backup != null) {
+                if (diskTouchStarted && groupId > 0L && backup != null) {
                     runCatching { store.restoreBackup(groupId, backup) }
                 }
                 throw t

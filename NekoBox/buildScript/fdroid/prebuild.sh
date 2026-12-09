@@ -1,6 +1,7 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-buildScript/init/action/gradle.sh
+bash buildScript/init/action/gradle.sh
 
 # Build libcore
-buildScript/lib/core.sh
+bash buildScript/lib/core.sh

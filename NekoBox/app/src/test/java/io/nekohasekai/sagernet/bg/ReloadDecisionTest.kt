@@ -427,6 +427,7 @@ class ReloadDecisionTest {
                 readSnapshot = ::readRuntimeSnapshot,
                 querySelectedCoreTag = liveCoreSelectedTag::get,
                 loadProfile = { id -> db[id] },
+                loadGroup = { id -> if (id == 1L) group else null },
                 generateTitle = { it.displayName() },
                 needsSync = { liveId, expectedTitle ->
                     activeProfileId != liveId ||
@@ -474,11 +475,12 @@ class ReloadDecisionTest {
         addTraffic(TAG_PROXY, "uplink", 900L)
         nowMs.addAndGet(100L)
         liveCoreSelectedTag.set("Node-A")
-        val reconciledDashboardId = coordinator.reconcileCoreCallback(
+        val reconciledDashboardOutcome = coordinator.reconcileCoreCallback(
             callbackTag = "Node-A",
             readSnapshot = ::readRuntimeSnapshot,
             querySelectedCoreTag = liveCoreSelectedTag::get,
             loadProfile = { id -> db[id] },
+            loadGroup = { id -> if (id == 1L) group else null },
             generateTitle = { it.displayName() },
             needsSync = { liveId, expectedTitle ->
                 activeProfileId != liveId ||
@@ -490,7 +492,7 @@ class ReloadDecisionTest {
             commitSelection = { liveId, title -> applyCommitted(liveId, title) },
         )
 
-        assertEquals(1L, reconciledDashboardId)
+        assertEquals(SelectorCallbackOutcome.Reconciled(1L), reconciledDashboardOutcome)
         assertEquals("Node-A", liveCoreSelectedTag.get())
         assertEquals(1L, activeProfileId)
         assertEquals(1L, selectedProxy)
@@ -583,6 +585,264 @@ class ReloadDecisionTest {
             ),
             persistedHistory,
         )
+    }
+
+    @Test
+    fun reconcileCoreCallbackReturnsRequiresFullReloadOnDeletedProfileDisabledSelectorOrStaleDigest() = runTest {
+        fun makeNode(id: Long, tag: String, host: String, port: Int = 1080) =
+            ProxyEntity(id = id, groupId = 1L, type = ProxyEntity.TYPE_SOCKS).apply {
+                putBean(SOCKSBean().apply {
+                    name = tag
+                    serverAddress = host
+                    serverPort = port
+                    initializeDefaultValues()
+                })
+            }
+
+        val nodeA = makeNode(10L, "Node-A", "a.example.test")
+        val nodeBBuilt = makeNode(20L, "Node-B", "b-old.example.test")
+        val builtGroup = ProxyGroup(id = 1L, isSelector = true)
+        val builtProfileTagMap = mapOf(10L to "Node-A", 20L to "Node-B")
+        val builtTagToId = mapOf("Node-A" to 10L, "Node-B" to 20L)
+        val builtDigests = mapOf(
+            10L to computeProfileConfigDigest(nodeA),
+            20L to computeProfileConfigDigest(nodeBBuilt),
+        )
+        val builtGroupDigest = computeGroupMetaDigest(builtGroup)
+
+        val liveDb = LinkedHashMap<Long, ProxyEntity>().apply {
+            put(10L, nodeA)
+            put(20L, nodeBBuilt)
+        }
+        var liveGroup: ProxyGroup? = builtGroup
+        val liveCoreTag = AtomicReference("Node-B")
+        var committedId = 10L
+
+        val coordinator = SelectorSwitchCoordinator()
+
+        fun snapshot() = SelectorRuntimeSnapshot(
+            isConnectingOrConnected = true,
+            isConnectedAndInitialized = true,
+            activeProfileId = committedId,
+            runningSelectorGroupId = 1L,
+            profileTagMap = builtProfileTagMap,
+            tagToProfileId = builtTagToId,
+            profileConfigDigests = builtDigests,
+            selectorGroupMetaDigest = builtGroupDigest,
+        )
+
+        suspend fun runReconcile(tag: String): SelectorCallbackOutcome =
+            coordinator.reconcileCoreCallback(
+                callbackTag = tag,
+                readSnapshot = ::snapshot,
+                querySelectedCoreTag = liveCoreTag::get,
+                loadProfile = { id -> liveDb[id] },
+                loadGroup = { gid -> if (gid == 1L) liveGroup else null },
+                generateTitle = { it.displayName() },
+                needsSync = { liveId, _ -> committedId != liveId },
+                commitSelection = { liveId, _ -> committedId = liveId },
+            )
+
+        // 1. Deleted target profile B in Room -> RequiresFullReload without mutating committedId!
+        liveDb.remove(20L)
+        liveCoreTag.set("Node-B")
+        assertEquals(SelectorCallbackOutcome.RequiresFullReload, runReconcile("Node-B"))
+        assertEquals(10L, committedId)
+
+        // 2. Non-active profile B modified in DB (host changed) -> RequiresFullReload!
+        liveDb[20L] = makeNode(20L, "Node-B", "b-new.example.test")
+        assertEquals(SelectorCallbackOutcome.RequiresFullReload, runReconcile("Node-B"))
+        assertEquals(10L, committedId)
+
+        // 3. Restore B's built host, but group.isSelector toggled to false in DB -> RequiresFullReload!
+        liveDb[20L] = nodeBBuilt
+        liveGroup = builtGroup.copy(isSelector = false)
+        assertEquals(SelectorCallbackOutcome.RequiresFullReload, runReconcile("Node-B"))
+        assertEquals(10L, committedId)
+
+        // 4. Unknown tag selected in core -> RequiresFullReload!
+        liveGroup = builtGroup
+        liveCoreTag.set("Unknown-Tag")
+        assertEquals(SelectorCallbackOutcome.RequiresFullReload, runReconcile("Unknown-Tag"))
+        assertEquals(10L, committedId)
+
+        // 5. Clean valid profile B + valid selector group -> Reconciled(20L)
+        liveCoreTag.set("Node-B")
+        assertEquals(SelectorCallbackOutcome.Reconciled(20L), runReconcile("Node-B"))
+        assertEquals(20L, committedId)
+    }
+
+    @Test
+    fun crossEntryDashboardToBTakesEffectThenImmediateUiSwitchBackToADoesNotSkip() = runTest {
+        fun makeNode(id: Long, tag: String) =
+            ProxyEntity(id = id, groupId = 1L, type = ProxyEntity.TYPE_SOCKS).apply {
+                putBean(SOCKSBean().apply {
+                    name = tag
+                    serverAddress = "10.0.0.$id"
+                    serverPort = 1080
+                    initializeDefaultValues()
+                })
+            }
+
+        val nodeA = makeNode(10L, "Node-A")
+        val nodeB = makeNode(20L, "Node-B")
+        val group = ProxyGroup(id = 1L, isSelector = true)
+        val db = mapOf(10L to nodeA, 20L to nodeB)
+        val profileTagMap = mapOf(10L to "Node-A", 20L to "Node-B")
+        val tagToId = mapOf("Node-A" to 10L, "Node-B" to 20L)
+        val digests = db.mapValues { (_, ent) -> computeProfileConfigDigest(ent) }
+        val groupDigest = computeGroupMetaDigest(group)
+
+        // Initial state: both Go core and Android activeProfileId are on A (10L).
+        // Now Clash Dashboard switches Go core to "Node-B", BEFORE B's async callback updates activeProfileId!
+        val liveCoreTag = AtomicReference("Node-B")
+        var activeProfileId = 10L // still A!
+        val coreSelectCalls = ArrayList<String>()
+
+        val coordinator = SelectorSwitchCoordinator()
+        val outcome = coordinator.requestUiSwitch(
+            targetProfileId = 10L, // User immediately taps A in SwitchActivity / UI!
+            readSnapshot = {
+                SelectorRuntimeSnapshot(
+                    isConnectingOrConnected = true,
+                    isConnectedAndInitialized = true,
+                    activeProfileId = activeProfileId,
+                    runningSelectorGroupId = 1L,
+                    profileTagMap = profileTagMap,
+                    tagToProfileId = tagToId,
+                    profileConfigDigests = digests,
+                    selectorGroupMetaDigest = groupDigest,
+                )
+            },
+            loadTargetAndGroup = { id, _ -> db[id] to group },
+            loadProfile = { id -> db[id] },
+            selectCoreOutbound = { tag ->
+                coreSelectCalls.add(tag)
+                liveCoreTag.set(tag)
+                true
+            },
+            querySelectedCoreTag = liveCoreTag::get,
+            generateTitle = { it.displayName() },
+            commitSelection = { liveId, _ -> activeProfileId = liveId },
+        )
+
+        // MUST NOT return SkippedAlreadyActive; MUST execute selectCoreOutbound("Node-A")!
+        assertTrue("Expected FastSwitched back to Node-A, got $outcome", outcome is SelectorSwitchOutcome.FastSwitched)
+        assertEquals(listOf("Node-A"), coreSelectCalls)
+        assertEquals("Node-A", liveCoreTag.get())
+        assertEquals(10L, activeProfileId)
+
+        // Once core tag IS "Node-A" and activeProfileId == 10L, a subsequent request for 10L skips cleanly
+        val secondOutcome = coordinator.requestUiSwitch(
+            targetProfileId = 10L,
+            readSnapshot = {
+                SelectorRuntimeSnapshot(
+                    isConnectingOrConnected = true,
+                    isConnectedAndInitialized = true,
+                    activeProfileId = activeProfileId,
+                    runningSelectorGroupId = 1L,
+                    profileTagMap = profileTagMap,
+                    tagToProfileId = tagToId,
+                    profileConfigDigests = digests,
+                    selectorGroupMetaDigest = groupDigest,
+                )
+            },
+            loadTargetAndGroup = { id, _ -> db[id] to group },
+            loadProfile = { id -> db[id] },
+            selectCoreOutbound = { tag ->
+                coreSelectCalls.add(tag)
+                liveCoreTag.set(tag)
+                true
+            },
+            querySelectedCoreTag = liveCoreTag::get,
+            generateTitle = { it.displayName() },
+            commitSelection = { liveId, _ -> activeProfileId = liveId },
+        )
+        assertEquals(SelectorSwitchOutcome.SkippedAlreadyActive, secondOutcome)
+        assertEquals(listOf("Node-A"), coreSelectCalls)
+    }
+
+    @Test
+    fun clearGroupTrafficDrainsUnreadCoreStatsWithoutResurrectionAndInvalidatesStaleSettlements() {
+        fun makeNode(id: Long, groupId: Long, tag: String, initialTx: Long = 0L, initialRx: Long = 0L) =
+            ProxyEntity(id = id, groupId = groupId, type = ProxyEntity.TYPE_SOCKS, tx = initialTx, rx = initialRx).apply {
+                putBean(SOCKSBean().apply {
+                    name = tag
+                    serverAddress = "10.0.0.$id"
+                    serverPort = 1080
+                    initializeDefaultValues()
+                })
+            }
+
+        val nodeA = makeNode(10L, groupId = 1L, tag = "Node-A", initialTx = 500L, initialRx = 900L)
+        val nodeB = makeNode(20L, groupId = 1L, tag = "Node-B")
+        val extraGroupNode = makeNode(99L, groupId = 2L, tag = "c-99-99", initialTx = 100L, initialRx = 100L)
+        val trafficMap = mapOf(
+            "Node-A" to listOf(nodeA),
+            "Node-B" to listOf(nodeB),
+            "c-99-99" to listOf(extraGroupNode),
+        )
+
+        val nowMs = AtomicLong(10_000L)
+        val coreStats = ConcurrentHashMap<String, AtomicLong>()
+        fun emitBytes(tag: String, tx: Long, rx: Long) {
+            coreStats.computeIfAbsent("$tag:uplink") { AtomicLong(0L) }.addAndGet(tx)
+            coreStats.computeIfAbsent("$tag:downlink") { AtomicLong(0L) }.addAndGet(rx)
+        }
+
+        val tracker = SelectorTrafficTracker(clockMs = nowMs::get).apply {
+            ensureInitialized(
+                trafficMap = trafficMap,
+                selectorGroupId = 1L,
+                activeProfileId = 10L,
+                queryStats = { tag, dir -> coreStats.remove("$tag:$dir")?.get() ?: 0L },
+            )
+        }
+        // Suppose extraGroupNode (group 2) is also active via a route rule
+        tracker.idMap[99L]?.ignore = false
+
+        // 1. Switch A -> B captures a pre-clear SettledProfileTraffic record for group 1 at clearGeneration = 0
+        emitBytes(TAG_PROXY, tx = 200L, rx = 300L)
+        nowMs.addAndGet(200L)
+        val preClearSettled = tracker.selectMain(20L, trafficMap, collectPersistence = true)
+        assertEquals(1, preClearSettled.size)
+        assertEquals(1L, preClearSettled[0].groupId)
+        assertEquals(0L, preClearSettled[0].clearGeneration)
+        assertFalse(tracker.isStaleSettlement(preClearSettled[0].groupId, preClearSettled[0].clearGeneration))
+
+        // 2. While on B (in group 1), core accumulates 73 unread uplink bytes and 41 unread downlink bytes
+        //    BEFORE the next 1s looper tick; group 2 also accumulates 50 bytes.
+        emitBytes(TAG_PROXY, tx = 73L, rx = 41L)
+        emitBytes("Node-B", tx = 19L, rx = 0L)
+        emitBytes("c-99-99", tx = 50L, rx = 25L)
+        nowMs.addAndGet(300L)
+
+        // 3. User taps "Clear traffic statistics" on group 1:
+        //    MUST drain core's unread 73+19 tx / 41 rx bytes FIRST, zero group 1 counters, and advance generation!
+        tracker.clearGroupTraffic(groupId = 1L, trafficMap = trafficMap)
+        assertEquals(1L, tracker.clearGenerationForGroup(1L))
+        assertEquals(0L, tracker.clearGenerationForGroup(2L))
+        assertTrue(
+            "Pre-clear settled record for group 1 MUST be marked stale",
+            tracker.isStaleSettlement(preClearSettled[0].groupId, preClearSettled[0].clearGeneration),
+        )
+
+        // 4. Zero new network traffic occurs after clearGroupTraffic -> next sampleTick & settleAllSnapshots
+        //    MUST stay 0 for group 1 (no 73-byte resurrection!), while group 2 keeps its 150 tx / 125 rx!
+        nowMs.addAndGet(1_000L)
+        val tickAfterClear = tracker.sampleTick(includeProfileSnapshots = true)
+        val snapById = tickAfterClear.perProfileSnapshots.associateBy { it.id }
+        assertEquals(0L, snapById[10L]?.tx)
+        assertEquals(0L, snapById[10L]?.rx)
+        assertEquals(0L, snapById[20L]?.tx)
+        assertEquals(0L, snapById[20L]?.rx)
+        assertEquals(150L, snapById[99L]?.tx)
+        assertEquals(125L, snapById[99L]?.rx)
+
+        val finalSettled = tracker.settleAllSnapshots()
+        assertEquals(0L to 0L, finalSettled[10L])
+        assertEquals(0L to 0L, finalSettled[20L])
+        assertEquals(150L to 125L, finalSettled[99L])
     }
 }
 

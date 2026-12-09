@@ -60,16 +60,20 @@ object GroupManager {
             DataStore.selectedProxy = 0L
         }
         SagerDatabase.proxyDao.deleteAll(groupId)
-        ProfileManager.cleanupDanglingProfileReferences(existingIds)
+        ProfileManager.cleanupDanglingProfileReferences(existingIds, affectedGroupIds = setOf(groupId))
         iterator { groupUpdated(groupId) }
     }
 
     fun rearrange(groupId: Long) {
-        val entities = SagerDatabase.proxyDao.getByGroup(groupId)
-        for (index in entities.indices) {
-            entities[index].userOrder = (index + 1).toLong()
+        SagerDatabase.instance.runInTransaction {
+            val entities = SagerDatabase.proxyDao.getByGroup(groupId)
+            for (index in entities.indices) {
+                val targetOrder = (index + 1).toLong()
+                if (entities[index].userOrder != targetOrder) {
+                    SagerDatabase.proxyDao.updateUserOrder(entities[index].id, targetOrder)
+                }
+            }
         }
-        SagerDatabase.proxyDao.updateProxy(entities)
     }
 
     suspend fun postUpdate(group: ProxyGroup) {
@@ -95,10 +99,22 @@ object GroupManager {
     }
 
     suspend fun updateGroup(group: ProxyGroup) {
+        val previous = if (group.id > 0L) SagerDatabase.groupDao.getById(group.id) else null
+        val metaChanged = previous != null &&
+            io.nekohasekai.sagernet.fmt.computeGroupMetaDigest(previous) !=
+                io.nekohasekai.sagernet.fmt.computeGroupMetaDigest(group)
         SagerDatabase.groupDao.updateGroup(group)
         iterator { groupUpdated(group) }
         if (group.type == GroupType.SUBSCRIPTION) {
             SubscriptionUpdater.reconfigureUpdater()
+        }
+        if (metaChanged && DataStore.serviceState.canStop) {
+            val deps = ProfileManager.collectActiveServiceGraphDependencies()
+            if (deps != null && (group.id == deps.activeGroupId || group.id in deps.referencedGroupIds)) {
+                io.nekohasekai.sagernet.SagerNet.reloadService(
+                    io.nekohasekai.sagernet.bg.ReloadReason.CoreConfigChanged
+                )
+            }
         }
     }
 
@@ -112,7 +128,7 @@ object GroupManager {
             SagerDatabase.groupDao.deleteById(groupId)
             SagerDatabase.proxyDao.deleteByGroup(groupId)
         }
-        ProfileManager.cleanupDanglingProfileReferences(deletedProxyIds)
+        ProfileManager.cleanupDanglingProfileReferences(deletedProxyIds, affectedGroupIds = setOf(groupId))
         io.nekohasekai.sagernet.group.SubscriptionConfigStore.delete(groupId)
         iterator { groupRemoved(groupId) }
         SubscriptionUpdater.reconfigureUpdater()
@@ -131,7 +147,7 @@ object GroupManager {
             SagerDatabase.groupDao.deleteGroup(group)
             SagerDatabase.proxyDao.deleteByGroup(group.map { it.id }.toLongArray())
         }
-        ProfileManager.cleanupDanglingProfileReferences(deletedProxyIds)
+        ProfileManager.cleanupDanglingProfileReferences(deletedProxyIds, affectedGroupIds = deletedGroupIds)
         for (proxyGroup in group) {
             io.nekohasekai.sagernet.group.SubscriptionConfigStore.delete(proxyGroup.id)
             iterator { groupRemoved(proxyGroup.id) }

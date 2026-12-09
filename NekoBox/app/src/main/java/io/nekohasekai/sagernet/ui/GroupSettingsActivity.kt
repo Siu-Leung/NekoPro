@@ -300,6 +300,11 @@ class GroupSettingsActivity(
         val customUserAgent = DataStore.subscriptionUserAgent.trim().takeIf { it.isNotEmpty() }
         val userAgents = dnsCandidateUserAgents ?: RawUpdater.DNS_CANDIDATE_USER_AGENTS
         val currentGroupId = DataStore.editingId
+        val inspectGroupId = resolveInspectionCacheGroupId(
+            editingGroupId = currentGroupId,
+            currentLink = link,
+            savedLink = savedSubscriptionLink,
+        )
         lifecycleScope.launch {
             val profile = try {
                 withContext(Dispatchers.IO) {
@@ -308,8 +313,8 @@ class GroupSettingsActivity(
                         userAgents = userAgents,
                         forceProxy = forceProxy,
                         customUserAgent = if (dnsCandidateUserAgents == null) customUserAgent else null,
-                        groupId = currentGroupId,
-                        preferCached = dnsCandidateUserAgents == null && link == savedSubscriptionLink,
+                        groupId = inspectGroupId,
+                        preferCached = dnsCandidateUserAgents == null && inspectGroupId > 0L,
                     )
                 }
             } catch (e: CancellationException) {
@@ -834,4 +839,14 @@ internal fun resolveGroupDnsAfterSubEditorReturn(
         savedAdoptedDns = nextSavedAdoptedDns,
         dirty = wasDirty,
     )
+}
+
+internal fun resolveInspectionCacheGroupId(
+    editingGroupId: Long,
+    currentLink: String,
+    savedLink: String,
+): Long = if (editingGroupId > 0L && currentLink.trim() == savedLink.trim()) {
+    editingGroupId
+} else {
+    -1L
 }

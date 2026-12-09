@@ -704,6 +704,12 @@ data class ProxyEntity(
             rx: Long,
         ): Int
 
+        @Query("UPDATE proxy_entities SET userOrder = :userOrder WHERE id = :proxyId")
+        fun updateUserOrder(
+            proxyId: Long,
+            userOrder: Long,
+        ): Int
+
         @Query("UPDATE proxy_entities SET tx = 0, rx = 0 WHERE groupId = :groupId")
         fun clearTrafficByGroup(groupId: Long): Int
 

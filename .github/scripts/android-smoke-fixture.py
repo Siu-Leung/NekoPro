@@ -60,22 +60,38 @@ class SocksHandler(socketserver.StreamRequestHandler):
     rbufsize = 0
     label = "SOCKS"
 
+    def read_exact(self, size):
+        chunks = bytearray()
+        while len(chunks) < size:
+            chunk = self.rfile.read(size - len(chunks))
+            if not chunk:
+                return bytes(chunks)
+            chunks.extend(chunk)
+        return bytes(chunks)
+
     def handle(self):
         self.connection.settimeout(15)
-        greeting = self.rfile.read(2)
+        greeting = self.read_exact(2)
         if len(greeting) != 2 or greeting[0] != 5:
             return
-        if 0 not in self.rfile.read(greeting[1]):
+        methods = self.read_exact(greeting[1])
+        if len(methods) != greeting[1] or 0 not in methods:
             self.wfile.write(b"\x05\xff")
             return
         self.wfile.write(b"\x05\x00")
-        if self.rfile.read(4) != b"\x05\x01\x00\x03":
+        if self.read_exact(4) != b"\x05\x01\x00\x03":
             return
-        length = self.rfile.read(1)
+        length = self.read_exact(1)
         if not length:
             return
-        host = self.rfile.read(length[0]).lower()
-        port = int.from_bytes(self.rfile.read(2), "big")
+        raw_host = self.read_exact(length[0])
+        if len(raw_host) != length[0]:
+            return
+        host = raw_host.lower()
+        raw_port = self.read_exact(2)
+        if len(raw_port) != 2:
+            return
+        port = int.from_bytes(raw_port, "big")
         if (host, port) != (HOST, HTTPS_PORT):
             self.wfile.write(b"\x05\x02\x00\x01" + bytes(6))
             return

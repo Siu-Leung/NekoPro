@@ -72,6 +72,98 @@ object ProfileManager {
         }
     }
 
+    internal data class ActiveServiceGraphDependencies(
+        val activeProfileIds: Set<Long>,
+        val activeGroupId: Long,
+        val activeGroupIsSelector: Boolean,
+        val referencedProfileIds: Set<Long>,
+        val referencedGroupIds: Set<Long>,
+    )
+
+    internal fun collectActiveServiceGraphDependencies(): ActiveServiceGraphDependencies? {
+        if (!DataStore.serviceState.canStop) return null
+        val currentId = DataStore.currentProfile
+        val selectedId = DataStore.selectedProxy
+        val activeIds = buildSet {
+            if (currentId > 0L) add(currentId)
+            if (selectedId > 0L) add(selectedId)
+        }
+        val primaryId = currentId.takeIf { it > 0L } ?: selectedId
+        val activeEnt = if (primaryId > 0L) SagerDatabase.proxyDao.getById(primaryId) else null
+        if (activeEnt == null) {
+            return ActiveServiceGraphDependencies(
+                activeProfileIds = activeIds,
+                activeGroupId = -1L,
+                activeGroupIsSelector = false,
+                referencedProfileIds = activeIds,
+                referencedGroupIds = emptySet(),
+            )
+        }
+        val groupCache = HashMap<Long, ProxyGroup?>()
+        fun getGroupCached(gid: Long): ProxyGroup? =
+            groupCache.getOrPut(gid) { SagerDatabase.groupDao.getById(gid) }
+
+        val activeGroup = getGroupCached(activeEnt.groupId)
+        val isSelector = activeGroup?.isSelector == true
+
+        val refProfiles = LinkedHashSet<Long>(activeIds)
+        val refGroups = LinkedHashSet<Long>()
+        val queue = java.util.ArrayDeque<ProxyEntity>()
+        val visited = HashSet<Long>()
+
+        fun enqueueEntity(ent: ProxyEntity?) {
+            if (ent == null || ent.id <= 0L || !visited.add(ent.id)) return
+            queue.offer(ent)
+        }
+
+        fun enqueueById(id: Long) {
+            if (id <= 0L || id in visited) return
+            refProfiles.add(id)
+            SagerDatabase.proxyDao.getById(id)?.let(::enqueueEntity)
+        }
+
+        if (isSelector && activeGroup != null) {
+            refGroups.add(activeGroup.id)
+            SagerDatabase.proxyDao.getByGroup(activeGroup.id).forEach(::enqueueEntity)
+        } else {
+            enqueueEntity(activeEnt)
+        }
+
+        if (DataStore.routeMode != 1) {
+            SagerDatabase.rulesDao.enabledRules().forEach { rule ->
+                if (rule.outbound > 0L) {
+                    enqueueById(rule.outbound)
+                }
+            }
+        }
+
+        while (true) {
+            val ent = queue.poll() ?: break
+            refProfiles.add(ent.id)
+            refGroups.add(ent.groupId)
+            val grp = getGroupCached(ent.groupId)
+            if (grp != null) {
+                if (grp.frontProxy > 0L && grp.frontProxy != ent.id) {
+                    enqueueById(grp.frontProxy)
+                }
+                if (grp.landingProxy > 0L && grp.landingProxy != ent.id) {
+                    enqueueById(grp.landingProxy)
+                }
+            }
+            if (ent.type == ProxyEntity.TYPE_CHAIN) {
+                ent.chainBean?.proxies?.forEach(::enqueueById)
+            }
+        }
+
+        return ActiveServiceGraphDependencies(
+            activeProfileIds = activeIds,
+            activeGroupId = activeEnt.groupId,
+            activeGroupIsSelector = isSelector,
+            referencedProfileIds = refProfiles,
+            referencedGroupIds = refGroups,
+        )
+    }
+
     suspend fun createProfile(groupId: Long, bean: AbstractBean): ProxyEntity {
         bean.applyDefaultValues()
 
@@ -82,18 +174,57 @@ object ProfileManager {
         }
         profile.id = SagerDatabase.proxyDao.addProxy(profile)
         iterator { onAdd(profile) }
+        val deps = collectActiveServiceGraphDependencies()
+        if (deps != null && deps.activeGroupIsSelector && deps.activeGroupId == groupId) {
+            io.nekohasekai.sagernet.SagerNet.reloadService(
+                io.nekohasekai.sagernet.bg.ReloadReason.CoreConfigChanged
+            )
+        }
         return profile
     }
 
     suspend fun updateProfile(profile: ProxyEntity) {
+        val oldGroupId = if (profile.id > 0L && DataStore.serviceState.canStop) {
+            SagerDatabase.proxyDao.getById(profile.id)?.groupId
+        } else {
+            null
+        }
+        val preDeps = collectActiveServiceGraphDependencies()
         SagerDatabase.proxyDao.updateProxy(profile)
         iterator { onUpdated(profile, false) }
+        if (preDeps != null) {
+            val movedGroups = oldGroupId != null && oldGroupId != profile.groupId
+            // ProfileSettingsActivity.saveAndExit explicitly stops the service when editing DataStore.selectedProxy in place.
+            val stoppedByEditor = profile.id == DataStore.selectedProxy && !movedGroups
+            val affectsRunningGraph =
+                profile.id in preDeps.referencedProfileIds ||
+                    (preDeps.activeGroupIsSelector &&
+                        (profile.groupId == preDeps.activeGroupId || oldGroupId == preDeps.activeGroupId))
+            if (!stoppedByEditor && affectsRunningGraph) {
+                io.nekohasekai.sagernet.SagerNet.reloadService(
+                    io.nekohasekai.sagernet.bg.ReloadReason.CoreConfigChanged
+                )
+            }
+        }
     }
 
     suspend fun updateProfile(profiles: List<ProxyEntity>) {
+        val preDeps = collectActiveServiceGraphDependencies()
         SagerDatabase.proxyDao.updateProxy(profiles)
         profiles.forEach {
             iterator { onUpdated(it, false) }
+        }
+        if (preDeps != null) {
+            val affectsRunningGraph = profiles.any { p ->
+                p.id != DataStore.selectedProxy &&
+                    (p.id in preDeps.referencedProfileIds ||
+                        (preDeps.activeGroupIsSelector && p.groupId == preDeps.activeGroupId))
+            }
+            if (affectsRunningGraph) {
+                io.nekohasekai.sagernet.SagerNet.reloadService(
+                    io.nekohasekai.sagernet.bg.ReloadReason.CoreConfigChanged
+                )
+            }
         }
     }
 
@@ -102,37 +233,45 @@ object ProfileManager {
         iterator { onUpdated(TrafficData(id = profileId, rx = rx, tx = tx)) }
     }
 
-    suspend fun cleanupDanglingProfileReferences(deletedIds: Set<Long>) {
+    suspend fun cleanupDanglingProfileReferences(
+        deletedIds: Set<Long>,
+        affectedGroupIds: Set<Long> = emptySet(),
+        triggerReloadIfActiveAffected: Boolean = true,
+    ) {
         val positiveIds = deletedIds.filter { it > 0L }.toSet()
-        if (positiveIds.isEmpty()) return
-        val idList = positiveIds.toList()
+        if (positiveIds.isEmpty() && affectedGroupIds.isEmpty()) return
 
-        val affectedRules = SagerDatabase.rulesDao.getRulesByOutbounds(idList)
-        if (affectedRules.isNotEmpty()) {
-            SagerDatabase.rulesDao.resetOutboundForDeletedProfiles(idList)
-            affectedRules.forEach { rule ->
-                rule.outbound = 0L
-                ruleIterator { onUpdated(rule) }
+        var rulesChanged = false
+        if (positiveIds.isNotEmpty()) {
+            val idList = positiveIds.toList()
+            val affectedRules = SagerDatabase.rulesDao.getRulesByOutbounds(idList)
+            if (affectedRules.isNotEmpty()) {
+                rulesChanged = true
+                SagerDatabase.rulesDao.resetOutboundForDeletedProfiles(idList)
+                affectedRules.forEach { rule ->
+                    rule.outbound = 0L
+                    ruleIterator { onUpdated(rule) }
+                }
             }
         }
 
-        // Intentionally preserve ChainBean.proxies hop IDs when a hop profile is deleted:
-        // silently stripping a deleted hop would shorten a multi-hop chain without user consent.
-        // ConfigBuilder fails closed with an explicit missing-hop error until the user reconfigures it.
+        // Intentionally preserve both ChainBean.proxies hop IDs and ProxyGroup.frontProxy / landingProxy IDs
+        // when a referenced profile is deleted: silently stripping a deleted hop would shorten a multi-hop
+        // chain without user consent. ConfigBuilder.resolveChainHops fails closed with an explicit missing-hop
+        // error until the user reconfigures the chain or group settings.
 
-        val groups = SagerDatabase.groupDao.allGroups()
-        for (group in groups) {
-            var groupChanged = false
-            if (group.frontProxy in positiveIds) {
-                group.frontProxy = -1L
-                groupChanged = true
-            }
-            if (group.landingProxy in positiveIds) {
-                group.landingProxy = -1L
-                groupChanged = true
-            }
-            if (groupChanged) {
-                SagerDatabase.groupDao.updateGroup(group)
+        if (triggerReloadIfActiveAffected && DataStore.serviceState.canStop) {
+            val deps = collectActiveServiceGraphDependencies()
+            val activeCleared = DataStore.selectedProxy == 0L ||
+                (deps != null && positiveIds.any { it in deps.activeProfileIds })
+            val affectsSelectorMembership =
+                deps != null && deps.activeGroupIsSelector && affectedGroupIds.contains(deps.activeGroupId)
+            val affectsReferencedHops =
+                deps != null && positiveIds.any { it in deps.referencedProfileIds }
+            if (activeCleared || rulesChanged || affectsSelectorMembership || affectsReferencedHops) {
+                io.nekohasekai.sagernet.SagerNet.reloadService(
+                    io.nekohasekai.sagernet.bg.ReloadReason.CoreConfigChanged
+                )
             }
         }
     }
@@ -142,7 +281,7 @@ object ProfileManager {
         if (DataStore.selectedProxy == profileId) {
             DataStore.selectedProxy = 0L
         }
-        cleanupDanglingProfileReferences(setOf(profileId))
+        cleanupDanglingProfileReferences(setOf(profileId), affectedGroupIds = setOf(groupId))
     }
 
     suspend fun deleteProfile(groupId: Long, profileId: Long) {
@@ -150,7 +289,7 @@ object ProfileManager {
         if (DataStore.selectedProxy == profileId) {
             DataStore.selectedProxy = 0L
         }
-        cleanupDanglingProfileReferences(setOf(profileId))
+        cleanupDanglingProfileReferences(setOf(profileId), affectedGroupIds = setOf(groupId))
         iterator { onRemoved(groupId, profileId) }
         if (SagerDatabase.proxyDao.countByGroup(groupId) > 1) {
             GroupManager.rearrange(groupId)

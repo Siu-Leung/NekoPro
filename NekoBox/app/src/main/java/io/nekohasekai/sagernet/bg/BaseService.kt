@@ -318,23 +318,7 @@ class BaseService {
                         },
                         computeTargetDigest = { entity, group ->
                             withContext(Dispatchers.IO) {
-                                val frontId = group?.frontProxy ?: -1L
-                                val landingId = group?.landingProxy ?: -1L
-                                if (entity.type == ProxyEntity.TYPE_CHAIN || frontId > 0L || landingId > 0L) {
-                                    runCatching {
-                                        val hops = io.nekohasekai.sagernet.fmt.resolveChainHops(
-                                            root = entity,
-                                            lookupEntities = { ids ->
-                                                SagerDatabase.proxyDao.getEntities(ids).associateBy { it.id }
-                                            },
-                                            frontProxyId = frontId,
-                                            landingProxyId = landingId,
-                                        )
-                                        io.nekohasekai.sagernet.fmt.computeProfileConfigDigest(entity, hops)
-                                    }.getOrNull()
-                                } else {
-                                    io.nekohasekai.sagernet.fmt.computeProfileConfigDigest(entity)
-                                }
+                                io.nekohasekai.sagernet.fmt.computeLiveProfileConfigDigestFromDb(entity, group)
                             }
                         },
                     )

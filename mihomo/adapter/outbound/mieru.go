@@ -25,6 +25,7 @@ type Mieru struct {
 	option *MieruOption
 	client mieruclient.Client
 	mu     sync.Mutex
+	closed bool
 }
 
 type MieruOption struct {
@@ -73,6 +74,12 @@ func (dr mieruDNSResolver) LookupIP(ctx context.Context, network, host string) (
 	return []net.IP{ip.AsSlice()}, nil
 }
 
+func (m *Mieru) isClosed() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.closed
+}
+
 // DialContext implements C.ProxyAdapter
 func (m *Mieru) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
 	if err := m.ensureClientIsRunning(); err != nil {
@@ -83,11 +90,18 @@ func (m *Mieru) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 	if err != nil {
 		return nil, fmt.Errorf("dial to %s failed: %w", addr, err)
 	}
+	if m.isClosed() {
+		_ = c.Close()
+		return nil, net.ErrClosed
+	}
 	return NewConn(c, m), nil
 }
 
 // ListenPacketContext implements C.ProxyAdapter
 func (m *Mieru) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_ C.PacketConn, err error) {
+	if m.isClosed() {
+		return nil, net.ErrClosed
+	}
 	if err = m.ResolveUDP(ctx, metadata); err != nil {
 		return nil, err
 	}
@@ -97,6 +111,10 @@ func (m *Mieru) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 	c, err := m.client.DialContext(ctx, metadata.UDPAddr())
 	if err != nil {
 		return nil, fmt.Errorf("dial to %s failed: %w", metadata.UDPAddr(), err)
+	}
+	if m.isClosed() {
+		_ = c.Close()
+		return nil, net.ErrClosed
 	}
 	return NewPacketConn(N.NewThreadSafePacketConn(mierucommon.NewUDPAssociateWrapper(mierucommon.NewPacketOverStreamTunnel(c))), m), nil
 }
@@ -116,6 +134,10 @@ func (m *Mieru) ProxyInfo() C.ProxyInfo {
 func (m *Mieru) ensureClientIsRunning() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if m.closed || m.client == nil {
+		return net.ErrClosed
+	}
 
 	if m.client.IsRunning() {
 		return nil
@@ -186,6 +208,10 @@ func NewMieru(option MieruOption) (*Mieru, error) {
 func (m *Mieru) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return nil
+	}
+	m.closed = true
 	if m.client != nil && m.client.IsRunning() {
 		return m.client.Stop()
 	}

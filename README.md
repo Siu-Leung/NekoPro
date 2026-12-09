@@ -40,12 +40,12 @@ NekoPro 是一个独立维护、面向 Android 的个人代理客户端开源派
 - 主力推荐 APK：`NekoBox-Neko-Pro-1.5.2-arm64-v8a.apk`
 - 历史版本完整记录：[`CHANGELOG.md`](CHANGELOG.md)
 
-### v1.5.3-rc2 预览版改动日志 (2026-12-09)
+### v1.5.3-rc3 预览版改动日志 (2026-12-09)
 
-- **Android 5–7（API 21–25）文件原子替换兼容修复**：移除密钥、订阅快照与根证书落盘路径中的 API 26 `java.nio.file` 调用，统一改为同目录 `0600` 临时文件 + `fd.sync()` + API 21 `Os.rename`（替换失败保留旧文件），新增 `NewApi` Fatal Lint 护栏、签名 APK DEX 字节码门禁及 Android 7.0（API 24）模拟器实机冒烟验证。
-- **节点选择、路由、嵌套代理链与流量结算一致性**：修复 Selector 分组 `A → B → A` 切回、成员或组配置变更后未选中节点防旧快照热切、快速连点与 Clash 面板切换串行对齐核心实时 `SelectedOutboundTag()`，并在切换前与停止服务前先对 `TrafficLooper` 做增量流量结算；修复嵌套代理链双重反转导致的跳序颠倒，以及已配置的组前置/落地代理或链内节点缺失时的静默缩短问题；修复固定节点规则漂移、内置标签冲突、目标应用未安装时规则扩大，以及 `Wi-Fi → 断连 → 蜂窝` 跨网连接重置。
-- **双核协议桥接与 Android 原生 DNS/VPN 加固**：拆分 `VLESS-XHTTP` / `VLESS-Encryption` 服务端信任 CA（`CustomCA`）与 mTLS 客户端证书语义，自动归一化 PEM ECH；修复 `XHTTP → Mihomo` 路径显式 `packetEncoding=none` 回落 XUDP 的问题（保留未指定时的默认 XUDP）；修复 Android 10+ 本地原生 DNS 查询 `fd` 二次关闭隐患、MASQUE `ParseNameServer` 空指针与 `h3-l4proxy` UDP 能力声明；双核保护钩子移至 `Start` 并延迟释放 Mieru 后台关闭钩子；补齐绕过局域网下的 IPv6 FakeDNS `fc00::/18` 路由，保留全局 DoH/H3 查询串与根路径 `/`，缺失 GeoSite 分类显式报错。
-- **数据并发写入、订阅文件↔Room 原子同步与备份安全**：按组互斥锁绑定「订阅快照版本 ↔ Room 事务」（失败同步回滚），`inspectSubscriptionDns` 仅在无缓存时通过 CAS 初始化；分组设置父子页通过显式 `ActivityResult` 回传已保存的 DNS 修改，进出子页不覆盖父页未保存草稿；批量测试与清流量改为按列定向更新并重置后台基线；恢复备份先提交数据库再清理旧快照并重建 WorkManager 定时任务。
+- **Android 5–7（API 21–25）文件原子替换兼容修复**：移除密钥、订阅快照与根证书落盘路径中的 API 26 `java.nio.file` 调用，统一改为同目录 `0600` 临时文件 + `fd.sync()` + API 21 `Os.rename`（替换失败保留旧文件；自定义根证书导入改为 256 KiB 有界流校验并先落盘后切换核心状态），新增 `NewApi` Fatal Lint 护栏、签名 APK DEX 字节码门禁及 Android 7.0（API 24）模拟器实机冒烟验证。
+- **节点选择、路由、嵌套代理链与流量结算一致性**：修复 Selector 分组 `A → B → A` 切回、非活动成员变更或删除使运行图即时重载（Clash 面板回调同步校验节点存在性与摘要防切旧快照/已删出站，跨入口快捷切回实时核对核心 `SelectedOutboundTag()`，同组普通节点与单跳链重名 `tag` 自动隔离），在切换前与停服前对 `TrafficLooper` 做增量结算并在清零前排空内核待采样计数；修复嵌套代理链双重反转，删除已配置的组前置/落地或链内节点时保留缺失引用显式报错（不再清 `-1` 静默短链）；修复固定节点规则漂移、内置标签冲突、目标应用未安装规则扩大与跨网连接重置。
+- **双核协议桥接、FakeIP 按组隔离与 Android 原生 DNS/VPN 加固**：`cache_file` FakeIP 正反向映射与游标按 `cache_id`（分组）子桶严格隔离；Clash API 组延迟测试绑定拨号起始的不可变叶子出站，远程 `rule-set` 在 `200 OK` 无 `ETag` 时清空旧 `ETag`；拆分 `VLESS-XHTTP` / `VLESS-Encryption` 服务端信任 CA 与 mTLS 客户端证书，兼容 Clash YAML 旧布尔键 `packet-addr` 并修复 `XHTTP → Mihomo` 显式 `packetEncoding=none`；Mieru `Close` 增加终态锁防止迟到拨号重拉起，保留 Mihomo DoH 转义路径 `RawPath`；修复 Android 10+ 原生 DNS `fd` 二次关闭隐患、MASQUE 空指针与 `h3-l4proxy` UDP 声明，缺失 GeoSite 分类显式报错。
+- **数据并发写入、订阅文件↔Room 统一版本与备份安全**：订阅刷新改为单次快照令牌读取并严禁后台刷新覆盖 `local-edit`，双文件异常无条件回滚备份；Room 事务内实时重读合并分组与节点归属字段（排序与刷新不覆盖并发修改的组名、手动 DNS、流量与测速列），原始订阅编辑器区分冷缓存预览与草稿、探测未保存草稿 URL 不污染现组缓存；分组设置父子页通过显式 `ActivityResult` 回传已保存的 DNS 修改；分应用剪贴板导入放行系统包 `android` 往返；恢复备份先提交数据库再清理旧快照并重建定时任务。
 - **19 种协议兼容、控制面安全与交互优化**：修复 Mieru 非 443 单端口 `mierus://` 往返、补注册 `mierus://` 深链与完整列表导入；修复 `Nets.toLink` 默认端口替换范围、VLESS `packetEncoding=none` 分享往返、SSH 无认证模式携带历史旧密码、AnyTLS `fp=none`、Trojan `:` 密码、Naive `extra-headers` `+` 号保真、WireGuard `peers:` 与 `+` 密钥保真、Hysteria 冒号端口段与多行 ALPN；收敛外部面板密钥注入与 Clash API CORS/PNA，统一 4 处列表跨行拖拽重排，修复编辑页冷启动进程重建恢复与空 MTU 防崩。
 
 ### v1.5.2 正式版改动日志 (2026-12-08)

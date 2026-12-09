@@ -39,6 +39,7 @@ object ReloadDecision {
         currentProfileDigest: String? = null,
         builtGroupMetaDigest: String? = null,
         currentGroupMetaDigest: String? = null,
+        currentCoreTag: String? = null,
     ): SelectorReloadAction {
         if (requiresFullRebuild(reason) || reason !is ReloadReason.SelectorOnly) {
             return SelectorReloadAction.FULL_RELOAD
@@ -52,7 +53,13 @@ object ReloadDecision {
         if (!profileDigestMatches || !groupMetaDigestMatches) {
             return SelectorReloadAction.FULL_RELOAD
         }
-        if (activeProfileId > 0L && activeProfileId == reason.profileId && isConnectingOrConnected) {
+        val coreTagMatchesTarget =
+            currentCoreTag.isNullOrEmpty() || (!targetTag.isNullOrBlank() && currentCoreTag == targetTag)
+        if (activeProfileId > 0L &&
+            activeProfileId == reason.profileId &&
+            isConnectingOrConnected &&
+            coreTagMatchesTarget
+        ) {
             return SelectorReloadAction.SKIP_ALREADY_ACTIVE
         }
         if (isConnectedAndInitialized &&

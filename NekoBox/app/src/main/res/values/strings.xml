@@ -749,4 +749,5 @@
     <string name="reset_routes_message">Are you sure you want to reset all routing rules to default?</string>
     <string name="vless_encryption">VLESS Encryption</string>
     <string name="vless_encryption_cleared_for_transport">VLESS Encryption is only supported over TCP or XHTTP and was cleared.</string>
+    <string name="profile_missing_summary">#%1$d (Missing)</string>
 </resources>

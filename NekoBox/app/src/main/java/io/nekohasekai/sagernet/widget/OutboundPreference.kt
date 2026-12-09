@@ -27,6 +27,7 @@ class OutboundPreference
                         DataStore.hideNodeAddress,
                     )
                 }
+                return context.getString(R.string.profile_missing_summary, routeOutbound)
             }
         }
         return super.getSummary()

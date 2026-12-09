@@ -1,6 +1,7 @@
 package io.nekohasekai.sagernet.fmt
 
 import io.nekohasekai.sagernet.database.ProxyEntity
+import io.nekohasekai.sagernet.database.ProxyGroup
 import io.nekohasekai.sagernet.fmt.hysteria.HysteriaBean
 import io.nekohasekai.sagernet.fmt.hysteria.parseHysteria1
 import io.nekohasekai.sagernet.fmt.hysteria.parseHysteria2
@@ -34,6 +35,7 @@ import moe.matsuri.nb4a.proxy.anytls.parseAnytls
 import moe.matsuri.nb4a.proxy.snell.parseSnell
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -520,5 +522,198 @@ class Batch4ProtocolAndChainRegressionTest {
         assertNull(keyOut.password)
         assertEquals(keyBean.privateKey, keyOut.private_key)
         assertEquals("stale-passphrase", keyOut.private_key_passphrase)
+    }
+
+    @Test
+    fun preservedGroupFrontAndLandingProxyIdsFailClosedAfterReferencedProfileDeletion() {
+        fun socksEntity(id: Long, label: String) = ProxyEntity(id = id, groupId = 1L, type = ProxyEntity.TYPE_SOCKS).apply {
+            putBean(SOCKSBean().apply {
+                name = label
+                serverAddress = "10.20.0.$id"
+                serverPort = 1080
+                initializeDefaultValues()
+            })
+        }
+
+        val nodeMain = socksEntity(10L, "Main-Node")
+        val nodeFront = socksEntity(20L, "Front-Entry")
+        val nodeLanding = socksEntity(30L, "Landing-Exit")
+        val group = ProxyGroup(
+            id = 1L,
+            frontProxy = nodeFront.id,
+            landingProxy = nodeLanding.id,
+        )
+
+        val initialDb = mapOf(
+            nodeMain.id to nodeMain,
+            nodeFront.id to nodeFront,
+            nodeLanding.id to nodeLanding,
+        )
+        assertEquals(
+            listOf(30L, 10L, 20L),
+            resolveChainHops(
+                root = nodeMain,
+                lookupEntities = { ids -> ids.mapNotNull { id -> initialDb[id]?.let { id to it } }.toMap() },
+                frontProxyId = group.frontProxy,
+                landingProxyId = group.landingProxy,
+                onWarning = {},
+            ).map { it.id },
+        )
+
+        // Delete Front-Entry (20L): group.frontProxy stays 20L (NOT reset to -1L!) -> MUST fail closed
+        val dbWithoutFront = initialDb - nodeFront.id
+        assertEquals(20L, group.frontProxy)
+        val frontDeletedErr = runCatching {
+            resolveChainHops(
+                root = nodeMain,
+                lookupEntities = { ids -> ids.mapNotNull { id -> dbWithoutFront[id]?.let { id to it } }.toMap() },
+                frontProxyId = group.frontProxy,
+                landingProxyId = group.landingProxy,
+                onWarning = {},
+            )
+        }.exceptionOrNull()
+        assertTrue(frontDeletedErr is IllegalStateException)
+        assertTrue(frontDeletedErr!!.message!!.contains("frontProxy #20"))
+
+        // Delete Landing-Exit (30L): group.landingProxy stays 30L (NOT reset to -1L!) -> MUST fail closed
+        val dbWithoutLanding = initialDb - nodeLanding.id
+        assertEquals(30L, group.landingProxy)
+        val landingDeletedErr = runCatching {
+            resolveChainHops(
+                root = nodeMain,
+                lookupEntities = { ids -> ids.mapNotNull { id -> dbWithoutLanding[id]?.let { id to it } }.toMap() },
+                frontProxyId = group.frontProxy,
+                landingProxyId = group.landingProxy,
+                onWarning = {},
+            )
+        }.exceptionOrNull()
+        assertTrue(landingDeletedErr is IllegalStateException)
+        assertTrue(landingDeletedErr!!.message!!.contains("landingProxy #30"))
+    }
+
+    @Test
+    fun selectorGroupWithStandaloneNodeAndSingleHopChainsAllocatesDistinctOutboundTags() {
+        val allocator = SelectorTagAllocator()
+        val globalOutbounds = HashMap<Long, String>()
+        val tagMap = LinkedHashMap<Long, String>()
+
+        // 1. Standalone profile A (id = 10L, name = "HK-01") builds first in selector group
+        val decisionA = resolveChainHopOutboundTag(
+            chainId = 10L,
+            index = 0,
+            lastIndex = 0,
+            hopEntityId = 10L,
+            hopDisplayName = "HK-01",
+            rootEntityDisplayName = "HK-01",
+            buildSelector = true,
+            globalOutbounds = globalOutbounds,
+            selectorCandidateTags = tagMap.values,
+            allocator = allocator,
+        )
+        assertEquals("HK-01", decisionA.tagOut)
+        assertFalse(decisionA.reusedExistingGlobal)
+        assertTrue(decisionA.recordInGlobalOutbounds)
+        globalOutbounds[10L] = decisionA.tagOut
+        tagMap[10L] = decisionA.tagOut
+
+        // 2. Single-hop Chain[A] (id = 20L, name = "Chain-HK") in the SAME selector group:
+        // MUST NOT reuse "HK-01" (which is already in tagMap.values) and MUST NOT overwrite globalOutbounds[10L]!
+        val decisionChain1 = resolveChainHopOutboundTag(
+            chainId = 20L,
+            index = 0,
+            lastIndex = 0,
+            hopEntityId = 10L,
+            hopDisplayName = "HK-01",
+            rootEntityDisplayName = "Chain-HK",
+            buildSelector = true,
+            globalOutbounds = globalOutbounds,
+            selectorCandidateTags = tagMap.values,
+            allocator = allocator,
+        )
+        assertEquals("Chain-HK", decisionChain1.tagOut)
+        assertFalse(decisionChain1.reusedExistingGlobal)
+        assertFalse(decisionChain1.recordInGlobalOutbounds)
+        assertEquals("HK-01", globalOutbounds[10L])
+        tagMap[20L] = decisionChain1.tagOut
+
+        // 3. Another single-hop Chain[A] (id = 21L) whose displayName even collides with "HK-01":
+        // still gets a distinct deduplicated selector tag "HK-01-1"!
+        val decisionChain2 = resolveChainHopOutboundTag(
+            chainId = 21L,
+            index = 0,
+            lastIndex = 0,
+            hopEntityId = 10L,
+            hopDisplayName = "HK-01",
+            rootEntityDisplayName = "HK-01",
+            buildSelector = true,
+            globalOutbounds = globalOutbounds,
+            selectorCandidateTags = tagMap.values,
+            allocator = allocator,
+        )
+        assertEquals("HK-01-1", decisionChain2.tagOut)
+        assertFalse(decisionChain2.reusedExistingGlobal)
+        assertFalse(decisionChain2.recordInGlobalOutbounds)
+        tagMap[21L] = decisionChain2.tagOut
+
+        // 4. Two-hop Chain[A -> B] (id = 30L, index 0 = exit B, index 1 = entry A):
+        // exit B gets selector tag "JP-Exit", while entry A (index = 1 != 0) cleanly reuses "HK-01" as detour!
+        val decisionTwoHopExit = resolveChainHopOutboundTag(
+            chainId = 30L,
+            index = 0,
+            lastIndex = 1,
+            hopEntityId = 11L,
+            hopDisplayName = "JP-Exit",
+            rootEntityDisplayName = "HK-to-JP",
+            buildSelector = true,
+            globalOutbounds = globalOutbounds,
+            selectorCandidateTags = tagMap.values,
+            allocator = allocator,
+        )
+        val decisionTwoHopEntry = resolveChainHopOutboundTag(
+            chainId = 30L,
+            index = 1,
+            lastIndex = 1,
+            hopEntityId = 10L,
+            hopDisplayName = "HK-01",
+            rootEntityDisplayName = "HK-to-JP",
+            buildSelector = true,
+            globalOutbounds = globalOutbounds,
+            selectorCandidateTags = tagMap.values,
+            allocator = allocator,
+        )
+        assertEquals("JP-Exit", decisionTwoHopExit.tagOut)
+        assertFalse(decisionTwoHopExit.reusedExistingGlobal)
+        assertEquals("HK-01", decisionTwoHopEntry.tagOut)
+        assertTrue(decisionTwoHopEntry.reusedExistingGlobal)
+        tagMap[30L] = decisionTwoHopExit.tagOut
+
+        // All selector outbounds in TAG_PROXY are strictly unique and tagToProfileId preserves every member!
+        val selectorOutbounds = tagMap.values.toList()
+        assertEquals(selectorOutbounds.size, selectorOutbounds.distinct().size)
+        val tagToProfileId = tagMap.entries.associate { (id, tag) -> tag to id }
+        assertEquals(4, tagToProfileId.size)
+        assertEquals(10L, tagToProfileId["HK-01"])
+        assertEquals(20L, tagToProfileId["Chain-HK"])
+        assertEquals(21L, tagToProfileId["HK-01-1"])
+        assertEquals(30L, tagToProfileId["JP-Exit"])
+    }
+
+    @Test
+    fun computeGroupMetaDigestChangesWhenIsSelectorToggles() {
+        val groupSelectorOn = ProxyGroup(
+            id = 1L,
+            isSelector = true,
+            frontProxy = 10L,
+            landingProxy = 20L,
+        ).apply {
+            saveManualNodeDns("https://doh.example/dns-query")
+        }
+        val groupSelectorOff = groupSelectorOn.copy(isSelector = false)
+
+        val digestOn = computeGroupMetaDigest(groupSelectorOn)
+        val digestOff = computeGroupMetaDigest(groupSelectorOff)
+        assertTrue(digestOn.isNotEmpty())
+        assertTrue(digestOff.isNotEmpty())
+        assertNotEquals(digestOn, digestOff)
     }
 }

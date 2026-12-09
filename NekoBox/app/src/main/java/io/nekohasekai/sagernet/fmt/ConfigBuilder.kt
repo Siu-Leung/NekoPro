@@ -70,6 +70,7 @@ class ConfigBuildResult(
     val profileConfigDigests: Map<Long, String> = emptyMap(),
     val tagToProfileId: Map<String, Long> = profileTagMap.entries.associate { (id, tag) -> tag to id },
     val selectorGroupMetaDigest: String = "",
+    val referencedProfileIds: Set<Long> = emptySet(),
 ) {
     data class IndexEntity(var chain: LinkedHashMap<Int, ProxyEntity>)
 }
@@ -89,6 +90,7 @@ fun buildConfig(
                 mapOf(proxy.id to TAG_PROXY), //
                 -1L,
                 profileConfigDigests = mapOf(proxy.id to computeProfileConfigDigest(proxy)),
+                referencedProfileIds = if (proxy.id > 0L) setOf(proxy.id) else emptySet(),
             )
         }
     }
@@ -97,6 +99,9 @@ fun buildConfig(
     val tagMap = HashMap<Long, String>()
     val profileConfigDigests = HashMap<Long, String>()
     val resolvedChainHops = HashMap<Long, List<ProxyEntity>>()
+    val referencedProfileIds = LinkedHashSet<Long>().apply {
+        if (proxy.id > 0L) add(proxy.id)
+    }
     val globalOutbounds = HashMap<Long, String>()
     val groupDirectOutbounds = LinkedHashMap<Long, String>()
     val groupNodeDnsPlan = GroupNodeDnsPlan(Logs::w)
@@ -302,6 +307,13 @@ fun buildConfig(
                 throw IllegalStateException("Empty proxy chain for ${entity.displayName()}")
             }
             resolvedChainHops[entity.id] = profileList.toList()
+            if (entity.id > 0L) referencedProfileIds.add(entity.id)
+            (entity.requireBean() as? ChainBean)?.proxies?.forEach { hopId ->
+                if (hopId > 0L) referencedProfileIds.add(hopId)
+            }
+            profileList.forEach { hop ->
+                if (hop.id > 0L) referencedProfileIds.add(hop.id)
+            }
             val chainTrafficSet = HashSet<ProxyEntity>().apply {
                 plusAssign(profileList)
                 add(entity)
@@ -359,26 +371,24 @@ fun buildConfig(
                 // first profile set as global
                 if (index == profileList.lastIndex) {
                     needGlobal = true
-                    tagOut = "g-" + proxyEntity.id
                     if (groupNodeDnsList.isEmpty()) {
                         bypassDNSBeans += proxyEntity.requireBean()
                     }
                 }
 
-                val existingGlobalTag = if (needGlobal) globalOutbounds[proxyEntity.id] else null
-                if (existingGlobalTag != null) {
-                    tagOut = existingGlobalTag
-                } else {
-                    // last profile set as "proxy"
-                    if (chainId == 0L && index == 0) {
-                        tagOut = TAG_PROXY
-                    }
-
-                    // selector human readable name
-                    if (buildSelector && index == 0) {
-                        tagOut = selectorName(bean.displayName())
-                    }
-                }
+                val tagDecision = resolveChainHopOutboundTag(
+                    chainId = chainId,
+                    index = index,
+                    lastIndex = profileList.lastIndex,
+                    hopEntityId = proxyEntity.id,
+                    hopDisplayName = bean.displayName(),
+                    rootEntityDisplayName = entity.displayName(),
+                    buildSelector = buildSelector,
+                    globalOutbounds = globalOutbounds,
+                    selectorCandidateTags = tagMap.values,
+                    allocator = selectorTagAllocator,
+                )
+                tagOut = tagDecision.tagOut
 
                 // chain rules
                 if (index > 0) {
@@ -397,12 +407,13 @@ fun buildConfig(
                 }
 
                 // now tagOut is determined
-                selectorTagAllocator.reserve(tagOut)
                 if (needGlobal) {
-                    if (existingGlobalTag != null) {
+                    if (tagDecision.reusedExistingGlobal) {
                         return@forEachIndexed
                     }
-                    globalOutbounds[proxyEntity.id] = tagOut
+                    if (tagDecision.recordInGlobalOutbounds) {
+                        globalOutbounds[proxyEntity.id] = tagOut
+                    }
                 }
 
                 if (proxyEntity.needExternal()) { // externel outbound
@@ -745,6 +756,9 @@ fun buildConfig(
                     buildSelector = buildSelector,
                     tagMap = tagMap,
                 )
+                if (rule.outbound > 0L && resolvedOutboundTag.isNotEmpty()) {
+                    referencedProfileIds.add(rule.outbound)
+                }
 
                 if (!hasNonDnsConditions) {
                     userDNSRuleList += buildUserRuleDnsRules(
@@ -957,6 +971,7 @@ fun buildConfig(
             profileConfigDigests = profileConfigDigests,
             tagToProfileId = tagMap.entries.associate { (id, tag) -> tag to id },
             selectorGroupMetaDigest = if (buildSelector) computeGroupMetaDigest(group) else "",
+            referencedProfileIds = referencedProfileIds.toSet(),
         )
     }
 
@@ -1124,10 +1139,83 @@ internal fun computeProfileConfigDigest(
     }
 }
 
+internal data class ChainHopTagDecision(
+    val tagOut: String,
+    val reusedExistingGlobal: Boolean,
+    val recordInGlobalOutbounds: Boolean,
+)
+
+internal fun resolveChainHopOutboundTag(
+    chainId: Long,
+    index: Int,
+    lastIndex: Int,
+    hopEntityId: Long,
+    hopDisplayName: String,
+    rootEntityDisplayName: String,
+    buildSelector: Boolean,
+    globalOutbounds: Map<Long, String>,
+    selectorCandidateTags: Collection<String>,
+    allocator: SelectorTagAllocator,
+): ChainHopTagDecision {
+    val needGlobal = index == lastIndex
+    val rawExistingGlobalTag = if (needGlobal) globalOutbounds[hopEntityId] else null
+    val conflictWithTopLevelSelectorCandidate =
+        buildSelector &&
+            index == 0 &&
+            rawExistingGlobalTag != null &&
+            selectorCandidateTags.contains(rawExistingGlobalTag)
+    if (rawExistingGlobalTag != null && !conflictWithTopLevelSelectorCandidate) {
+        allocator.reserve(rawExistingGlobalTag)
+        return ChainHopTagDecision(
+            tagOut = rawExistingGlobalTag,
+            reusedExistingGlobal = true,
+            recordInGlobalOutbounds = false,
+        )
+    }
+    val tagOut = when {
+        buildSelector && index == 0 -> allocator.allocate(
+            if (conflictWithTopLevelSelectorCandidate) rootEntityDisplayName else hopDisplayName
+        )
+        chainId == 0L && index == 0 -> TAG_PROXY
+        needGlobal -> "g-$hopEntityId"
+        else -> "c-$chainId-$hopEntityId"
+    }
+    allocator.reserve(tagOut)
+    return ChainHopTagDecision(
+        tagOut = tagOut,
+        reusedExistingGlobal = false,
+        recordInGlobalOutbounds = needGlobal && rawExistingGlobalTag == null,
+    )
+}
+
+internal fun computeLiveProfileConfigDigestFromDb(
+    entity: ProxyEntity,
+    group: ProxyGroup?,
+): String? {
+    val frontId = group?.frontProxy ?: -1L
+    val landingId = group?.landingProxy ?: -1L
+    return if (entity.type == ProxyEntity.TYPE_CHAIN || frontId > 0L || landingId > 0L) {
+        runCatching {
+            val hops = resolveChainHops(
+                root = entity,
+                lookupEntities = { ids ->
+                    SagerDatabase.proxyDao.getEntities(ids).associateBy { it.id }
+                },
+                frontProxyId = frontId,
+                landingProxyId = landingId,
+            )
+            computeProfileConfigDigest(entity, hops)
+        }.getOrNull()
+    } else {
+        computeProfileConfigDigest(entity)
+    }
+}
+
 internal fun computeGroupMetaDigest(group: ProxyGroup?): String {
     if (group == null) return ""
     return sha256Hex { md ->
         val payload = buildString {
+            append("isSelector=").append(group.isSelector).append('\n')
             append("front=").append(group.frontProxy).append('\n')
             append("landing=").append(group.landingProxy).append('\n')
             group.effectiveNodeDnsList().forEach { dns ->

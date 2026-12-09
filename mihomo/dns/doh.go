@@ -215,7 +215,12 @@ func (doh *dnsOverHTTPS) exchangeHTTPS(ctx context.Context, client *http.Client,
 	}
 
 	requestUrl := *doh.url // don't modify origin url
-	requestUrl.RawQuery = fmt.Sprintf("dns=%s", base64.RawURLEncoding.EncodeToString(buf))
+	dnsParam := fmt.Sprintf("dns=%s", base64.RawURLEncoding.EncodeToString(buf))
+	if requestUrl.RawQuery != "" {
+		requestUrl.RawQuery = requestUrl.RawQuery + "&" + dnsParam
+	} else {
+		requestUrl.RawQuery = dnsParam
+	}
 	httpReq, err := http.NewRequestWithContext(ctx, method, requestUrl.String(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("creating http request to %s: %w", doh.url, err)

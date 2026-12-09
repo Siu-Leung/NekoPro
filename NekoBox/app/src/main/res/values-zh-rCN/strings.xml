@@ -666,6 +666,7 @@
     <string name="reset_routes_message">您确定要将所有路由规则重置为默认值吗？</string>
     <string name="vless_encryption">VLESS 加密</string>
     <string name="vless_encryption_cleared_for_transport">VLESS 加密仅支持 TCP 或 XHTTP 传输，已自动清除。</string>
+    <string name="profile_missing_summary">#%1$d（已删除）</string>
     <string-array name="rules_dat_provider">
         <item>官方 (SagerNet 规则库)</item>
         <item>Loyalsoldier / Sukka 推荐 (v2ray-rules-dat)</item>

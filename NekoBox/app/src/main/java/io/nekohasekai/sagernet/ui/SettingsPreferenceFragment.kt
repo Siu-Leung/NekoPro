@@ -52,20 +52,12 @@ class SettingsPreferenceFragment : PreferenceFragmentCompat() {
             val appContext = context?.applicationContext ?: return@registerForActivityResult
             runOnDefaultDispatcher {
                 runCatching {
-                    val bytes = appContext.contentResolver.openInputStream(uri)?.use { input ->
-                        val maxBytes = 256 * 1024
-                        val buf = input.readBytes()
-                        require(buf.isNotEmpty() && buf.size <= maxBytes) {
-                            "Certificate file must be between 1 byte and 256 KiB"
-                        }
-                        buf
-                    } ?: error("Unable to read selected file")
-                    val certs = CertificateFactory.getInstance("X.509")
-                        .generateCertificates(ByteArrayInputStream(bytes))
-                    require(certs.isNotEmpty()) { "No valid X.509 PEM certificate found" }
-                    check(Libcore.updateRootCACerts(bytes)) { "Core rejected PEM certificates" }
-                    val target = customRootCaFile()
-                    atomicReplaceFile(target = target, bytes = bytes, ownerOnly = true)
+                    importCustomRootCaFromStream(
+                        openStream = { appContext.contentResolver.openInputStream(uri) },
+                        targetFile = customRootCaFile(),
+                        validateCerts = ::validateX509RootCaBytes,
+                        applyToCore = Libcore::updateRootCACerts,
+                    )
                     onMainDispatcher {
                         if (!isAdded) return@onMainDispatcher
                         updateCustomRootCaSummary()
@@ -315,4 +307,60 @@ class SettingsPreferenceFragment : PreferenceFragmentCompat() {
         updateCustomRootCaSummary()
     }
 
+}
+
+internal fun validateX509RootCaBytes(bytes: ByteArray) {
+    val certs = CertificateFactory.getInstance("X.509")
+        .generateCertificates(ByteArrayInputStream(bytes))
+    require(certs.isNotEmpty()) { "No valid X.509 PEM certificate found" }
+}
+
+internal fun importCustomRootCaFromStream(
+    openStream: () -> java.io.InputStream?,
+    targetFile: java.io.File,
+    maxBytes: Int = 256 * 1024,
+    validateCerts: (ByteArray) -> Unit = ::validateX509RootCaBytes,
+    applyToCore: (ByteArray) -> Boolean,
+    atomicWrite: (java.io.File, ByteArray) -> Unit = { f, b ->
+        atomicReplaceFile(target = f, bytes = b, ownerOnly = true)
+    },
+): ByteArray {
+    require(maxBytes > 0) { "maxBytes must be positive" }
+    val stream = openStream() ?: error("Unable to read selected file")
+    val bytes = stream.use { input ->
+        val limit = maxBytes + 1
+        val out = java.io.ByteArrayOutputStream(minOf(limit, 8192))
+        val chunk = ByteArray(minOf(limit, 8192))
+        var total = 0
+        while (total < limit) {
+            val toRead = minOf(chunk.size, limit - total)
+            val n = input.read(chunk, 0, toRead)
+            if (n < 0) break
+            if (n == 0) continue
+            out.write(chunk, 0, n)
+            total += n
+        }
+        require(total in 1..maxBytes) {
+            "Certificate file must be between 1 byte and 256 KiB"
+        }
+        out.toByteArray()
+    }
+    validateCerts(bytes)
+    val previousBytes = if (targetFile.isFile) targetFile.readBytes() else null
+    atomicWrite(targetFile, bytes)
+    try {
+        check(applyToCore(bytes)) { "Core rejected PEM certificates" }
+    } catch (t: Throwable) {
+        runCatching {
+            if (previousBytes != null) {
+                atomicWrite(targetFile, previousBytes)
+            } else {
+                targetFile.delete()
+            }
+        }.onFailure { rollbackErr ->
+            t.addSuppressed(rollbackErr)
+        }
+        throw t
+    }
+    return bytes
 }

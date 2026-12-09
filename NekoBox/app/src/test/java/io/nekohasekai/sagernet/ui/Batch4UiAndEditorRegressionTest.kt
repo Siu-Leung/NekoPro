@@ -7,14 +7,23 @@ import io.nekohasekai.sagernet.ui.profile.chainTransitivelyReaches
 import io.nekohasekai.sagernet.ui.profile.isChainHopCandidateAllowed
 import io.nekohasekai.sagernet.ui.profile.isVlessEncryptionCompatibleWithTransport
 import moe.matsuri.nb4a.proxy.config.ConfigBean
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
+import java.io.IOException
+import java.io.InputStream
 
 class Batch4UiAndEditorRegressionTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
 
     private data class OrderedItem(val name: String, var userOrder: Long)
 
@@ -162,24 +171,25 @@ class Batch4UiAndEditorRegressionTest {
     }
 
     @Test
-    fun clipboardAppListParserValidatesHeaderAndPackageNamesStrictly() {
-        val valid = parseClipboardAppList("true\r\ncom.android.chrome\norg.mozilla.firefox\ncom.android.chrome\n")
+    fun clipboardAppListParserValidatesHeaderAndPackageNamesStrictlyIncludingSystemAndroidPackage() {
+        val valid = parseClipboardAppList("true\r\nandroid\ncom.android.chrome\norg.mozilla.firefox\ncom.android.chrome\nandroid\n")
         assertNotNull(valid)
         assertTrue(valid!!.bypass)
-        assertEquals(listOf("com.android.chrome", "org.mozilla.firefox"), valid.packages)
+        assertEquals(listOf("android", "com.android.chrome", "org.mozilla.firefox"), valid.packages)
 
         val emptyPackages = parseClipboardAppList("false\n")
         assertNotNull(emptyPackages)
         assertFalse(emptyPackages!!.bypass)
         assertTrue(emptyPackages.packages.isEmpty())
 
-        // Reject unrelated clipboard contents without mutating settings
+        // Reject unrelated clipboard contents and arbitrary single-segment non-"android" tokens
         assertNull(parseClipboardAppList(null))
         assertNull(parseClipboardAppList(""))
         assertNull(parseClipboardAppList("vless://00000000-0000-0000-0000-000000000001@example.com:443"))
         assertNull(parseClipboardAppList("com.android.chrome"))
         assertNull(parseClipboardAppList("true\nnot a package"))
         assertNull(parseClipboardAppList("true\nsinglesegment"))
+        assertNull(parseClipboardAppList("true\nANDROID"))
         assertNull(parseClipboardAppList("false\ncom.bad/pkg"))
     }
 
@@ -296,5 +306,211 @@ class Batch4UiAndEditorRegressionTest {
         assertFalse(case4.updateManualDnsPreference)
         assertTrue(case4.savedAdoptedDns)
         assertTrue(case4.dirty)
+    }
+
+    @Test
+    fun customRootCaImportEnforcesBoundedReadAndDiskFirstAtomicRollback() {
+        val samplePem = """
+            -----BEGIN CERTIFICATE-----
+            MIIBiDCCAS+gAwIBAgIUB3GJuX0i8wr6zRLxzak77rOspg4wCgYIKoZIzj0EAwIw
+            GjEYMBYGA1UEAwwPTmVrb1Byby1UZXN0LUNBMB4XDTI2MTIwOTEwMzgwN1oXDTM2
+            MTIwNjEwMzgwN1owGjEYMBYGA1UEAwwPTmVrb1Byby1UZXN0LUNBMFkwEwYHKoZI
+            zj0CAQYIKoZIzj0DAQcDQgAEUMR+smJRJpeV9IQBNfT0HaJ8RIbE36Ml23sF2g9V
+            qIEr7Q+y5lKIiMDwQNnVUphMWp5ka/05uwzXVwGmi3RUc6NTMFEwHQYDVR0OBBYE
+            FAyIeUFEJOI4d/60vKLGO5p6Zu/1MB8GA1UdIwQYMBaAFAyIeUFEJOI4d/60vKLG
+            O5p6Zu/1MA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDRwAwRAIgUAXTIHGX
+            AEjgf+byb65EAVFCOiVtsWVp1YbJ6Hec4Y4CIC7klIwDi12qY5RDrPTiY/L2E7TG
+            solpTRprp6zVUgnt
+            -----END CERTIFICATE-----
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        val dir = tempFolder.newFolder("custom_ca")
+        val targetFile = java.io.File(dir, "ca.pem")
+        val maxBytes = 256 * 1024
+
+        // 1. Oversized / infinite stream MUST stop reading after EXACTLY maxBytes + 1 bytes!
+        var infiniteBytesRead = 0L
+        var infiniteStreamClosed = false
+        val infiniteStream = object : InputStream() {
+            override fun read(): Int {
+                infiniteBytesRead++
+                return 'A'.code
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (len <= 0) return 0
+                for (i in 0 until len) {
+                    b[off + i] = 'A'.code.toByte()
+                }
+                infiniteBytesRead += len
+                return len
+            }
+
+            override fun close() {
+                infiniteStreamClosed = true
+            }
+        }
+        var coreCalled = false
+        val oversizeErr = runCatching {
+            importCustomRootCaFromStream(
+                openStream = { infiniteStream },
+                targetFile = targetFile,
+                maxBytes = maxBytes,
+                validateCerts = ::validateX509RootCaBytes,
+                applyToCore = {
+                    coreCalled = true
+                    true
+                },
+            )
+        }.exceptionOrNull()
+        assertTrue("Expected IllegalArgumentException for >256KiB stream, got $oversizeErr", oversizeErr is IllegalArgumentException)
+        assertEquals((maxBytes + 1).toLong(), infiniteBytesRead)
+        assertTrue(infiniteStreamClosed)
+        assertFalse(coreCalled)
+        assertFalse(targetFile.exists())
+
+        // 2. Empty (0-byte) stream is rejected with IllegalArgumentException
+        val emptyErr = runCatching {
+            importCustomRootCaFromStream(
+                openStream = { ByteArrayInputStream(ByteArray(0)) },
+                targetFile = targetFile,
+                maxBytes = maxBytes,
+                validateCerts = ::validateX509RootCaBytes,
+                applyToCore = {
+                    coreCalled = true
+                    true
+                },
+            )
+        }.exceptionOrNull()
+        assertTrue(emptyErr is IllegalArgumentException)
+        assertFalse(coreCalled)
+
+        // 3. First valid import writes ca.pem to disk and applies to core
+        var appliedCoreBytes: ByteArray? = null
+        importCustomRootCaFromStream(
+            openStream = { ByteArrayInputStream(samplePem) },
+            targetFile = targetFile,
+            maxBytes = maxBytes,
+            validateCerts = ::validateX509RootCaBytes,
+            applyToCore = { bytes ->
+                appliedCoreBytes = bytes
+                true
+            },
+        )
+        assertTrue(targetFile.isFile)
+        assertArrayEquals(samplePem, targetFile.readBytes())
+        assertArrayEquals(samplePem, appliedCoreBytes)
+
+        // 4. Disk write IOException MUST NOT invoke applyToCore and MUST leave prior ca.pem untouched!
+        val newPemCandidate = (samplePem.decodeToString() + "\n").toByteArray(Charsets.UTF_8)
+        var coreInvokedOnDiskFailure = false
+        val diskFailErr = runCatching {
+            importCustomRootCaFromStream(
+                openStream = { ByteArrayInputStream(newPemCandidate) },
+                targetFile = targetFile,
+                maxBytes = maxBytes,
+                validateCerts = ::validateX509RootCaBytes,
+                applyToCore = {
+                    coreInvokedOnDiskFailure = true
+                    true
+                },
+                atomicWrite = { _, _ ->
+                    throw IOException("Simulated disk full while writing ca.pem")
+                },
+            )
+        }.exceptionOrNull()
+        assertTrue(diskFailErr is IOException)
+        assertFalse(coreInvokedOnDiskFailure)
+        assertArrayEquals(samplePem, targetFile.readBytes())
+
+        // 5. applyToCore failure (returning false) rolls ca.pem back to exact prior bytes!
+        val coreRejectErr = runCatching {
+            importCustomRootCaFromStream(
+                openStream = { ByteArrayInputStream(newPemCandidate) },
+                targetFile = targetFile,
+                maxBytes = maxBytes,
+                validateCerts = ::validateX509RootCaBytes,
+                applyToCore = { false },
+            )
+        }.exceptionOrNull()
+        assertTrue(coreRejectErr is IllegalStateException)
+        assertArrayEquals(samplePem, targetFile.readBytes())
+
+        // 6. applyToCore failure when no prior ca.pem existed deletes newly written ca.pem!
+        val freshTarget = java.io.File(dir, "fresh_ca.pem")
+        val freshRejectErr = runCatching {
+            importCustomRootCaFromStream(
+                openStream = { ByteArrayInputStream(samplePem) },
+                targetFile = freshTarget,
+                maxBytes = maxBytes,
+                validateCerts = ::validateX509RootCaBytes,
+                applyToCore = { false },
+            )
+        }.exceptionOrNull()
+        assertTrue(freshRejectErr is IllegalStateException)
+        assertFalse(freshTarget.exists())
+    }
+
+    @Test
+    fun subscriptionEditorAutoLoadDraftGuardAndUnsavedUrlInspectionIsolation() {
+        // Cold-cache auto-load populates editor ONLY when user hasn't typed or restored a draft
+        assertTrue(
+            canPopulateAutoLoadedConfig(
+                hasUnsavedEdits = false,
+                restoredUnsavedDraft = false,
+                startEditGeneration = 0L,
+                currentEditGeneration = 0L,
+            )
+        )
+        assertFalse(
+            canPopulateAutoLoadedConfig(
+                hasUnsavedEdits = true,
+                restoredUnsavedDraft = false,
+                startEditGeneration = 0L,
+                currentEditGeneration = 1L,
+            )
+        )
+        assertFalse(
+            canPopulateAutoLoadedConfig(
+                hasUnsavedEdits = false,
+                restoredUnsavedDraft = true,
+                startEditGeneration = 1L,
+                currentEditGeneration = 1L,
+            )
+        )
+        assertFalse(
+            canPopulateAutoLoadedConfig(
+                hasUnsavedEdits = false,
+                restoredUnsavedDraft = false,
+                startEditGeneration = 0L,
+                currentEditGeneration = 2L,
+            )
+        )
+
+        // Probing an unsaved draft URL in GroupSettingsActivity passes groupId = -1L to prevent cache poisoning
+        assertEquals(
+            7L,
+            resolveInspectionCacheGroupId(
+                editingGroupId = 7L,
+                currentLink = " https://saved.example.com/sub ",
+                savedLink = "https://saved.example.com/sub",
+            ),
+        )
+        assertEquals(
+            -1L,
+            resolveInspectionCacheGroupId(
+                editingGroupId = 7L,
+                currentLink = "https://unsaved-draft-b.example.com/sub",
+                savedLink = "https://saved.example.com/sub",
+            ),
+        )
+        assertEquals(
+            -1L,
+            resolveInspectionCacheGroupId(
+                editingGroupId = 0L,
+                currentLink = "https://new-group.example.com/sub",
+                savedLink = "",
+            ),
+        )
     }
 }
