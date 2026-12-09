@@ -22,10 +22,10 @@ activity=$pkg/io.nekohasekai.sagernet.ui.MainActivity
 
 export ADB_SERIAL=$serial
 
-# Ensure enough vertical viewport height (480dp x 853dp) so both selector cards, status bar, and FAB
-# stay simultaneously visible without scrolling on the default 320x640 AVD skin.
-"${adb_cmd[@]}" shell wm size 720x1280
-"${adb_cmd[@]}" shell wm density 240
+# Suppress background AOSP/GMS app crash dialogs (e.g. "Messenger has stopped" on API 24)
+# and clear logcat so we can assert zero AndroidRuntime crashes for moe.nb4a.siu at the end.
+"${adb_cmd[@]}" shell settings put global hide_error_dialogs 1 >/dev/null 2>&1 || true
+"${adb_cmd[@]}" logcat -c || true
 
 smoke_dir=$(mktemp -d)
 fixture_pid=
@@ -68,11 +68,19 @@ else:
 }
 
 wait_for_view() {
-  local attr=$1 value=$2 xml result
+  local attr=$1 value=$2 xml result aerr_coords ax ay
   for ((attempt=0; attempt<20; attempt++)); do
-    if xml=$(ui_dump) && result=$(find_view_coords "$attr" "$value" "$xml"); then
-      printf '%s\n' "$result"
-      return 0
+    if xml=$(ui_dump); then
+      if result=$(find_view_coords "$attr" "$value" "$xml"); then
+        printf '%s\n' "$result"
+        return 0
+      fi
+      if [[ "$xml" == *"android:id/aerr_close"* && "$xml" != *"Neko"* && "$xml" != *"$pkg"* ]]; then
+        if aerr_coords=$(find_view_coords resource-id android:id/aerr_close "$xml" 2>/dev/null); then
+          read -r ax ay <<< "$aerr_coords"
+          "${adb_cmd[@]}" shell input tap "$ax" "$ay" || true
+        fi
+      fi
     fi
     sleep 1
   done
@@ -344,6 +352,11 @@ for ((attempt=0; attempt<25; attempt++)); do
         read -r vx vy <<< "$coords"
         "${adb_cmd[@]}" shell input tap "$vx" "$vy"
       fi
+    elif [[ "$xml" == *"android:id/aerr_close"* && "$xml" != *"Neko"* && "$xml" != *"$pkg"* ]]; then
+      if coords=$(find_view_coords resource-id android:id/aerr_close "$xml" 2>/dev/null); then
+        read -r vx vy <<< "$coords"
+        "${adb_cmd[@]}" shell input tap "$vx" "$vy" || true
+      fi
     fi
   fi
   sleep 1
@@ -456,5 +469,12 @@ with sqlite3.connect(sager_path) as db:
         raise SystemExit(f"Expected API24-Node-B 0 < rx < 65536 (/check only, without stealing A's 1 MiB), got tx={tx_b}, rx={rx_b}")
     print(f"Verified A12 traffic attribution in Room: Node-A tx={tx_a} rx={rx_a}, Node-B tx={tx_b} rx={rx_b}")
 PYTHON
+
+fatal_logs=$("${adb_cmd[@]}" logcat -d -s AndroidRuntime:E 2>/dev/null | tr -d '\r' || true)
+if grep -Fq "Process: $pkg" <<< "$fatal_logs"; then
+  echo "Detected AndroidRuntime crash in $pkg on Android 7.0 (API 24):" >&2
+  printf '%s\n' "$fatal_logs" >&2
+  exit 1
+fi
 
 printf 'Signed %s passed full Android 7.0 (API 24) atomic file, subscription lockstep, UI+Dashboard selector reconciliation, A12 traffic settlement, and HTTPS smoke suite.\n' "$expected_version"

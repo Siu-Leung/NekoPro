@@ -274,6 +274,7 @@ jobs:
           api-level: 24
           arch: x86_64
           target: google_apis
+          profile: Nexus 5X
           disable-linux-hw-accel: false
           script: bash .github/scripts/check-android-api24.sh
       - name: Prepare v1.2.2 upgrade baseline
