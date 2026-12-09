@@ -484,10 +484,16 @@ func NewVless(option VlessOption) (*Vless, error) {
 		}
 	}
 
-	switch option.PacketEncoding {
+	switch strings.ToLower(strings.TrimSpace(option.PacketEncoding)) {
+	case "none":
+		option.PacketAddr = false
+		option.XUDP = false
 	case "packetaddr", "packet":
 		option.PacketAddr = true
 		option.XUDP = false
+	case "xudp":
+		option.XUDP = true
+		option.PacketAddr = false
 	default: // https://github.com/XTLS/Xray-core/pull/1567#issuecomment-1407305458
 		if !option.PacketAddr {
 			option.XUDP = true

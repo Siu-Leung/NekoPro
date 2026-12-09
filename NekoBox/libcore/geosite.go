@@ -1,6 +1,7 @@
 package libcore
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -79,7 +80,7 @@ func getGeoSiteRules(code string) ([]option.HeadlessRule, error) {
 		return nil, openErr
 	}
 	if readErr != nil {
-		return nil, nil
+		return nil, fmt.Errorf("geosite code %q not found: %w", code, readErr)
 	}
 
 	var headlessRule option.DefaultHeadlessRule

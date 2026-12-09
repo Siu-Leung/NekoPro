@@ -101,12 +101,60 @@ class BaseService {
         var closeReceiverRegistered = false
 
         val binder = Binder(this)
+        val selectorMutex = Mutex()
+        internal val selectorCoordinator = SelectorSwitchCoordinator(selectorMutex)
         var connectingJob: Job? = null
         private val serviceJob = SupervisorJob()
         val serviceScope = CoroutineScope(serviceJob + Dispatchers.Main.immediate)
         var generation = 0L
         @Volatile
         var pendingRestart = false
+
+        internal fun currentSelectorSnapshot(): SelectorRuntimeSnapshot? {
+            val currentProxy = proxy ?: return null
+            val connectingOrConnected = state == State.Connecting || state == State.Connected
+            val connectedAndInitialized = state == State.Connected && currentProxy.isInitialized()
+            if (!currentProxy.isInitialized()) {
+                return SelectorRuntimeSnapshot(
+                    isConnectingOrConnected = connectingOrConnected,
+                    isConnectedAndInitialized = false,
+                    activeProfileId = currentProxy.activeProfileId,
+                    runningSelectorGroupId = -1L,
+                    profileTagMap = emptyMap(),
+                    tagToProfileId = emptyMap(),
+                    profileConfigDigests = emptyMap(),
+                    selectorGroupMetaDigest = "",
+                )
+            }
+            val cfg = currentProxy.config
+            return SelectorRuntimeSnapshot(
+                isConnectingOrConnected = connectingOrConnected,
+                isConnectedAndInitialized = connectedAndInitialized,
+                activeProfileId = currentProxy.activeProfileId,
+                runningSelectorGroupId = cfg.selectorGroupId,
+                profileTagMap = cfg.profileTagMap,
+                tagToProfileId = cfg.tagToProfileId,
+                profileConfigDigests = cfg.profileConfigDigests,
+                selectorGroupMetaDigest = cfg.selectorGroupMetaDigest,
+            )
+        }
+
+        internal suspend fun applySelectorSelection(
+            expectedProxy: ProxyInstance,
+            liveId: Long,
+            title: String,
+        ) {
+            if (proxy !== expectedProxy) return
+            expectedProxy.looper?.selectMain(liveId)
+            expectedProxy.activeProfileId = liveId
+            DataStore.selectedProxy = liveId
+            DataStore.currentProfile = liveId
+            expectedProxy.displayProfileName = title
+            notification?.postNotificationTitle(title)
+            binder.broadcast { b ->
+                b.cbSelectorUpdate(liveId)
+            }
+        }
 
         fun close() {
             serviceJob.cancel()
@@ -222,53 +270,83 @@ class BaseService {
             }
             data.serviceScope.launch {
                 val s = data.state
-                val proxy = data.proxy
-                Logs.d("reload($reason) state=$s active=${proxy?.activeProfileId ?: 0L} selected=${DataStore.selectedProxy}")
+                val initialProxy = data.proxy
+                Logs.d("reload($reason) state=$s active=${initialProxy?.activeProfileId ?: 0L} selected=${DataStore.selectedProxy}")
                 if (!ReloadDecision.requiresFullRebuild(reason) && reason is ReloadReason.SelectorOnly) {
-                    if (proxy != null && proxy.activeProfileId == reason.profileId &&
-                        (s == State.Connecting || s == State.Connected)
-                    ) {
-                        Logs.d("Skip redundant SelectorOnly reload for already active profile ${reason.profileId}")
-                        return@launch
-                    }
-                    if (s == State.Connected && proxy != null && proxy.isInitialized()) {
-                        val runningGroupId = proxy.config.selectorGroupId
-                        if (runningGroupId >= 0L) {
-                            val ent = withContext(Dispatchers.IO) {
-                                SagerDatabase.proxyDao.getById(reason.profileId)
+                    var targetProxyRef: ProxyInstance? = null
+                    val outcome = data.selectorCoordinator.requestUiSwitch(
+                        targetProfileId = reason.profileId,
+                        readSnapshot = {
+                            targetProxyRef = data.proxy
+                            data.currentSelectorSnapshot()
+                        },
+                        loadTargetAndGroup = { profileId, groupId ->
+                            withContext(Dispatchers.IO) {
+                                val ent = SagerDatabase.proxyDao.getById(profileId)
+                                val group = SagerDatabase.groupDao.getById(groupId)
+                                ent to group
                             }
-                            val tag = proxy.config.profileTagMap[reason.profileId]?.takeIf { it.isNotBlank() }
-                            val action = ReloadDecision.resolveSelectorAction(
-                                reason = reason,
-                                activeProfileId = proxy.activeProfileId,
-                                isConnectingOrConnected = data.state == State.Connecting || data.state == State.Connected,
-                                isConnectedAndInitialized = data.state == State.Connected && data.proxy === proxy && proxy.isInitialized(),
-                                runningSelectorGroupId = runningGroupId,
-                                targetGroupId = ent?.groupId,
-                                targetTag = tag,
-                            )
-                            if (action == SelectorReloadAction.SKIP_ALREADY_ACTIVE) {
-                                Logs.d("Skip redundant SelectorOnly reload for already active profile ${reason.profileId}")
-                                return@launch
+                        },
+                        loadProfile = { profileId ->
+                            withContext(Dispatchers.IO) {
+                                SagerDatabase.proxyDao.getById(profileId)
                             }
-                            if (action == SelectorReloadAction.FAST_SWITCH && ent != null && tag != null) {
-                                val switched = runCatching { proxy.box.selectOutbound(tag) }.getOrDefault(false)
-                                if (!ReloadDecision.shouldFallbackToFullReload(switched)) {
-                                    proxy.activeProfileId = reason.profileId
-                                    DataStore.selectedProxy = reason.profileId
-                                    DataStore.currentProfile = reason.profileId
-                                    proxy.looper?.selectMain(reason.profileId)
-                                    val newTitle = withContext(Dispatchers.IO) {
-                                        ServiceNotification.genTitle(ent)
-                                    }
-                                    if (data.proxy === proxy && proxy.activeProfileId == reason.profileId) {
-                                        proxy.displayProfileName = newTitle
-                                        data.notification?.postNotificationTitle(newTitle)
-                                    }
-                                    return@launch
+                        },
+                        selectCoreOutbound = { tag ->
+                            val activeProxy = targetProxyRef
+                            activeProxy != null && activeProxy === data.proxy && activeProxy.box.selectOutbound(tag)
+                        },
+                        querySelectedCoreTag = {
+                            val activeProxy = targetProxyRef
+                            if (activeProxy != null && activeProxy === data.proxy) {
+                                activeProxy.box.selectedOutboundTag()
+                            } else {
+                                ""
+                            }
+                        },
+                        generateTitle = { ent ->
+                            withContext(Dispatchers.IO) {
+                                ServiceNotification.genTitle(ent)
+                            }
+                        },
+                        commitSelection = { liveId, newTitle ->
+                            val activeProxy = targetProxyRef
+                            if (activeProxy != null) {
+                                data.applySelectorSelection(activeProxy, liveId, newTitle)
+                            }
+                        },
+                        computeTargetDigest = { entity, group ->
+                            withContext(Dispatchers.IO) {
+                                val frontId = group?.frontProxy ?: -1L
+                                val landingId = group?.landingProxy ?: -1L
+                                if (entity.type == ProxyEntity.TYPE_CHAIN || frontId > 0L || landingId > 0L) {
+                                    runCatching {
+                                        val hops = io.nekohasekai.sagernet.fmt.resolveChainHops(
+                                            root = entity,
+                                            lookupEntities = { ids ->
+                                                SagerDatabase.proxyDao.getEntities(ids).associateBy { it.id }
+                                            },
+                                            frontProxyId = frontId,
+                                            landingProxyId = landingId,
+                                        )
+                                        io.nekohasekai.sagernet.fmt.computeProfileConfigDigest(entity, hops)
+                                    }.getOrNull()
+                                } else {
+                                    io.nekohasekai.sagernet.fmt.computeProfileConfigDigest(entity)
                                 }
-                                Logs.w("SelectorOnly fast-switch failed for profile ${reason.profileId} (tag=$tag); falling back to full reload")
                             }
+                        },
+                    )
+                    when (outcome) {
+                        is SelectorSwitchOutcome.SkippedAlreadyActive -> {
+                            Logs.d("Skip redundant SelectorOnly reload for already active profile ${reason.profileId}")
+                            return@launch
+                        }
+                        is SelectorSwitchOutcome.FastSwitched -> {
+                            return@launch
+                        }
+                        is SelectorSwitchOutcome.RequiresFullReload -> {
+                            Logs.d("SelectorOnly falling back to full reload for profile ${reason.profileId}")
                         }
                     }
                 }

@@ -95,26 +95,44 @@ class NativeInterface : BoxPlatformInterface, NB4AInterface {
         Libcore.resetAllConnections(true)
         DataStore.baseService?.apply {
             runOnDefaultDispatcher {
-                val proxy = data.proxy ?: return@runOnDefaultDispatcher
-                if (!proxy.isInitialized()) return@runOnDefaultDispatcher
-                val id = proxy.config.profileTagMap
-                    .filterValues { it == tag }.keys.firstOrNull() ?: -1
-                val ent = SagerDatabase.proxyDao.getById(id) ?: return@runOnDefaultDispatcher
-                // WHY: Persist active profile directly in `:bg` so SwitchActivity and Clash API
-                // outbound switches stay consistent even when MainActivity is unbound.
-                proxy.activeProfileId = id
-                DataStore.selectedProxy = id
-                DataStore.currentProfile = id
-                // traffic & title
-                proxy.apply {
-                    looper?.selectMain(id)
-                    displayProfileName = ServiceNotification.genTitle(ent)
-                    data.notification?.postNotificationTitle(displayProfileName)
-                }
-                // post binder
-                data.binder.broadcast { b ->
-                    b.cbSelectorUpdate(id)
-                }
+                var targetProxyRef: io.nekohasekai.sagernet.bg.proto.ProxyInstance? = null
+                data.selectorCoordinator.reconcileCoreCallback(
+                    callbackTag = tag,
+                    readSnapshot = {
+                        targetProxyRef = data.proxy
+                        data.currentSelectorSnapshot()
+                    },
+                    querySelectedCoreTag = {
+                        val activeProxy = targetProxyRef
+                        if (activeProxy != null && activeProxy === data.proxy && activeProxy.isInitialized()) {
+                            activeProxy.box.selectedOutboundTag()
+                        } else {
+                            ""
+                        }
+                    },
+                    loadProfile = { profileId ->
+                        SagerDatabase.proxyDao.getById(profileId)
+                    },
+                    generateTitle = { ent ->
+                        ServiceNotification.genTitle(ent)
+                    },
+                    needsSync = { liveId, expectedTitle ->
+                        val activeProxy = targetProxyRef
+                        activeProxy != null &&
+                            activeProxy === data.proxy &&
+                            (activeProxy.activeProfileId != liveId ||
+                                DataStore.selectedProxy != liveId ||
+                                DataStore.currentProfile != liveId ||
+                                activeProxy.displayProfileName != expectedTitle ||
+                                activeProxy.looper?.let { it.isInitialized && it.selectorNowId != liveId } == true)
+                    },
+                    commitSelection = { liveId, expectedTitle ->
+                        val activeProxy = targetProxyRef
+                        if (activeProxy != null) {
+                            data.applySelectorSelection(activeProxy, liveId, expectedTitle)
+                        }
+                    },
+                )
             }
         }
     }

@@ -14,11 +14,14 @@ import io.nekohasekai.sagernet.fmt.naive.parseNaive
 import io.nekohasekai.sagernet.fmt.naive.toUri as naiveToUri
 import io.nekohasekai.sagernet.fmt.socks.SOCKSBean
 import io.nekohasekai.sagernet.fmt.socks.parseSOCKS
+import io.nekohasekai.sagernet.fmt.ssh.SSHBean
+import io.nekohasekai.sagernet.fmt.ssh.buildSingBoxOutboundSSHBean
 import io.nekohasekai.sagernet.fmt.trojan.parseTrojan
 import io.nekohasekai.sagernet.fmt.trojan_go.parseTrojanGo
 import io.nekohasekai.sagernet.fmt.tuic.parseTuic
 import io.nekohasekai.sagernet.fmt.tuic.toUri as tuicToUri
 import io.nekohasekai.sagernet.fmt.v2ray.VMessBean
+import io.nekohasekai.sagernet.fmt.v2ray.buildSingBoxOutboundStandardV2RayBean
 import io.nekohasekai.sagernet.fmt.v2ray.parseV2Ray
 import io.nekohasekai.sagernet.fmt.v2ray.toUriVMessVLESSTrojan
 import io.nekohasekai.sagernet.fmt.wireguard.WireGuardBean
@@ -26,10 +29,12 @@ import io.nekohasekai.sagernet.fmt.wireguard.parseWireGuardLink
 import io.nekohasekai.sagernet.ktx.linkBuilder
 import io.nekohasekai.sagernet.ktx.toLink
 import io.nekohasekai.sagernet.ktx.urlSafe
+import moe.matsuri.nb4a.SingBoxOptions
 import moe.matsuri.nb4a.proxy.anytls.parseAnytls
 import moe.matsuri.nb4a.proxy.snell.parseSnell
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -281,5 +286,239 @@ class Batch4ProtocolAndChainRegressionTest {
             )
         }.exceptionOrNull()
         assertTrue(emptyErr is IllegalStateException)
+    }
+
+    @Test
+    fun nestedChainsPreserveForwardHopOrderAndFailClosedOnCyclesAndMissingGroupProxies() {
+        fun socksEntity(id: Long, label: String) = ProxyEntity(id = id, type = ProxyEntity.TYPE_SOCKS).apply {
+            putBean(SOCKSBean().apply {
+                name = label
+                serverAddress = "10.10.0.$id"
+                serverPort = 1080
+                initializeDefaultValues()
+            })
+        }
+
+        fun chainEntity(id: Long, label: String, hops: List<Long>) = ProxyEntity(id = id, type = ProxyEntity.TYPE_CHAIN).apply {
+            putBean(ChainBean().apply {
+                name = label
+                proxies = hops.toMutableList()
+                initializeDefaultValues()
+            })
+        }
+
+        val a = socksEntity(1L, "A")
+        val b = socksEntity(2L, "B")
+        val c = socksEntity(3L, "C")
+        val d = socksEntity(4L, "D")
+        val f1 = socksEntity(11L, "F1")
+        val f2 = socksEntity(12L, "F2")
+        val l1 = socksEntity(21L, "L1")
+        val l2 = socksEntity(22L, "L2")
+
+        // 1. 2-level nested chain: [Inner(A -> B), C] -> forward [A, B, C] -> buildChain [C, B, A]
+        val innerAB = chainEntity(100L, "Inner-AB", listOf(1L, 2L))
+        val outerLeft = chainEntity(101L, "Outer-Left", listOf(100L, 3L))
+        // 2. 2-level nested chain: [A, Inner(B -> C)] -> forward [A, B, C] -> buildChain [C, B, A]
+        val innerBC = chainEntity(102L, "Inner-BC", listOf(2L, 3L))
+        val outerRight = chainEntity(103L, "Outer-Right", listOf(1L, 102L))
+
+        // 3. 3-level nested chain combined with chain frontProxy and chain landingProxy:
+        // FrontChain(F1->F2) -> Root(D -> L2(InnerAB(A->B) -> C)) -> LandingChain(L1->L2)
+        // Full forward: [F1, F2, D, A, B, C, L1, L2]
+        // Single-reversed buildChain order: [L2, L1, C, B, A, D, F2, F1]
+        val level2ABC = chainEntity(200L, "Level2-ABC", listOf(100L, 3L))
+        val root3Level = chainEntity(201L, "Root-DABC", listOf(4L, 200L))
+        val frontChain = chainEntity(300L, "Front-Chain", listOf(11L, 12L))
+        val landingChain = chainEntity(301L, "Landing-Chain", listOf(21L, 22L))
+
+        val db = listOf(
+            a, b, c, d, f1, f2, l1, l2,
+            innerAB, outerLeft, innerBC, outerRight,
+            level2ABC, root3Level, frontChain, landingChain,
+        ).associateBy { it.id }
+        val lookup: (List<Long>) -> Map<Long, ProxyEntity> = { ids ->
+            ids.mapNotNull { id -> db[id]?.let { id to it } }.toMap()
+        }
+
+        assertEquals(
+            listOf(3L, 2L, 1L),
+            resolveChainHops(root = outerLeft, lookupEntities = lookup, onWarning = {}).map { it.id },
+        )
+        assertEquals(
+            listOf(3L, 2L, 1L),
+            resolveChainHops(root = outerRight, lookupEntities = lookup, onWarning = {}).map { it.id },
+        )
+        assertEquals(
+            listOf(22L, 21L, 3L, 2L, 1L, 4L, 12L, 11L),
+            resolveChainHops(
+                root = root3Level,
+                lookupEntities = lookup,
+                frontProxyId = 300L,
+                landingProxyId = 301L,
+                onWarning = {},
+            ).map { it.id },
+        )
+
+        // 4. Self-id frontProxyId == root.id and landingProxyId == root.id are skipped cleanly
+        assertEquals(
+            listOf(1L),
+            resolveChainHops(
+                root = a,
+                lookupEntities = lookup,
+                frontProxyId = a.id,
+                landingProxyId = a.id,
+                onWarning = {},
+            ).map { it.id },
+        )
+
+        // 5. Missing configured frontProxyId throws IllegalStateException (fail-closed)
+        val missingFrontErr = runCatching {
+            resolveChainHops(
+                root = a,
+                lookupEntities = lookup,
+                frontProxyId = 9999L,
+                onWarning = {},
+            )
+        }.exceptionOrNull()
+        assertTrue("Expected missing frontProxy error, got $missingFrontErr", missingFrontErr is IllegalStateException)
+        assertTrue(missingFrontErr!!.message!!.contains("frontProxy #9999"))
+
+        // 6. Missing configured landingProxyId throws IllegalStateException (fail-closed)
+        val missingLandingErr = runCatching {
+            resolveChainHops(
+                root = a,
+                lookupEntities = lookup,
+                landingProxyId = 8888L,
+                onWarning = {},
+            )
+        }.exceptionOrNull()
+        assertTrue("Expected missing landingProxy error, got $missingLandingErr", missingLandingErr is IllegalStateException)
+        assertTrue(missingLandingErr!!.message!!.contains("landingProxy #8888"))
+
+        // 7. Nested cycle throws IllegalStateException (fail-closed)
+        val cycleA = chainEntity(900L, "Cycle-A", listOf(1L, 901L))
+        val cycleB = chainEntity(901L, "Cycle-B", listOf(2L, 900L))
+        val cycleDb = db + (900L to cycleA) + (901L to cycleB)
+        val cycleErr = runCatching {
+            resolveChainHops(
+                root = cycleA,
+                lookupEntities = { ids -> ids.mapNotNull { id -> cycleDb[id]?.let { id to it } }.toMap() },
+                onWarning = {},
+            )
+        }.exceptionOrNull()
+        assertTrue("Expected cycle IllegalStateException, got $cycleErr", cycleErr is IllegalStateException)
+        assertTrue(cycleErr!!.message!!.contains("Detected proxy chain cycle"))
+    }
+
+    @Test
+    fun vlessXhttpEmitsPacketEncodingNoneWhileNativeSingBoxVlessAndVmessKeepEmptyString() {
+        val xhttpNone = VMessBean().apply {
+            alterId = -1 // VLESS
+            serverAddress = "xhttp.example.test"
+            serverPort = 443
+            uuid = "00000000-0000-4000-8000-000000000001"
+            type = "xhttp"
+            security = "tls"
+            packetEncoding = 0
+            initializeDefaultValues()
+        }
+        val xhttpNoneOut = buildSingBoxOutboundStandardV2RayBean(
+            xhttpNone,
+            globalAllowInsecure = false,
+        ) as SingBoxOptions.Outbound_VLESSXHTTPOptions
+        assertEquals("none", xhttpNoneOut.packet_encoding)
+
+        val xhttpXudp = xhttpNone.clone().apply { packetEncoding = 2 }
+        val xhttpXudpOut = buildSingBoxOutboundStandardV2RayBean(
+            xhttpXudp,
+            globalAllowInsecure = false,
+        ) as SingBoxOptions.Outbound_VLESSXHTTPOptions
+        assertEquals("xudp", xhttpXudpOut.packet_encoding)
+
+        // VLESS Encryption over TCP also bridges to Mihomo Outbound_VLESSXHTTPOptions -> "none"
+        val tcpEncryptedNone = VMessBean().apply {
+            alterId = -1
+            serverAddress = "enc.example.test"
+            serverPort = 443
+            uuid = "00000000-0000-4000-8000-000000000001"
+            type = "tcp"
+            vlessEncryption = "mlkem768x25519plus.native.0rtt.testkey"
+            packetEncoding = 0
+            initializeDefaultValues()
+        }
+        val tcpEncryptedOut = buildSingBoxOutboundStandardV2RayBean(
+            tcpEncryptedNone,
+            globalAllowInsecure = false,
+        ) as SingBoxOptions.Outbound_VLESSXHTTPOptions
+        assertEquals("none", tcpEncryptedOut.packet_encoding)
+
+        // Native sing-box Outbound_VLESSOptions rejects "none" and MUST keep "" for disabled packet encoding
+        val nativeVlessNone = VMessBean().apply {
+            alterId = -1
+            serverAddress = "ws.example.test"
+            serverPort = 443
+            uuid = "00000000-0000-4000-8000-000000000001"
+            type = "ws"
+            security = "tls"
+            packetEncoding = 0
+            initializeDefaultValues()
+        }
+        val nativeVlessOut = buildSingBoxOutboundStandardV2RayBean(
+            nativeVlessNone,
+            globalAllowInsecure = false,
+        ) as SingBoxOptions.Outbound_VLESSOptions
+        assertEquals("", nativeVlessOut.packet_encoding)
+
+        // Native sing-box Outbound_VMessOptions also keeps "" for disabled packet encoding
+        val nativeVmessNone = VMessBean().apply {
+            alterId = 0
+            serverAddress = "vmess.example.test"
+            serverPort = 443
+            uuid = "00000000-0000-4000-8000-000000000001"
+            type = "ws"
+            security = "tls"
+            packetEncoding = 0
+            initializeDefaultValues()
+        }
+        val nativeVmessOut = buildSingBoxOutboundStandardV2RayBean(
+            nativeVmessNone,
+            globalAllowInsecure = false,
+        ) as SingBoxOptions.Outbound_VMessOptions
+        assertEquals("", nativeVmessOut.packet_encoding)
+    }
+
+    @Test
+    fun sshAuthTypeNoneOmitsPreviouslySavedPasswordAndPrivateKey() {
+        val noneWithStaleCredentials = SSHBean().apply {
+            serverAddress = "ssh.example.test"
+            serverPort = 22
+            username = "ubuntu"
+            authType = SSHBean.AUTH_TYPE_NONE
+            password = "stale-saved-password"
+            privateKey = "-----BEGIN OPENSSH PRIVATE KEY-----\nstale\n-----END OPENSSH PRIVATE KEY-----"
+            privateKeyPassphrase = "stale-passphrase"
+            initializeDefaultValues()
+        }
+        val noneOut = buildSingBoxOutboundSSHBean(noneWithStaleCredentials)
+        assertNull(noneOut.password)
+        assertNull(noneOut.private_key)
+        assertNull(noneOut.private_key_passphrase)
+
+        val passwordBean = noneWithStaleCredentials.clone().apply {
+            authType = SSHBean.AUTH_TYPE_PASSWORD
+        }
+        val passwordOut = buildSingBoxOutboundSSHBean(passwordBean)
+        assertEquals("stale-saved-password", passwordOut.password)
+        assertNull(passwordOut.private_key)
+        assertNull(passwordOut.private_key_passphrase)
+
+        val keyBean = noneWithStaleCredentials.clone().apply {
+            authType = SSHBean.AUTH_TYPE_PRIVATE_KEY
+        }
+        val keyOut = buildSingBoxOutboundSSHBean(keyBean)
+        assertNull(keyOut.password)
+        assertEquals(keyBean.privateKey, keyOut.private_key)
+        assertEquals("stale-passphrase", keyOut.private_key_passphrase)
     }
 }

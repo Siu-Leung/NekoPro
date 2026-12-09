@@ -38,6 +38,18 @@ class HealthHandler(http.server.BaseHTTPRequestHandler):
             self.latency_probe.wait(timeout=4)
             self.wfile.write(data[65536:])
             print("served test download", flush=True)
+        elif self.path == "/sub.yaml":
+            sub = (
+                "proxies:\n"
+                "  - { name: API24-Node-A, type: socks5, server: 10.0.2.2, port: 18080 }\n"
+                "  - { name: API24-Node-B, type: socks5, server: 10.0.2.2, port: 18080 }\n"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/yaml; charset=utf-8")
+            self.send_header("Content-Length", str(len(sub)))
+            self.end_headers()
+            self.wfile.write(sub)
+            print("served test subscription", flush=True)
         else:
             self.send_error(404)
 

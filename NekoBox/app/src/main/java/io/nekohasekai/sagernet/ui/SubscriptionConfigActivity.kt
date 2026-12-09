@@ -1,7 +1,9 @@
 package io.nekohasekai.sagernet.ui
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.DialogInterface
+import android.content.Intent
 import android.os.Bundle
 import android.text.format.Formatter
 import android.view.Menu
@@ -64,6 +66,24 @@ class SubscriptionConfigActivity : ThemedActivity() {
     private var restoredUnsavedDraft: Boolean = false
     private var isSuppressingDirtyTracking: Boolean = false
     private var isBusy: Boolean = false
+    private var manualDnsSaved: Boolean = false
+    private var savedManualDns: String = ""
+    private var adoptedDnsUpdated: Boolean = false
+    private var hasAdoptedDns: Boolean = false
+
+    private fun publishActivityResultIfNeeded() {
+        if (manualDnsSaved || adoptedDnsUpdated) {
+            setResult(
+                Activity.RESULT_OK,
+                Intent().apply {
+                    putExtra(EXTRA_MANUAL_DNS_SAVED, manualDnsSaved)
+                    putExtra(EXTRA_SAVED_MANUAL_DNS, savedManualDns)
+                    putExtra(EXTRA_ADOPTED_DNS_UPDATED, adoptedDnsUpdated)
+                    putExtra(EXTRA_HAS_ADOPTED_DNS, hasAdoptedDns)
+                },
+            )
+        }
+    }
 
     private fun draftFile(): java.io.File {
         val dir = java.io.File(cacheDir, "sub_config_drafts").apply { mkdirs() }
@@ -94,6 +114,10 @@ class SubscriptionConfigActivity : ThemedActivity() {
         super.onSaveInstanceState(outState)
         outState.putLong(STATE_GROUP_ID, groupId)
         outState.putBoolean(STATE_HAS_UNSAVED_EDITS, hasUnsavedEdits)
+        outState.putBoolean(STATE_MANUAL_DNS_SAVED, manualDnsSaved)
+        outState.putString(STATE_SAVED_MANUAL_DNS, savedManualDns)
+        outState.putBoolean(STATE_ADOPTED_DNS_UPDATED, adoptedDnsUpdated)
+        outState.putBoolean(STATE_HAS_ADOPTED_DNS, hasAdoptedDns)
         if (::binding.isInitialized && hasUnsavedEdits && groupId > 0L) {
             runCatching {
                 val file = draftFile()
@@ -117,6 +141,11 @@ class SubscriptionConfigActivity : ThemedActivity() {
             STATE_GROUP_ID,
             intent.getLongExtra(EXTRA_GROUP_ID, 0L),
         ) ?: intent.getLongExtra(EXTRA_GROUP_ID, 0L)
+        manualDnsSaved = savedInstanceState?.getBoolean(STATE_MANUAL_DNS_SAVED, false) ?: false
+        savedManualDns = savedInstanceState?.getString(STATE_SAVED_MANUAL_DNS).orEmpty()
+        adoptedDnsUpdated = savedInstanceState?.getBoolean(STATE_ADOPTED_DNS_UPDATED, false) ?: false
+        hasAdoptedDns = savedInstanceState?.getBoolean(STATE_HAS_ADOPTED_DNS, false) ?: false
+        publishActivityResultIfNeeded()
         focusDnsOnLoad = intent.getBooleanExtra(EXTRA_FOCUS_DNS, false)
         if (groupId <= 0L) {
             finish()
@@ -328,11 +357,16 @@ class SubscriptionConfigActivity : ThemedActivity() {
                 initialEndpoints = group.manualNodeDns().orEmpty(),
             ) { selectedEndpoints ->
                 lifecycleScope.launch {
-                    withContext(Dispatchers.IO) {
-                        val freshGroup = SagerDatabase.groupDao.getById(groupId) ?: return@withContext
+                    val savedState = withContext(Dispatchers.IO) {
+                        val freshGroup = SagerDatabase.groupDao.getById(groupId) ?: return@withContext null
                         freshGroup.saveManualNodeDns(selectedEndpoints)
                         GroupManager.updateGroup(freshGroup)
-                    }
+                        freshGroup.manualNodeDns().orEmpty() to !freshGroup.subscription?.adoptedNodeDns.isNullOrBlank()
+                    } ?: return@launch
+                    manualDnsSaved = true
+                    savedManualDns = savedState.first
+                    hasAdoptedDns = savedState.second
+                    publishActivityResultIfNeeded()
                     if (DataStore.serviceState.connected) {
                         SagerNet.reloadService()
                     }
@@ -446,11 +480,16 @@ class SubscriptionConfigActivity : ThemedActivity() {
         binding.configLoadingProgress.isVisible = true
         lifecycleScope.launch {
             try {
-                val committedCount = withContext(Dispatchers.IO) {
+                val (committedCount, updatedHasAdoptedDns) = withContext(Dispatchers.IO) {
                     val group = SagerDatabase.groupDao.getById(groupId)
                         ?: error("Subscription group no longer exists")
-                    RawUpdater.applyEditedSubscriptionConfig(group, editedText, byUser = true)
+                    val count = RawUpdater.applyEditedSubscriptionConfig(group, editedText, byUser = true)
+                    val updatedGroup = SagerDatabase.groupDao.getById(groupId) ?: group
+                    count to !updatedGroup.subscription?.adoptedNodeDns.isNullOrBlank()
                 }
+                adoptedDnsUpdated = true
+                hasAdoptedDns = updatedHasAdoptedDns
+                publishActivityResultIfNeeded()
                 hasUnsavedEdits = false
                 restoredUnsavedDraft = false
                 deleteDraftFile()
@@ -529,7 +568,15 @@ class SubscriptionConfigActivity : ThemedActivity() {
     companion object {
         const val EXTRA_GROUP_ID = "group_id"
         const val EXTRA_FOCUS_DNS = "focus_dns"
+        const val EXTRA_MANUAL_DNS_SAVED = "extra_manual_dns_saved"
+        const val EXTRA_SAVED_MANUAL_DNS = "extra_saved_manual_dns"
+        const val EXTRA_ADOPTED_DNS_UPDATED = "extra_adopted_dns_updated"
+        const val EXTRA_HAS_ADOPTED_DNS = "extra_has_adopted_dns"
         private const val STATE_GROUP_ID = "state_sub_config_group_id"
         private const val STATE_HAS_UNSAVED_EDITS = "state_sub_config_has_unsaved_edits"
+        private const val STATE_MANUAL_DNS_SAVED = "state_sub_config_manual_dns_saved"
+        private const val STATE_SAVED_MANUAL_DNS = "state_sub_config_saved_manual_dns"
+        private const val STATE_ADOPTED_DNS_UPDATED = "state_sub_config_adopted_dns_updated"
+        private const val STATE_HAS_ADOPTED_DNS = "state_sub_config_has_adopted_dns"
     }
 }

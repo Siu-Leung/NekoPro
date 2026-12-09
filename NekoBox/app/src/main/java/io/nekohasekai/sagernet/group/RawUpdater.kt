@@ -40,9 +40,15 @@ import androidx.room.withTransaction
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
 
 @Suppress("EXPERIMENTAL_API_USAGE")
 object RawUpdater : GroupUpdater() {
+
+    internal val commitCoordinator = SubscriptionCommitCoordinator()
+
+    internal fun groupCommitMutex(groupId: Long): Mutex =
+        commitCoordinator.groupCommitMutex(groupId)
 
     private const val CLASH_META_USER_AGENT = "clash-meta"
     private const val MAX_SUBSCRIPTION_BYTES = 8L * 1024 * 1024
@@ -146,11 +152,20 @@ object RawUpdater : GroupUpdater() {
                 }
             }
         }
+        val preInspectToken = if (groupId > 0L) {
+            SubscriptionConfigStore.snapshotToken(groupId)
+        } else {
+            null
+        }
         if (link.startsWith("content://")) {
             val content = readSubscriptionFile(link)
-            if (groupId > 0L && !SubscriptionConfigStore.isLocalEdit(groupId)) {
-                runCatching { SubscriptionConfigStore.save(groupId, content, "content-uri") }
-            }
+            commitCoordinator.seedInspectionCacheIfEmpty(
+                store = SubscriptionConfigStore.fileStore,
+                groupId = groupId,
+                preInspectToken = preInspectToken,
+                content = content,
+                userAgent = "content-uri",
+            )
             return ClashDnsCandidates.parseOrScanInteractive(content)
         }
         require(link.startsWith("http://", true) || link.startsWith("https://", true))
@@ -176,9 +191,13 @@ object RawUpdater : GroupUpdater() {
                 continue
             }
             if (profile.hasDns && profile.rows.any { it.selectable != null }) {
-                if (groupId > 0L && !downloadedBody.isNullOrBlank() && !SubscriptionConfigStore.isLocalEdit(groupId)) {
-                    runCatching { SubscriptionConfigStore.save(groupId, downloadedBody!!, userAgent) }
-                }
+                commitCoordinator.seedInspectionCacheIfEmpty(
+                    store = SubscriptionConfigStore.fileStore,
+                    groupId = groupId,
+                    preInspectToken = preInspectToken,
+                    content = downloadedBody.orEmpty(),
+                    userAgent = userAgent,
+                )
                 return profile
             }
             if (lastProfile == null || (profile.hasDns && !lastProfile.hasDns)) {
@@ -269,18 +288,30 @@ object RawUpdater : GroupUpdater() {
         } else {
             emptyList()
         }
-        if (proxyGroup.id > 0L) {
-            SubscriptionConfigStore.save(proxyGroup.id, editedText, SubscriptionConfigStore.LOCAL_EDIT_USER_AGENT)
-        }
-        return commitSubscriptionSnapshot(
+        val prepared = prepareSubscriptionProxies(
             proxyGroup = proxyGroup,
             subscription = subscription,
             initialProxies = parsedProxies,
             adoptedNodeDnsCandidate = adoptedNodeDnsCandidate,
-            userInterface = GroupManager.userInterface,
-            byUser = byUser,
-            clearAdoptedDnsWhenEmpty = true,
         )
+        val outcome = commitCoordinator.commitLocalEditAtomically(
+            store = SubscriptionConfigStore.fileStore,
+            groupId = proxyGroup.id,
+            editedText = editedText,
+        ) { commitDisk ->
+            commitPreparedSnapshotLocked(
+                proxyGroup = proxyGroup,
+                subscription = subscription,
+                prepared = prepared,
+                adoptedNodeDnsCandidate = adoptedNodeDnsCandidate,
+                userInterface = GroupManager.userInterface,
+                byUser = byUser,
+                clearAdoptedDnsWhenEmpty = true,
+                commitDisk = commitDisk,
+            )
+        }
+        outcome.runPostCommitEffects()
+        return outcome.committedCount
     }
 
     override suspend fun doUpdate(
@@ -404,48 +435,59 @@ object RawUpdater : GroupUpdater() {
             }
         }
 
-        if (proxyGroup.id > 0L && preDownloadToken != null) {
-            if (!downloadedRawText.isNullOrEmpty()) {
-                val saved = runCatching {
-                    SubscriptionConfigStore.saveIfUnchanged(
-                        groupId = proxyGroup.id,
-                        expectedToken = preDownloadToken,
-                        content = downloadedRawText!!,
-                        userAgent = winningUserAgent,
-                    )
-                }.getOrElse { err ->
-                    Logs.w(err)
-                    SubscriptionConfigStore.matchesToken(proxyGroup.id, preDownloadToken)
-                }
-                if (!saved) {
-                    Logs.i("Discarding stale subscription refresh for group ${proxyGroup.id}: newer local edit saved concurrently")
-                    return
-                }
-            } else if (!SubscriptionConfigStore.matchesToken(proxyGroup.id, preDownloadToken)) {
-                Logs.i("Discarding stale subscription refresh for group ${proxyGroup.id}: newer local edit saved concurrently")
-                return
-            }
+        if (proxyGroup.id > 0L && preDownloadToken != null && !SubscriptionConfigStore.matchesToken(proxyGroup.id, preDownloadToken)) {
+            Logs.i("Discarding stale subscription refresh for group ${proxyGroup.id}: newer local edit saved concurrently")
+            return
         }
 
-        commitSubscriptionSnapshot(
+        val prepared = prepareSubscriptionProxies(
             proxyGroup = proxyGroup,
             subscription = subscription,
             initialProxies = proxies,
             adoptedNodeDnsCandidate = adoptedNodeDnsCandidate,
-            userInterface = userInterface,
-            byUser = byUser,
         )
+
+        val outcome = commitCoordinator.commitRefreshAtomically(
+            store = SubscriptionConfigStore.fileStore,
+            groupId = proxyGroup.id,
+            preDownloadToken = preDownloadToken,
+            rawContent = downloadedRawText,
+            userAgent = winningUserAgent,
+        ) { commitDisk ->
+            commitPreparedSnapshotLocked(
+                proxyGroup = proxyGroup,
+                subscription = subscription,
+                prepared = prepared,
+                adoptedNodeDnsCandidate = adoptedNodeDnsCandidate,
+                userInterface = userInterface,
+                byUser = byUser,
+                clearAdoptedDnsWhenEmpty = false,
+                commitDisk = commitDisk,
+            )
+        }
+        if (outcome == null) {
+            Logs.i("Discarding stale subscription refresh for group ${proxyGroup.id}: newer local edit saved concurrently")
+            return
+        }
+        outcome.runPostCommitEffects()
     }
 
-    private suspend fun commitSubscriptionSnapshot(
+    private class PreparedSubscriptionProxies(
+        val proxies: List<AbstractBean>,
+        val duplicate: List<String>,
+    )
+
+    private class SubscriptionCommitOutcome(
+        val committedCount: Int,
+        val runPostCommitEffects: suspend () -> Unit,
+    )
+
+    private suspend fun prepareSubscriptionProxies(
         proxyGroup: ProxyGroup,
         subscription: SubscriptionBean,
         initialProxies: List<AbstractBean>,
         adoptedNodeDnsCandidate: List<String>,
-        userInterface: GroupManager.Interface?,
-        byUser: Boolean,
-        clearAdoptedDnsWhenEmpty: Boolean = false,
-    ): Int {
+    ): PreparedSubscriptionProxies {
         val savedManualDns = proxyGroup.manualNodeDns()
         val proxiesMap = LinkedHashMap<String, AbstractBean>()
         for (proxy in initialProxies) {
@@ -466,7 +508,6 @@ object RawUpdater : GroupUpdater() {
             forceResolve(proxies, proxyGroup.id, proxyGroup.effectiveNodeDnsList())
         }
 
-        val exists = SagerDatabase.proxyDao.getByGroup(proxyGroup.id)
         val duplicate = ArrayList<String>()
         if (subscription.deduplication == true) {
             Logs.d("Before deduplication: ${proxies.size}")
@@ -491,6 +532,23 @@ object RawUpdater : GroupUpdater() {
             uniqueProxies.retainAll(uniqueNames.keys)
             proxies = uniqueProxies.toList().map { it.bean }
         }
+        return PreparedSubscriptionProxies(proxies = proxies, duplicate = duplicate)
+    }
+
+    private suspend fun commitPreparedSnapshotLocked(
+        proxyGroup: ProxyGroup,
+        subscription: SubscriptionBean,
+        prepared: PreparedSubscriptionProxies,
+        adoptedNodeDnsCandidate: List<String>,
+        userInterface: GroupManager.Interface?,
+        byUser: Boolean,
+        clearAdoptedDnsWhenEmpty: Boolean = false,
+        commitDisk: () -> Unit,
+    ): SubscriptionCommitOutcome {
+        val savedManualDns = proxyGroup.manualNodeDns()
+        val proxies = prepared.proxies
+        val duplicate = prepared.duplicate
+        val exists = SagerDatabase.proxyDao.getByGroup(proxyGroup.id)
 
         Logs.d("New profiles: ${proxies.size}")
         val nameMap = proxies.associateBy { bean -> bean.displayName() }
@@ -595,37 +653,42 @@ object RawUpdater : GroupUpdater() {
             }
             subscription.lastUpdated = (System.currentTimeMillis() / 1000).toInt()
             SagerDatabase.groupDao.updateGroup(proxyGroup)
+            commitDisk()
         }
 
-        if (deletedIds.isNotEmpty()) {
-            runCatching {
-                io.nekohasekai.sagernet.database.ProfileManager.cleanupDanglingProfileReferences(deletedIds)
-            }.onFailure { Logs.w(it) }
-        }
+        return SubscriptionCommitOutcome(
+            committedCount = proxies.size,
+            runPostCommitEffects = {
+                if (deletedIds.isNotEmpty()) {
+                    runCatching {
+                        io.nekohasekai.sagernet.database.ProfileManager.cleanupDanglingProfileReferences(deletedIds)
+                    }.onFailure { Logs.w(it) }
+                }
 
-        if (serviceCanStop) {
-            val activeDeletedOrModified =
-                activeCurrentBefore in deletedIds ||
-                    activeSelectedBefore in deletedIds ||
-                    activeCurrentBefore in modifiedBeanIds ||
-                    activeSelectedBefore in modifiedBeanIds
-            val activeGroupDnsChanged =
-                activeProfileInThisGroup && proxyGroup.effectiveNodeDnsList() != previousEffectiveDns
-            if (activeDeletedOrModified) {
-                io.nekohasekai.sagernet.SagerNet.reloadService(
-                    io.nekohasekai.sagernet.bg.ReloadReason.CoreConfigChanged
+                if (serviceCanStop) {
+                    val activeDeletedOrModified =
+                        activeCurrentBefore in deletedIds ||
+                            activeSelectedBefore in deletedIds ||
+                            activeCurrentBefore in modifiedBeanIds ||
+                            activeSelectedBefore in modifiedBeanIds
+                    val activeGroupDnsChanged =
+                        activeProfileInThisGroup && proxyGroup.effectiveNodeDnsList() != previousEffectiveDns
+                    if (activeDeletedOrModified) {
+                        io.nekohasekai.sagernet.SagerNet.reloadService(
+                            io.nekohasekai.sagernet.bg.ReloadReason.CoreConfigChanged
+                        )
+                    } else if (activeGroupDnsChanged) {
+                        io.nekohasekai.sagernet.SagerNet.reloadService(
+                            io.nekohasekai.sagernet.bg.ReloadReason.DnsChanged
+                        )
+                    }
+                }
+
+                userInterface?.onUpdateSuccess(
+                    proxyGroup, changed, added, updated, deleted, duplicate, byUser
                 )
-            } else if (activeGroupDnsChanged) {
-                io.nekohasekai.sagernet.SagerNet.reloadService(
-                    io.nekohasekai.sagernet.bg.ReloadReason.DnsChanged
-                )
-            }
-        }
-
-        userInterface?.onUpdateSuccess(
-            proxyGroup, changed, added, updated, deleted, duplicate, byUser
+            },
         )
-        return proxies.size
     }
 
     suspend fun parseRaw(text: String, fileName: String = ""): List<AbstractBean>? =

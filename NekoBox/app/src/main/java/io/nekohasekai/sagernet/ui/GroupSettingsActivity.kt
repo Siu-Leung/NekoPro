@@ -57,8 +57,6 @@ class GroupSettingsActivity(
     private var loadingDnsCandidates = false
     private var dnsCandidatesDialog: AlertDialog? = null
     private var editorSessionToken: String = ""
-    private var awaitingSubConfigSync: Boolean = false
-    private var preSubConfigManualDns: String = ""
     private var isSyncingExternalDns: Boolean = false
 
     /** Populate the editor from Room, including manual DNS saved by older releases. */
@@ -253,9 +251,7 @@ class GroupSettingsActivity(
                     Toast.LENGTH_SHORT,
                 ).show()
             } else {
-                awaitingSubConfigSync = true
-                preSubConfigManualDns = DataStore.subscriptionNodeDns
-                startActivity(
+                editSubscriptionConfigLauncher.launch(
                     Intent(this@GroupSettingsActivity, SubscriptionConfigActivity::class.java).apply {
                         putExtra(SubscriptionConfigActivity.EXTRA_GROUP_ID, currentGroupId)
                     }
@@ -523,8 +519,6 @@ class GroupSettingsActivity(
         private const val STATE_EDITING_ID = "state_group_editing_id"
         private const val STATE_DIRTY = "state_group_dirty"
         private const val STATE_SESSION_TOKEN = "state_group_session_token"
-        private const val STATE_AWAITING_SUB_CONFIG_SYNC = "state_awaiting_sub_config_sync"
-        private const val STATE_PRE_SUB_CONFIG_MANUAL_DNS = "state_pre_sub_config_manual_dns"
         private const val CACHE_SESSION_TOKEN_KEY = "__group_editor_session_token"
     }
 
@@ -533,47 +527,6 @@ class GroupSettingsActivity(
         outState.putLong(STATE_EDITING_ID, DataStore.editingId)
         outState.putBoolean(STATE_DIRTY, DataStore.dirty)
         outState.putString(STATE_SESSION_TOKEN, editorSessionToken)
-        outState.putBoolean(STATE_AWAITING_SUB_CONFIG_SYNC, awaitingSubConfigSync)
-        outState.putString(STATE_PRE_SUB_CONFIG_MANUAL_DNS, preSubConfigManualDns)
-    }
-
-    override fun onResume() {
-        super.onResume()
-        if (awaitingSubConfigSync) {
-            awaitingSubConfigSync = false
-            syncDnsAfterSubscriptionConfigReturn()
-        }
-    }
-
-    private fun syncDnsAfterSubscriptionConfigReturn() {
-        val currentGroupId = DataStore.editingId
-        if (currentGroupId <= 0L) return
-        val snapshotBefore = preSubConfigManualDns
-        lifecycleScope.launch {
-            val freshGroup = withContext(Dispatchers.IO) {
-                SagerDatabase.groupDao.getById(currentGroupId)
-            } ?: return@launch
-            if (isFinishing || isDestroyed) return@launch
-            val freshSub = freshGroup.subscription
-            savedAdoptedDns = !freshSub?.adoptedNodeDns.isNullOrBlank()
-            savedSubscriptionLink = freshSub?.link.orEmpty()
-            val roomManualDns = freshGroup.manualNodeDns().orEmpty()
-            val fragment = supportFragmentManager.findFragmentById(R.id.settings) as? PreferenceFragmentCompat
-            if (roomManualDns != snapshotBefore || DataStore.subscriptionNodeDns == snapshotBefore) {
-                val wasDirty = DataStore.dirty
-                isSyncingExternalDns = true
-                try {
-                    DataStore.subscriptionNodeDns = roomManualDns
-                    fragment?.findPreference<EditTextPreference>(Key.SUBSCRIPTION_NODE_DNS)?.text = roomManualDns
-                    if (fragment != null) updateNodeDnsStatus(fragment)
-                } finally {
-                    isSyncingExternalDns = false
-                }
-                DataStore.dirty = wasDirty
-            } else if (fragment != null) {
-                updateNodeDnsStatus(fragment)
-            }
-        }
     }
 
     @SuppressLint("CommitTransaction")
@@ -585,9 +538,6 @@ class GroupSettingsActivity(
             setDisplayHomeAsUpEnabled(true)
             setHomeAsUpIndicator(R.drawable.ic_navigation_close)
         }
-
-        awaitingSubConfigSync = savedInstanceState?.getBoolean(STATE_AWAITING_SUB_CONFIG_SYNC, false) ?: false
-        preSubConfigManualDns = savedInstanceState?.getString(STATE_PRE_SUB_CONFIG_MANUAL_DNS).orEmpty()
 
         val editingId = savedInstanceState?.getLong(
             STATE_EDITING_ID,
@@ -786,6 +736,37 @@ class GroupSettingsActivity(
 
     }
 
+    val editSubscriptionConfigLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val data = result.data
+        val resolution = resolveGroupDnsAfterSubEditorReturn(
+            resultOk = result.resultCode == Activity.RESULT_OK && data != null,
+            currentDraftManualDns = DataStore.subscriptionNodeDns,
+            currentSavedAdoptedDns = savedAdoptedDns,
+            wasDirty = DataStore.dirty,
+            manualDnsSaved = data?.getBooleanExtra(SubscriptionConfigActivity.EXTRA_MANUAL_DNS_SAVED, false) == true,
+            subSavedManualDns = data?.getStringExtra(SubscriptionConfigActivity.EXTRA_SAVED_MANUAL_DNS).orEmpty(),
+            adoptedDnsUpdated = data?.getBooleanExtra(SubscriptionConfigActivity.EXTRA_ADOPTED_DNS_UPDATED, false) == true,
+            subHasAdoptedDns = data?.getBooleanExtra(SubscriptionConfigActivity.EXTRA_HAS_ADOPTED_DNS, false) == true,
+        )
+        savedAdoptedDns = resolution.savedAdoptedDns
+        val fragment = supportFragmentManager.findFragmentById(R.id.settings) as? PreferenceFragmentCompat
+        if (resolution.updateManualDnsPreference) {
+            isSyncingExternalDns = true
+            try {
+                DataStore.subscriptionNodeDns = resolution.manualNodeDns
+                fragment?.findPreference<EditTextPreference>(Key.SUBSCRIPTION_NODE_DNS)?.text = resolution.manualNodeDns
+            } finally {
+                isSyncingExternalDns = false
+            }
+            DataStore.dirty = resolution.dirty
+        }
+        if (fragment != null) {
+            updateNodeDnsStatus(fragment)
+        }
+    }
+
     val selectProfileForAddFront = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) {
@@ -814,4 +795,43 @@ class GroupSettingsActivity(
         }
     }
 
+}
+
+internal data class GroupDnsSubEditorResolution(
+    val manualNodeDns: String,
+    val updateManualDnsPreference: Boolean,
+    val savedAdoptedDns: Boolean,
+    val dirty: Boolean,
+)
+
+internal fun resolveGroupDnsAfterSubEditorReturn(
+    resultOk: Boolean,
+    currentDraftManualDns: String,
+    currentSavedAdoptedDns: Boolean,
+    wasDirty: Boolean,
+    manualDnsSaved: Boolean,
+    subSavedManualDns: String,
+    adoptedDnsUpdated: Boolean,
+    subHasAdoptedDns: Boolean,
+): GroupDnsSubEditorResolution {
+    if (!resultOk || (!manualDnsSaved && !adoptedDnsUpdated)) {
+        return GroupDnsSubEditorResolution(
+            manualNodeDns = currentDraftManualDns,
+            updateManualDnsPreference = false,
+            savedAdoptedDns = currentSavedAdoptedDns,
+            dirty = wasDirty,
+        )
+    }
+    val nextManualDns = if (manualDnsSaved) subSavedManualDns else currentDraftManualDns
+    val nextSavedAdoptedDns = if (adoptedDnsUpdated || manualDnsSaved) {
+        subHasAdoptedDns
+    } else {
+        currentSavedAdoptedDns
+    }
+    return GroupDnsSubEditorResolution(
+        manualNodeDns = nextManualDns,
+        updateManualDnsPreference = manualDnsSaved,
+        savedAdoptedDns = nextSavedAdoptedDns,
+        dirty = wasDirty,
+    )
 }

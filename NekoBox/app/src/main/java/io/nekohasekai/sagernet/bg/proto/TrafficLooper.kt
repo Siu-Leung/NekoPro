@@ -1,18 +1,232 @@
 package io.nekohasekai.sagernet.bg.proto
 
-import android.os.SystemClock
 import io.nekohasekai.sagernet.aidl.SpeedDisplayData
 import io.nekohasekai.sagernet.aidl.TrafficData
 import io.nekohasekai.sagernet.bg.BaseService
 import io.nekohasekai.sagernet.bg.SagerConnection
 import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.database.ProfileManager
+import io.nekohasekai.sagernet.database.ProxyEntity
 import io.nekohasekai.sagernet.fmt.TAG_BYPASS
 import io.nekohasekai.sagernet.fmt.TAG_DIRECT
 import io.nekohasekai.sagernet.fmt.TAG_PROXY
 import io.nekohasekai.sagernet.ktx.Logs
-import io.nekohasekai.sagernet.ktx.runOnDefaultDispatcher
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+internal data class SettledProfileTraffic(
+    val profileId: Long,
+    val tx: Long,
+    val rx: Long,
+)
+
+internal data class TrafficTickSample(
+    val mainTxRate: Long,
+    val mainRxRate: Long,
+    val bypassTxRate: Long,
+    val bypassRxRate: Long,
+    val mainTx: Long,
+    val mainRx: Long,
+    val perProfileSnapshots: List<TrafficData>,
+)
+
+/**
+ * Deterministic in-memory traffic settlement state machine shared by [TrafficLooper] and JVM tests.
+ *
+ * Guarantees `A12` accounting invariants:
+ * 1. On `selectMain(newId)`, all bytes accumulated on `TAG_PROXY` (+ `oldData.secondaryTags`) up to
+ *    the switch instant are drained via [TrafficUpdater.updateAll] and credited to `oldData`
+ *    **before** `TAG_PROXY` is reassigned to `newData`.
+ * 2. On `settleAllSnapshots()`, a final [TrafficUpdater.updateAll] drains `<1s` short sessions and
+ *    partial trailing intervals before returning final `(tx, rx)` totals for Room persistence.
+ */
+internal class SelectorTrafficTracker(
+    private val clockMs: () -> Long = ::monotonicRealtimeMs,
+) {
+    val idMap = LinkedHashMap<Long, TrafficUpdater.TrafficLooperData>()
+    val tagMap = LinkedHashMap<String, TrafficUpdater.TrafficLooperData>()
+    val itemBypass = TrafficUpdater.TrafficLooperData(
+        tag = TAG_BYPASS,
+        secondaryTags = listOf(TAG_DIRECT),
+        lastUpdate = clockMs(),
+    )
+
+    var trafficUpdater: TrafficUpdater? = null
+        private set
+
+    var selectorNowId: Long = -114514L
+    var selectorNowFakeTag: String = ""
+
+    val isInitialized: Boolean
+        get() = trafficUpdater != null
+
+    fun ensureInitialized(
+        trafficMap: Map<String, List<ProxyEntity>>,
+        selectorGroupId: Long,
+        activeProfileId: Long,
+        queryStats: (tag: String, direction: String) -> Long,
+    ) {
+        if (trafficUpdater != null) return
+        val startRealtime = clockMs()
+        itemBypass.lastUpdate = startRealtime
+        idMap.clear()
+        tagMap.clear()
+        idMap[-1L] = itemBypass
+
+        val isSelector = selectorGroupId >= 0L
+        trafficMap.forEach { (tag, ents) ->
+            for (ent in ents) {
+                val item = TrafficUpdater.TrafficLooperData(
+                    tag = tag,
+                    rx = ent.rx,
+                    tx = ent.tx,
+                    rxBase = ent.rx,
+                    txBase = ent.tx,
+                    lastUpdate = startRealtime,
+                    ignore = isSelector,
+                )
+                idMap[ent.id] = item
+                tagMap[tag] = item
+                Logs.d("traffic count $tag to ${ent.id}")
+            }
+        }
+        if (isSelector) {
+            activateInitialSelection(activeProfileId)
+        }
+        trafficUpdater = TrafficUpdater(
+            queryStats = queryStats,
+            items = idMap.values.toList(),
+            clockMs = clockMs,
+        )
+    }
+
+    private fun activateInitialSelection(id: Long) {
+        val initialData = idMap[id] ?: return
+        selectorNowFakeTag = initialData.tag
+        selectorNowId = id
+        initialData.apply {
+            tag = TAG_PROXY
+            secondaryTags = if (selectorNowFakeTag.isNotEmpty() && selectorNowFakeTag != TAG_PROXY) {
+                listOf(selectorNowFakeTag)
+            } else {
+                emptyList()
+            }
+            lastUpdate = clockMs()
+            ignore = false
+        }
+    }
+
+    fun selectMain(
+        id: Long,
+        trafficMap: Map<String, List<ProxyEntity>>?,
+        collectPersistence: Boolean,
+    ): List<SettledProfileTraffic> {
+        if (selectorNowId == id) return emptyList()
+        val newData = idMap[id] ?: return emptyList()
+        val oldId = selectorNowId
+        val oldFakeTag = selectorNowFakeTag
+        val oldData = idMap[oldId]
+
+        Logs.d("select traffic count $TAG_PROXY to $id, old id is $oldId")
+
+        val settled = ArrayList<SettledProfileTraffic>(1)
+        if (oldData != null) {
+            // Drain TAG_PROXY + oldData.secondaryTags FIRST so pre-switch bytes go strictly to oldData.
+            trafficUpdater?.updateAll()
+            oldData.apply {
+                tag = oldFakeTag
+                secondaryTags = emptyList()
+                ignore = true
+                txRate = 0L
+                rxRate = 0L
+            }
+            if (collectPersistence) {
+                val matchedEntities = trafficMap?.get(oldFakeTag)
+                    ?.filter { it.id == oldId }
+                    .orEmpty()
+                for (ent in matchedEntities) {
+                    ent.tx = oldData.tx
+                    ent.rx = oldData.rx
+                }
+                if (oldId >= 0L) {
+                    settled.add(SettledProfileTraffic(profileId = oldId, tx = oldData.tx, rx = oldData.rx))
+                }
+            }
+        }
+
+        selectorNowFakeTag = newData.tag
+        selectorNowId = id
+        newData.apply {
+            tag = TAG_PROXY
+            // WHY: In sing-box 1.14, TCP/UDP `RoutedConnection` counts against the outer Selector
+            // tag (`proxy`), whereas L3 `RoutedFlow` counts against the resolved leaf outbound tag
+            // (`chain[last]`). Summing both non-overlapping counters guarantees exact speed in Selector mode.
+            secondaryTags = if (selectorNowFakeTag.isNotEmpty() && selectorNowFakeTag != TAG_PROXY) {
+                listOf(selectorNowFakeTag)
+            } else {
+                emptyList()
+            }
+            lastUpdate = clockMs()
+            ignore = false
+        }
+        return settled
+    }
+
+    fun sampleTick(includeProfileSnapshots: Boolean): TrafficTickSample {
+        trafficUpdater?.updateAll()
+        var mainTxRate = 0L
+        var mainRxRate = 0L
+        var mainTx = 0L
+        var mainRx = 0L
+        tagMap.forEach { (_, it) ->
+            if (!it.ignore) {
+                mainTxRate += it.txRate
+                mainRxRate += it.rxRate
+            }
+            mainTx += it.tx - it.txBase
+            mainRx += it.rx - it.rxBase
+        }
+        val perProfileSnapshots = if (includeProfileSnapshots) {
+            idMap.mapNotNull { (id, item) ->
+                if (id >= 0L) TrafficData(id = id, rx = item.rx, tx = item.tx) else null
+            }
+        } else {
+            emptyList()
+        }
+        return TrafficTickSample(
+            mainTxRate = mainTxRate,
+            mainRxRate = mainRxRate,
+            bypassTxRate = itemBypass.txRate,
+            bypassRxRate = itemBypass.rxRate,
+            mainTx = mainTx,
+            mainRx = mainRx,
+            perProfileSnapshots = perProfileSnapshots,
+        )
+    }
+
+    fun settleAllSnapshots(): Map<Long, Pair<Long, Long>> {
+        trafficUpdater?.updateAll()
+        return idMap.mapValues { (_, v) -> v.tx to v.rx }
+    }
+
+    fun clearGroupTraffic(groupId: Long, trafficMap: Map<String, List<ProxyEntity>>?) {
+        trafficMap?.values?.forEach { entities ->
+            for (ent in entities) {
+                if (ent.groupId == groupId) {
+                    ent.tx = 0L
+                    ent.rx = 0L
+                    idMap[ent.id]?.apply {
+                        tx = 0L
+                        rx = 0L
+                        txBase = 0L
+                        rxBase = 0L
+                    }
+                }
+            }
+        }
+    }
+}
 
 /**
  * Background coroutine loop that polls `v2rayapi.StatsService` counters and broadcasts
@@ -24,9 +238,28 @@ class TrafficLooper(
 ) {
 
     private val stateLock = Any()
+    private val persistMutex = Mutex()
     private var job: Job? = null
-    private val idMap = mutableMapOf<Long, TrafficUpdater.TrafficLooperData>()
-    private val tagMap = mutableMapOf<String, TrafficUpdater.TrafficLooperData>()
+    private val tracker = SelectorTrafficTracker()
+
+    val selectorNowId: Long
+        get() = synchronized(stateLock) { tracker.selectorNowId }
+
+    val isInitialized: Boolean
+        get() = synchronized(stateLock) { tracker.isInitialized }
+
+    private fun ensureInitializedLocked(): Boolean {
+        if (tracker.isInitialized) return true
+        val proxy = data.proxy ?: return false
+        if (!proxy.isInitialized()) return false
+        tracker.ensureInitialized(
+            trafficMap = proxy.config.trafficMap,
+            selectorGroupId = proxy.config.selectorGroupId,
+            activeProfileId = proxy.activeProfileId,
+            queryStats = proxy.box::queryStats,
+        )
+        return true
+    }
 
     suspend fun stop() {
         val runningJob = job
@@ -37,20 +270,23 @@ class TrafficLooper(
         }
         if (!DataStore.profileTrafficStatistics) return
         val snapshots = synchronized(stateLock) {
-            idMap.mapValues { (_, v) -> v.tx to v.rx }
+            ensureInitializedLocked()
+            tracker.settleAllSnapshots()
         }
         val traffic = mutableMapOf<Long, TrafficData>()
-        data.proxy?.config?.trafficMap?.forEach { (_, ents) ->
-            for (ent in ents) {
-                val (txVal, rxVal) = snapshots[ent.id] ?: continue
-                ent.rx = rxVal
-                ent.tx = txVal
-                ProfileManager.updateTraffic(ent.id, txVal, rxVal)
-                traffic[ent.id] = TrafficData(
-                    id = ent.id,
-                    rx = rxVal,
-                    tx = txVal,
-                )
+        persistMutex.withLock {
+            data.proxy?.config?.trafficMap?.forEach { (_, ents) ->
+                for (ent in ents) {
+                    val (txVal, rxVal) = snapshots[ent.id] ?: continue
+                    ent.rx = rxVal
+                    ent.tx = txVal
+                    ProfileManager.updateTraffic(ent.id, txVal, rxVal)
+                    traffic[ent.id] = TrafficData(
+                        id = ent.id,
+                        rx = rxVal,
+                        tx = txVal,
+                    )
+                }
             }
         }
         data.binder.broadcast { b ->
@@ -62,49 +298,29 @@ class TrafficLooper(
     }
 
     fun start() {
+        synchronized(stateLock) {
+            ensureInitializedLocked()
+        }
         job = sc.launch { loop() }
     }
 
-    var selectorNowId = -114514L
-    var selectorNowFakeTag = ""
-
     fun selectMain(id: Long) {
-        synchronized(stateLock) {
-            if (selectorNowId == id) return
-            Logs.d("select traffic count $TAG_PROXY to $id, old id is $selectorNowId")
-            val oldData = idMap[selectorNowId]
-            val newData = idMap[id] ?: return
-            oldData?.apply {
-                tag = selectorNowFakeTag
-                secondaryTags = emptyList()
-                ignore = true
-                if (DataStore.profileTrafficStatistics) {
-                    data.proxy?.config?.trafficMap?.get(tag)?.firstOrNull()?.let {
-                        it.rx = rx
-                        it.tx = tx
-                        val profileId = it.id
-                        val finalTx = tx
-                        val finalRx = rx
-                        runOnDefaultDispatcher {
-                            ProfileManager.updateTraffic(profileId, finalTx, finalRx)
-                        }
+        val persistEnabled = DataStore.profileTrafficStatistics
+        val settledRecords = synchronized(stateLock) {
+            ensureInitializedLocked()
+            tracker.selectMain(
+                id = id,
+                trafficMap = data.proxy?.config?.trafficMap,
+                collectPersistence = persistEnabled,
+            )
+        }
+        if (persistEnabled && settledRecords.isNotEmpty()) {
+            sc.launch {
+                persistMutex.withLock {
+                    for (settled in settledRecords) {
+                        ProfileManager.updateTraffic(settled.profileId, settled.tx, settled.rx)
                     }
                 }
-            }
-            selectorNowFakeTag = newData.tag
-            selectorNowId = id
-            newData.apply {
-                tag = TAG_PROXY
-                // WHY: In sing-box 1.14, TCP/UDP `RoutedConnection` counts against the outer Selector
-                // tag (`proxy`), whereas L3 `RoutedFlow` counts against the resolved leaf outbound tag
-                // (`chain[last]`). Summing both non-overlapping counters guarantees exact speed in Selector mode.
-                secondaryTags = if (selectorNowFakeTag.isNotEmpty() && selectorNowFakeTag != TAG_PROXY) {
-                    listOf(selectorNowFakeTag)
-                } else {
-                    emptyList()
-                }
-                lastUpdate = SystemClock.elapsedRealtime()
-                ignore = false
             }
         }
     }
@@ -115,20 +331,7 @@ class TrafficLooper(
      */
     fun clearGroupTraffic(groupId: Long) {
         synchronized(stateLock) {
-            data.proxy?.config?.trafficMap?.values?.forEach { entities ->
-                for (ent in entities) {
-                    if (ent.groupId == groupId) {
-                        ent.tx = 0L
-                        ent.rx = 0L
-                        idMap[ent.id]?.apply {
-                            tx = 0L
-                            rx = 0L
-                            txBase = 0L
-                            rxBase = 0L
-                        }
-                    }
-                }
-            }
+            tracker.clearGroupTraffic(groupId, data.proxy?.config?.trafficMap)
         }
     }
 
@@ -137,96 +340,39 @@ class TrafficLooper(
         val profileTrafficStatistics = DataStore.profileTrafficStatistics
         if (delayMs == 0L) return
 
-        var trafficUpdater: TrafficUpdater? = null
-        var proxy: ProxyInstance?
-
-        val itemBypass = TrafficUpdater.TrafficLooperData(
-            tag = TAG_BYPASS,
-            secondaryTags = listOf(TAG_DIRECT),
-        )
+        // If already initialized in start(), sleep one interval before the first periodic sample;
+        // otherwise poll until proxy initialization completes.
+        if (synchronized(stateLock) { ensureInitializedLocked() }) {
+            delay(delayMs)
+        }
 
         while (sc.isActive) {
-            proxy = data.proxy
-            if (proxy == null) {
+            val initializedNow = synchronized(stateLock) {
+                val alreadyInit = tracker.isInitialized
+                if (!alreadyInit) {
+                    ensureInitializedLocked()
+                    false
+                } else {
+                    true
+                }
+            }
+            if (!initializedNow) {
                 delay(delayMs)
                 continue
             }
 
-            if (trafficUpdater == null) {
-                if (!proxy.isInitialized()) {
-                    delay(delayMs)
-                    continue
-                }
-                trafficUpdater = synchronized(stateLock) {
-                    val startRealtime = SystemClock.elapsedRealtime()
-                    itemBypass.lastUpdate = startRealtime
-                    idMap.clear()
-                    tagMap.clear()
-                    idMap[-1L] = itemBypass
-
-                    proxy.config.trafficMap.forEach { (tag, ents) ->
-                        for (ent in ents) {
-                            val item = TrafficUpdater.TrafficLooperData(
-                                tag = tag,
-                                rx = ent.rx,
-                                tx = ent.tx,
-                                rxBase = ent.rx,
-                                txBase = ent.tx,
-                                lastUpdate = startRealtime,
-                                ignore = proxy.config.selectorGroupId >= 0L,
-                            )
-                            idMap[ent.id] = item
-                            tagMap[tag] = item
-                            Logs.d("traffic count $tag to ${ent.id}")
-                        }
-                    }
-                    if (proxy.config.selectorGroupId >= 0L) {
-                        selectMain(proxy.activeProfileId)
-                    }
-                    TrafficUpdater(
-                        box = proxy.box,
-                        items = idMap.values.toList(),
-                    )
-                }
-                delay(delayMs)
-                continue
-            }
-
-            var mainTxRate = 0L
-            var mainRxRate = 0L
-            var mainTx = 0L
-            var mainRx = 0L
-            var bypassTxRate = 0L
-            var bypassRxRate = 0L
-            var perProfileSnapshots: List<TrafficData> = emptyList()
-
-            synchronized(stateLock) {
-                trafficUpdater.updateAll()
-                tagMap.forEach { (_, it) ->
-                    if (!it.ignore) {
-                        mainTxRate += it.txRate
-                        mainRxRate += it.rxRate
-                    }
-                    mainTx += it.tx - it.txBase
-                    mainRx += it.rx - it.rxBase
-                }
-                bypassTxRate = itemBypass.txRate
-                bypassRxRate = itemBypass.rxRate
-                if (profileTrafficStatistics) {
-                    perProfileSnapshots = idMap.mapNotNull { (id, item) ->
-                        if (id >= 0L) TrafficData(id = id, rx = item.rx, tx = item.tx) else null
-                    }
-                }
+            val sample = synchronized(stateLock) {
+                tracker.sampleTick(includeProfileSnapshots = profileTrafficStatistics)
             }
             if (!sc.isActive) return
 
             val speed = SpeedDisplayData(
-                mainTxRate,
-                mainRxRate,
-                bypassTxRate,
-                bypassRxRate,
-                mainTx,
-                mainRx,
+                sample.mainTxRate,
+                sample.mainRxRate,
+                sample.bypassTxRate,
+                sample.bypassRxRate,
+                sample.mainTx,
+                sample.mainRx,
             )
 
             if (data.state == BaseService.State.Connected &&
@@ -236,7 +382,7 @@ class TrafficLooper(
                     if (data.binder.callbackIdMap[b.asBinder()] == SagerConnection.CONNECTION_ID_MAIN_ACTIVITY_FOREGROUND) {
                         b.cbSpeedUpdate(speed)
                         if (profileTrafficStatistics) {
-                            perProfileSnapshots.forEach(b::cbTrafficUpdate)
+                            sample.perProfileSnapshots.forEach(b::cbTrafficUpdate)
                         }
                     }
                 }

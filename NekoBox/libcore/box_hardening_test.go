@@ -292,3 +292,61 @@ func TestBoxInstanceStartDoesNotNetworkPauseWithInterfaceMonitorStub(t *testing.
 		t.Fatal("pauseManager must not stay NetworkPaused when platform uses interfaceMonitorStub")
 	}
 }
+
+func TestBoxInstanceSelectedOutboundTagConcurrentRace(t *testing.T) {
+	var nilInst *BoxInstance
+	if got := nilInst.SelectedOutboundTag(); got != "" {
+		t.Fatalf("nil BoxInstance SelectedOutboundTag = %q, want empty", got)
+	}
+
+	cfg := `{
+		"log":{"disabled":true},
+		"outbounds":[
+			{"type":"selector","tag":"proxy","outbounds":["node-a","node-b","node-c"],"default":"node-a"},
+			{"type":"socks","tag":"node-a","server":"127.0.0.1","server_port":1081},
+			{"type":"socks","tag":"node-b","server":"127.0.0.1","server_port":1082},
+			{"type":"socks","tag":"node-c","server":"127.0.0.1","server_port":1083},
+			{"type":"direct","tag":"direct"}
+		]
+	}`
+	inst, err := NewTestSingBoxInstance(cfg, nil)
+	if err != nil {
+		t.Fatalf("NewTestSingBoxInstance: %v", err)
+	}
+	defer inst.Close()
+
+	// Before Start(), selector has not populated selected outbound yet -> returns "".
+	if got := inst.SelectedOutboundTag(); got != "" {
+		t.Fatalf("pre-Start SelectedOutboundTag = %q, want empty", got)
+	}
+	if err := inst.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if got := inst.SelectedOutboundTag(); got != "node-a" {
+		t.Fatalf("initial SelectedOutboundTag = %q, want node-a", got)
+	}
+
+	tags := []string{"node-a", "node-b", "node-c"}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 120; i++ {
+			inst.SelectOutbound(tags[i%len(tags)])
+		}
+		inst.SelectOutbound("node-c")
+	}()
+	for {
+		select {
+		case <-done:
+			if got := inst.SelectedOutboundTag(); got != "node-c" {
+				t.Fatalf("final SelectedOutboundTag = %q, want node-c", got)
+			}
+			return
+		default:
+			got := inst.SelectedOutboundTag()
+			if got != "node-a" && got != "node-b" && got != "node-c" {
+				t.Fatalf("unexpected SelectedOutboundTag during concurrent switching: %q", got)
+			}
+		}
+	}
+}

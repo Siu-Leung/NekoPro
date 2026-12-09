@@ -20,6 +20,7 @@ import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.database.preference.EditTextPreferenceModifiers
 import io.nekohasekai.sagernet.ktx.*
 import io.nekohasekai.sagernet.utils.Theme
+import io.nekohasekai.sagernet.utils.atomicReplaceFile
 import libcore.Libcore
 import moe.matsuri.nb4a.ui.*
 import java.io.ByteArrayInputStream
@@ -64,18 +65,7 @@ class SettingsPreferenceFragment : PreferenceFragmentCompat() {
                     require(certs.isNotEmpty()) { "No valid X.509 PEM certificate found" }
                     check(Libcore.updateRootCACerts(bytes)) { "Core rejected PEM certificates" }
                     val target = customRootCaFile()
-                    val tmp = File(target.parentFile, "ca.pem.tmp")
-                    try {
-                        tmp.writeBytes(bytes)
-                        @android.annotation.SuppressLint("NewApi")
-                        java.nio.file.Files.move(
-                            tmp.toPath(),
-                            target.toPath(),
-                            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                        )
-                    } finally {
-                        if (tmp.exists()) tmp.delete()
-                    }
+                    atomicReplaceFile(target = target, bytes = bytes, ownerOnly = true)
                     onMainDispatcher {
                         if (!isAdded) return@onMainDispatcher
                         updateCustomRootCaSummary()

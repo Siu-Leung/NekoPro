@@ -36,6 +36,10 @@ android {
     androidResources {
         generateLocaleConfig = true
     }
+    lint {
+        error += "NewApi"
+        fatal += "NewApi"
+    }
 }
 
 dependencies {

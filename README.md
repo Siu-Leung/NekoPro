@@ -40,13 +40,13 @@ NekoPro 是一个独立维护、面向 Android 的个人代理客户端开源派
 - 主力推荐 APK：`NekoBox-Neko-Pro-1.5.2-arm64-v8a.apk`
 - 历史版本完整记录：[`CHANGELOG.md`](CHANGELOG.md)
 
-### v1.5.3-rc1 预览版改动日志 (2026-12-08)
+### v1.5.3-rc2 预览版改动日志 (2026-12-09)
 
-- **节点选择、路由与多跳链一致性**：修复 Selector 分组内 `A → B → A` 切回初始节点静默跳过与返回值未校验问题；修复 Dashboard 切换节点后列表双卡片同时高亮；修复显式锁定节点的路由规则在 Selector 模式下随选中节点漂移、内置标签（`proxy`/`direct`/`bypass`/`block`）重名启动失败、多跳代理链重复引用生成重复中间标签，以及代理链缺跳静默降级、目标应用未安装时分应用规则扩大为全局规则的问题；支持 `Connecting` 阶段切换路由模式重载与 `Wi-Fi → 断连 → 蜂窝` 跨网连接重置。
-- **双核协议桥接与 Android 原生 DNS/VPN 加固**：拆分 `VLESS-XHTTP` / `VLESS-Encryption` 服务端信任 CA（`CustomCA`）与 mTLS 客户端证书语义，自动剥离归一化 PEM 格式 ECH 配置；修复 Android 10+ 本地原生 DNS 查询 `fd` 二次关闭隐患与响应长度边界校验；修复 MASQUE 开启 `remote_dns_resolve` 时的 `ParseNameServer` 空指针与 `h3-l4proxy` UDP 能力声明；将双核保护钩子移至 `Start` 成对纳管，并延迟释放 Mieru 后台关闭钩子；开启绕过局域网时补齐 IPv6 FakeDNS `fc00::/18` 路由，保留全局 DoH/H3 查询串与显式根路径 `/`。
-- **数据并发写入、订阅保护与备份安全**：批量连通性测试与清除流量改为按列定向 SQL 更新并联动重置后台 `TrafficLooper` 内存基线，防止覆盖并发节点编辑与统计；引入 `speedTestMode = "failed"` 独立测速失败标记；订阅刷新区分损坏链接与注释行（防部分解析失败误删旧节点），并增加跨进程文件锁 + 版本 CAS 防止后台在途刷新覆盖用户刚保存的本地订阅编辑；恢复备份改为数据库事务成功后再清理旧快照、自动重建 WorkManager 定时更新任务并防止空备份导出。
-- **19 种协议兼容与分享往返修复**：修复 Mieru 非 443 单端口 `mierus://` 导出往返变为 `443`、补注册 `mierus://` 系统深链与多绑定完整列表导入；修复 `Nets.toLink` 默认端口替换误改密码/参数、VLESS `packetEncoding=none` 往返、AnyTLS `fp=none` 规范化、Trojan 含 `:` 密码、Naive `extra-headers` 二次解码、Hysteria 冒号端口段与多行 ALPN、WireGuard `peers:` 列表与链接解析、Clash `*-opts` 跨传输污染、`global-client-fingerprint` 普通 TLS 覆盖及单对象 JSON 默认值初始化。
-- **控制面安全、隐私脱敏、编辑器与交互优化**：禁止向第三方远程 HTTPS 面板自动注入本机 `ClashApiSecret`，收敛 Clash API（含静态面板）CORS/PNA 白名单并修复控制器探活轮询提前退出；外部订阅深链确认框强制回显真实 URL 并拦截非 HTTP(S) 协议；自定义根证书先经核心校验再落盘；补齐 Android 13+ 敏感剪贴板标记、`ConfigEditActivity` 防截屏与日志凭据常驻脱敏；统一节点/分组/路由/代理链 4 处跨行拖拽排序与链式反向环路检测；修复 `SimpleMenuPreference` 覆盖未知选项、编辑页进程重建丢 `editingId`、旋屏丢草稿、自定义空 MTU 崩溃、扫码页顶栏遮挡及 About 页动态版本展示。
+- **Android 5–7（API 21–25）文件原子替换兼容修复**：移除密钥、订阅快照与根证书落盘路径中的 API 26 `java.nio.file` 调用，统一改为同目录 `0600` 临时文件 + `fd.sync()` + API 21 `Os.rename`（替换失败保留旧文件），新增 `NewApi` Fatal Lint 护栏、签名 APK DEX 字节码门禁及 Android 7.0（API 24）模拟器实机冒烟验证。
+- **节点选择、路由、嵌套代理链与流量结算一致性**：修复 Selector 分组 `A → B → A` 切回、成员或组配置变更后未选中节点防旧快照热切、快速连点与 Clash 面板切换串行对齐核心实时 `SelectedOutboundTag()`，并在切换前与停止服务前先对 `TrafficLooper` 做增量流量结算；修复嵌套代理链双重反转导致的跳序颠倒，以及已配置的组前置/落地代理或链内节点缺失时的静默缩短问题；修复固定节点规则漂移、内置标签冲突、目标应用未安装时规则扩大，以及 `Wi-Fi → 断连 → 蜂窝` 跨网连接重置。
+- **双核协议桥接与 Android 原生 DNS/VPN 加固**：拆分 `VLESS-XHTTP` / `VLESS-Encryption` 服务端信任 CA（`CustomCA`）与 mTLS 客户端证书语义，自动归一化 PEM ECH；修复 `XHTTP → Mihomo` 路径显式 `packetEncoding=none` 回落 XUDP 的问题（保留未指定时的默认 XUDP）；修复 Android 10+ 本地原生 DNS 查询 `fd` 二次关闭隐患、MASQUE `ParseNameServer` 空指针与 `h3-l4proxy` UDP 能力声明；双核保护钩子移至 `Start` 并延迟释放 Mieru 后台关闭钩子；补齐绕过局域网下的 IPv6 FakeDNS `fc00::/18` 路由，保留全局 DoH/H3 查询串与根路径 `/`，缺失 GeoSite 分类显式报错。
+- **数据并发写入、订阅文件↔Room 原子同步与备份安全**：按组互斥锁绑定「订阅快照版本 ↔ Room 事务」（失败同步回滚），`inspectSubscriptionDns` 仅在无缓存时通过 CAS 初始化；分组设置父子页通过显式 `ActivityResult` 回传已保存的 DNS 修改，进出子页不覆盖父页未保存草稿；批量测试与清流量改为按列定向更新并重置后台基线；恢复备份先提交数据库再清理旧快照并重建 WorkManager 定时任务。
+- **19 种协议兼容、控制面安全与交互优化**：修复 Mieru 非 443 单端口 `mierus://` 往返、补注册 `mierus://` 深链与完整列表导入；修复 `Nets.toLink` 默认端口替换范围、VLESS `packetEncoding=none` 分享往返、SSH 无认证模式携带历史旧密码、AnyTLS `fp=none`、Trojan `:` 密码、Naive `extra-headers` `+` 号保真、WireGuard `peers:` 与 `+` 密钥保真、Hysteria 冒号端口段与多行 ALPN；收敛外部面板密钥注入与 Clash API CORS/PNA，统一 4 处列表跨行拖拽重排，修复编辑页冷启动进程重建恢复与空 MTU 防崩。
 
 ### v1.5.2 正式版改动日志 (2026-12-08)
 

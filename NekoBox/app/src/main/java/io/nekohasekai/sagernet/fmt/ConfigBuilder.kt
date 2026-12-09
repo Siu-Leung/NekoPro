@@ -6,6 +6,7 @@ import io.nekohasekai.sagernet.bg.VpnService
 import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.database.ProxyEntity
 import io.nekohasekai.sagernet.database.ProxyEntity.Companion.TYPE_CONFIG
+import io.nekohasekai.sagernet.database.ProxyGroup
 import io.nekohasekai.sagernet.database.SagerDatabase
 import io.nekohasekai.sagernet.fmt.ConfigBuildResult.IndexEntity
 import io.nekohasekai.sagernet.fmt.hysteria.HysteriaBean
@@ -48,6 +49,7 @@ import moe.matsuri.nb4a.utils.JavaUtil.gson
 import moe.matsuri.nb4a.utils.Util
 import moe.matsuri.nb4a.utils.listByLineOrComma
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.security.MessageDigest
 
 const val TAG_MIXED = "mixed-in"
 
@@ -65,6 +67,9 @@ class ConfigBuildResult(
     var trafficMap: Map<String, List<ProxyEntity>>,
     var profileTagMap: Map<Long, String>,
     val selectorGroupId: Long,
+    val profileConfigDigests: Map<Long, String> = emptyMap(),
+    val tagToProfileId: Map<String, Long> = profileTagMap.entries.associate { (id, tag) -> tag to id },
+    val selectorGroupMetaDigest: String = "",
 ) {
     data class IndexEntity(var chain: LinkedHashMap<Int, ProxyEntity>)
 }
@@ -82,13 +87,16 @@ fun buildConfig(
                 proxy.id, //
                 mapOf(TAG_PROXY to listOf(proxy)), //
                 mapOf(proxy.id to TAG_PROXY), //
-                -1L
+                -1L,
+                profileConfigDigests = mapOf(proxy.id to computeProfileConfigDigest(proxy)),
             )
         }
     }
 
     val trafficMap = HashMap<String, List<ProxyEntity>>()
     val tagMap = HashMap<Long, String>()
+    val profileConfigDigests = HashMap<Long, String>()
+    val resolvedChainHops = HashMap<Long, List<ProxyEntity>>()
     val globalOutbounds = HashMap<Long, String>()
     val groupDirectOutbounds = LinkedHashMap<Long, String>()
     val groupNodeDnsPlan = GroupNodeDnsPlan(Logs::w)
@@ -126,13 +134,11 @@ fun buildConfig(
 
     fun ProxyEntity.resolveChain(): MutableList<ProxyEntity> {
         val thisGroup = SagerDatabase.groupDao.getById(groupId)
-        val frontProxy = thisGroup?.frontProxy?.takeIf { it > 0 && it != id }?.let { SagerDatabase.proxyDao.getById(it) }
-        val landingProxy = thisGroup?.landingProxy?.takeIf { it > 0 && it != id }?.let { SagerDatabase.proxyDao.getById(it) }
         return resolveChainHops(
             root = this,
             lookupEntities = { ids -> SagerDatabase.proxyDao.getEntities(ids).associateBy { it.id } },
-            frontProxy = frontProxy,
-            landingProxy = landingProxy,
+            frontProxyId = thisGroup?.frontProxy ?: -1L,
+            landingProxyId = thisGroup?.landingProxy ?: -1L,
         )
     }
 
@@ -295,6 +301,7 @@ fun buildConfig(
             if (profileList.isEmpty()) {
                 throw IllegalStateException("Empty proxy chain for ${entity.displayName()}")
             }
+            resolvedChainHops[entity.id] = profileList.toList()
             val chainTrafficSet = HashSet<ProxyEntity>().apply {
                 plusAssign(profileList)
                 add(entity)
@@ -618,12 +625,17 @@ fun buildConfig(
                 }
                 if (it.type == ProxyEntity.TYPE_CHAIN && it.id != proxy.id) {
                     runCatching { buildChain(it.id, it) }
-                        .onSuccess { builtTag -> tagMap[it.id] = builtTag }
+                        .onSuccess { builtTag ->
+                            tagMap[it.id] = builtTag
+                            profileConfigDigests[it.id] = computeProfileConfigDigest(it, resolvedChainHops[it.id].orEmpty())
+                        }
                         .onFailure { err ->
                             Logs.w("Skipping broken non-selected chain '${it.displayName()}' in selector group: ${err.message}")
                         }
                 } else {
-                    tagMap[it.id] = buildChain(it.id, it)
+                    val builtTag = buildChain(it.id, it)
+                    tagMap[it.id] = builtTag
+                    profileConfigDigests[it.id] = computeProfileConfigDigest(it, resolvedChainHops[it.id].orEmpty())
                 }
             }
             outbounds.add(0, Outbound_SelectorOptions().apply {
@@ -634,6 +646,7 @@ fun buildConfig(
             })
         } else {
             buildChain(0, proxy)
+            profileConfigDigests[proxy.id] = computeProfileConfigDigest(proxy, resolvedChainHops[proxy.id].orEmpty())
         }
         // build outbounds from route item (reuse existing tag if already built in selector group)
         populateExtraProxyTags(extraProxies.keys, tagMap) { key ->
@@ -940,7 +953,10 @@ fun buildConfig(
             proxy.id,
             trafficMap,
             tagMap,
-            if (buildSelector) group.id else -1L
+            if (buildSelector) group.id else -1L,
+            profileConfigDigests = profileConfigDigests,
+            tagToProfileId = tagMap.entries.associate { (id, tag) -> tag to id },
+            selectorGroupMetaDigest = if (buildSelector) computeGroupMetaDigest(group) else "",
         )
     }
 
@@ -1059,17 +1075,83 @@ internal fun populateExtraProxyTags(
     }
 }
 
+private fun sha256Hex(update: (MessageDigest) -> Unit): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    update(digest)
+    return digest.digest().joinToString("") { "%02x".format(it) }
+}
+
+internal fun computeProfileConfigDigest(
+    entity: ProxyEntity,
+    resolvedHops: List<ProxyEntity> = emptyList(),
+): String {
+    val beanBytes = KryoConverters.serialize(entity.requireBean())
+    return sha256Hex { md ->
+        md.update(
+            byteArrayOf(
+                (entity.type ushr 24).toByte(),
+                (entity.type ushr 16).toByte(),
+                (entity.type ushr 8).toByte(),
+                entity.type.toByte(),
+            )
+        )
+        md.update(beanBytes)
+        val hasExtraHops = resolvedHops.isNotEmpty() &&
+            (entity.type == ProxyEntity.TYPE_CHAIN ||
+                resolvedHops.size > 1 ||
+                resolvedHops.single().id != entity.id)
+        if (hasExtraHops) {
+            for (hop in resolvedHops) {
+                md.update(
+                    byteArrayOf(
+                        (hop.id ushr 56).toByte(),
+                        (hop.id ushr 48).toByte(),
+                        (hop.id ushr 40).toByte(),
+                        (hop.id ushr 32).toByte(),
+                        (hop.id ushr 24).toByte(),
+                        (hop.id ushr 16).toByte(),
+                        (hop.id ushr 8).toByte(),
+                        hop.id.toByte(),
+                        (hop.type ushr 24).toByte(),
+                        (hop.type ushr 16).toByte(),
+                        (hop.type ushr 8).toByte(),
+                        hop.type.toByte(),
+                    )
+                )
+                md.update(KryoConverters.serialize(hop.requireBean()))
+            }
+        }
+    }
+}
+
+internal fun computeGroupMetaDigest(group: ProxyGroup?): String {
+    if (group == null) return ""
+    return sha256Hex { md ->
+        val payload = buildString {
+            append("front=").append(group.frontProxy).append('\n')
+            append("landing=").append(group.landingProxy).append('\n')
+            group.effectiveNodeDnsList().forEach { dns ->
+                append("dns=").append(dns).append('\n')
+            }
+        }
+        md.update(payload.toByteArray(Charsets.UTF_8))
+    }
+}
+
 internal fun resolveChainHops(
     root: ProxyEntity,
     lookupEntities: (List<Long>) -> Map<Long, ProxyEntity>,
     frontProxy: ProxyEntity? = null,
     landingProxy: ProxyEntity? = null,
+    frontProxyId: Long = -1L,
+    landingProxyId: Long = -1L,
     onWarning: (String) -> Unit = Logs::w,
 ): MutableList<ProxyEntity> {
-    fun resolveInternal(entity: ProxyEntity, visited: MutableSet<Long>): MutableList<ProxyEntity> {
-        if (!visited.add(entity.id)) {
-            onWarning("Detected proxy chain cycle at profile ${entity.id}, breaking cycle")
-            return mutableListOf()
+    fun resolveForward(entity: ProxyEntity, ancestors: Set<Long>): List<ProxyEntity> {
+        if (entity.id in ancestors) {
+            val msg = "Detected proxy chain cycle at '${entity.displayName()}' (#${entity.id})"
+            onWarning(msg)
+            throw IllegalStateException(msg)
         }
         val bean = entity.requireBean()
         if (bean is ChainBean) {
@@ -1079,35 +1161,58 @@ internal fun resolveChainHops(
                     "Chain '${entity.displayName()}' has no configured hops; please reconfigure it"
                 )
             }
-            val beansMap = lookupEntities(proxyIds)
-            val beanList = ArrayList<ProxyEntity>()
+            val nextAncestors = ancestors + entity.id
+            val beansMap = lookupEntities(proxyIds.distinct())
+            val forwardList = ArrayList<ProxyEntity>()
             for (proxyId in proxyIds) {
                 val item = beansMap[proxyId]
                     ?: throw IllegalStateException(
                         "Chain '${entity.displayName()}' is missing hop #$proxyId; please reconfigure it"
                     )
-                val resolvedHop = resolveInternal(item, HashSet(visited))
+                val resolvedHop = resolveForward(item, nextAncestors)
                 if (resolvedHop.isEmpty()) {
                     throw IllegalStateException(
                         "Chain '${entity.displayName()}' hop #$proxyId resolved to empty; please reconfigure it"
                     )
                 }
-                beanList.addAll(resolvedHop)
+                forwardList.addAll(resolvedHop)
             }
-            return beanList.asReversed()
+            return forwardList
         }
-        return mutableListOf(entity)
+        return listOf(entity)
     }
 
-    val visited = hashSetOf<Long>()
-    val list = resolveInternal(root, visited)
-    if (frontProxy != null) {
-        list.addAll(resolveInternal(frontProxy, HashSet(visited)))
+    val effectiveFront: ProxyEntity? = when {
+        frontProxy != null -> frontProxy.takeIf { it.id != root.id }
+        frontProxyId > 0L && frontProxyId != root.id -> {
+            lookupEntities(listOf(frontProxyId))[frontProxyId]
+                ?: throw IllegalStateException(
+                    "Group frontProxy #$frontProxyId for '${root.displayName()}' is missing; please reconfigure group settings"
+                )
+        }
+        else -> null
     }
-    if (landingProxy != null) {
-        list.addAll(0, resolveInternal(landingProxy, HashSet(visited)))
+
+    val effectiveLanding: ProxyEntity? = when {
+        landingProxy != null -> landingProxy.takeIf { it.id != root.id }
+        landingProxyId > 0L && landingProxyId != root.id -> {
+            lookupEntities(listOf(landingProxyId))[landingProxyId]
+                ?: throw IllegalStateException(
+                    "Group landingProxy #$landingProxyId for '${root.displayName()}' is missing; please reconfigure group settings"
+                )
+        }
+        else -> null
     }
-    return list
+
+    val forwardHops = ArrayList<ProxyEntity>()
+    if (effectiveFront != null) {
+        forwardHops.addAll(resolveForward(effectiveFront, setOf(root.id)))
+    }
+    forwardHops.addAll(resolveForward(root, emptySet()))
+    if (effectiveLanding != null) {
+        forwardHops.addAll(resolveForward(effectiveLanding, setOf(root.id)))
+    }
+    return forwardHops.asReversed().toMutableList()
 }
 
 internal fun resolvePackageUids(

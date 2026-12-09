@@ -1,10 +1,15 @@
 package vless_xhttp
 
 import (
+	"context"
 	"testing"
 
 	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/transport/vless/encryption"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/service"
 )
 
 func TestResolveNetwork(t *testing.T) {
@@ -53,5 +58,41 @@ func TestApplyXHTTPExtraNoGRPCHeader(t *testing.T) {
 		if !opts.NoGRPCHeader {
 			t.Fatalf("applyXHTTPExtra(%s) did not set NoGRPCHeader", payload)
 		}
+	}
+}
+
+func TestPacketEncodingNoneVsUnspecifiedDefault(t *testing.T) {
+	ctx := service.ContextWithDefaultRegistry(context.Background())
+	service.MustRegister[adapter.DNSRouter](ctx, &stubDNSRouter{})
+	service.MustRegister[adapter.DNSTransportManager](ctx, &stubTransportMgr{})
+	logger := log.NewNOPFactory().Logger()
+
+	cases := []struct {
+		packetEncoding string
+		wantXUDP       bool
+	}{
+		{packetEncoding: "", wantXUDP: true},
+		{packetEncoding: "xudp", wantXUDP: true},
+		{packetEncoding: "packetaddr", wantXUDP: false},
+		{packetEncoding: "none", wantXUDP: false},
+	}
+
+	for _, tc := range cases {
+		outAdapter, err := NewOutbound(ctx, nil, logger, "vless-pe", option.VlessXHTTPOutboundOptions{
+			ServerOptions:  option.ServerOptions{Server: "198.51.100.10", ServerPort: 443},
+			UUID:           "00000000-0000-4000-8000-000000000001",
+			UDP:            true,
+			TLS:            true,
+			PacketEncoding: tc.packetEncoding,
+		})
+		if err != nil {
+			t.Fatalf("NewOutbound(packet_encoding=%q) failed: %v", tc.packetEncoding, err)
+		}
+		out := outAdapter.(*Outbound)
+		if got := out.proxy.ProxyInfo().XUDP; got != tc.wantXUDP {
+			_ = out.Close()
+			t.Fatalf("packet_encoding=%q: ProxyInfo().XUDP = %v, want %v", tc.packetEncoding, got, tc.wantXUDP)
+		}
+		_ = out.Close()
 	}
 }

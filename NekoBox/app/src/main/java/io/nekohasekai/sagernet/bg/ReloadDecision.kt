@@ -35,8 +35,21 @@ object ReloadDecision {
         runningSelectorGroupId: Long,
         targetGroupId: Long?,
         targetTag: String?,
+        builtProfileDigest: String? = null,
+        currentProfileDigest: String? = null,
+        builtGroupMetaDigest: String? = null,
+        currentGroupMetaDigest: String? = null,
     ): SelectorReloadAction {
         if (requiresFullRebuild(reason) || reason !is ReloadReason.SelectorOnly) {
+            return SelectorReloadAction.FULL_RELOAD
+        }
+        val profileDigestMatches =
+            (builtProfileDigest == null && currentProfileDigest == null) ||
+                (!builtProfileDigest.isNullOrEmpty() && builtProfileDigest == currentProfileDigest)
+        val groupMetaDigestMatches =
+            (builtGroupMetaDigest == null && currentGroupMetaDigest == null) ||
+                (builtGroupMetaDigest == currentGroupMetaDigest)
+        if (!profileDigestMatches || !groupMetaDigestMatches) {
             return SelectorReloadAction.FULL_RELOAD
         }
         if (activeProfileId > 0L && activeProfileId == reason.profileId && isConnectingOrConnected) {

@@ -277,3 +277,31 @@ func TestGeositeAutoReloadsWhenFileReplacedOnDisk(t *testing.T) {
 		t.Fatalf("getGeoSiteRules(cn) after replace = (%+v, %v)", rules, err)
 	}
 }
+
+func TestGeositeMissingCategoryReturnsError(t *testing.T) {
+	dir := t.TempDir()
+	writeTestGeositeDB(t, dir, map[string][]geosites.Item{
+		"cn": {{Type: geosites.RuleTypeDomainSuffix, Value: "example.cn"}},
+	})
+
+	savedExternal := externalAssetsPath
+	externalAssetsPath = dir
+	t.Cleanup(func() {
+		ResetGeositeCache()
+		externalAssetsPath = savedExternal
+	})
+	ResetGeositeCache()
+
+	// Uncached first lookup of a non-existent category must return a non-nil error.
+	if rules, err := getGeoSiteRules("nonexistent-category"); err == nil {
+		t.Fatalf("expected non-nil error for missing geosite category on cold cache, got rules=%+v", rules)
+	}
+
+	// Warm cache with valid lookup, then verify cached reader also returns a non-nil error.
+	if rules, err := getGeoSiteRules("cn"); err != nil || len(rules) != 1 {
+		t.Fatalf("expected valid geosite lookup for cn, got (%+v, %v)", rules, err)
+	}
+	if rules, err := getGeoSiteRules("also-missing"); err == nil {
+		t.Fatalf("expected non-nil error for missing geosite category on warm cache, got rules=%+v", rules)
+	}
+}

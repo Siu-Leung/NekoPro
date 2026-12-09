@@ -1,15 +1,11 @@
 package io.nekohasekai.sagernet.group
 
-import android.annotation.SuppressLint
 import io.nekohasekai.sagernet.SagerNet
+import io.nekohasekai.sagernet.utils.atomicReplaceFile
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.io.StringReader
-import java.nio.file.AtomicMoveNotSupportedException
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 import java.util.Properties
 import java.util.concurrent.ConcurrentHashMap
 
@@ -195,6 +191,44 @@ class SubscriptionConfigFileStore(private val baseDirectory: File) {
         }
     }
 
+    internal class RawDiskBackup(
+        val configBytes: ByteArray?,
+        val metaBytes: ByteArray?,
+    )
+
+    internal fun captureBackup(groupId: Long): RawDiskBackup {
+        if (groupId <= 0L || !baseDirectory.isDirectory) {
+            return RawDiskBackup(null, null)
+        }
+        return withGroupLock(groupId) {
+            val cf = configFile(groupId)
+            val mf = metaFile(groupId)
+            RawDiskBackup(
+                configBytes = if (cf.isFile) cf.readBytes() else null,
+                metaBytes = if (mf.isFile) mf.readBytes() else null,
+            )
+        }
+    }
+
+    internal fun restoreBackup(groupId: Long, backup: RawDiskBackup) {
+        if (groupId <= 0L) return
+        ensureDirectory()
+        withGroupLock(groupId) {
+            val cf = configFile(groupId)
+            val mf = metaFile(groupId)
+            if (backup.configBytes != null) {
+                writeAtomically(cf, backup.configBytes)
+            } else {
+                runCatching { cf.delete() }
+            }
+            if (backup.metaBytes != null) {
+                writeAtomically(mf, backup.metaBytes)
+            } else {
+                runCatching { mf.delete() }
+            }
+        }
+    }
+
     private fun validateAndEncode(content: String): ByteArray {
         val encoded = content.toByteArray(Charsets.UTF_8)
         require(encoded.size <= MAX_CONFIG_BYTES) {
@@ -288,34 +322,8 @@ class SubscriptionConfigFileStore(private val baseDirectory: File) {
         restrictToOwner(baseDirectory, allowExecute = true)
     }
 
-    @SuppressLint("NewApi")
     private fun writeAtomically(target: File, bytes: ByteArray) {
-        val tempFile = File.createTempFile(".${target.name}.", ".tmp", baseDirectory)
-        try {
-            // Set 0600 BEFORE writing any plaintext bytes to disk.
-            restrictToOwner(tempFile, allowExecute = false)
-            FileOutputStream(tempFile).use { stream ->
-                stream.write(bytes)
-                stream.fd.sync()
-            }
-            try {
-                Files.move(
-                    tempFile.toPath(),
-                    target.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE,
-                )
-            } catch (_: AtomicMoveNotSupportedException) {
-                Files.move(
-                    tempFile.toPath(),
-                    target.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                )
-            }
-            restrictToOwner(target, allowExecute = false)
-        } finally {
-            if (tempFile.exists()) tempFile.delete()
-        }
+        atomicReplaceFile(target = target, bytes = bytes, ownerOnly = true)
     }
 
     private fun restrictToOwner(file: File, allowExecute: Boolean) {
@@ -349,6 +357,9 @@ object SubscriptionConfigStore {
     private val delegate by lazy {
         SubscriptionConfigFileStore(File(SagerNet.application.noBackupFilesDir, "subscription_configs"))
     }
+
+    internal val fileStore: SubscriptionConfigFileStore
+        get() = delegate
 
     fun save(groupId: Long, content: String, userAgent: String) {
         delegate.save(groupId, content, userAgent)

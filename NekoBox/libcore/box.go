@@ -354,10 +354,21 @@ func (b *BoxInstance) QueryStats(tag, direct string) int64 {
 }
 
 func (b *BoxInstance) SelectOutbound(tag string) bool {
-	if b.selector != nil {
+	if b != nil && b.selector != nil {
 		return b.selector.SelectOutbound(tag)
 	}
 	return false
+}
+
+func (b *BoxInstance) SelectedOutboundTag() string {
+	if b == nil || b.selector == nil {
+		return ""
+	}
+	selected := b.selector.Selected("tcp")
+	if selected == nil {
+		return ""
+	}
+	return selected.Tag()
 }
 
 func UrlTest(i *BoxInstance, link string, timeout int32) (latency int32, err error) {

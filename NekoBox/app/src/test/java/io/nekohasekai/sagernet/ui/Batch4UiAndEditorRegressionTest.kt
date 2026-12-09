@@ -228,4 +228,73 @@ class Batch4UiAndEditorRegressionTest {
         assertFalse(isExportableInGroupShare(fullConfig))
         assertFalse(isExportableInGroupShare(neko))
     }
+
+    @Test
+    fun groupDnsDraftVsSubEditorExplicitResultHandlesAllFourCases() {
+        // Case 1: Parent edited DNS draft + sub-page exited without saving -> parent draft & dirty preserved
+        val case1 = resolveGroupDnsAfterSubEditorReturn(
+            resultOk = false,
+            currentDraftManualDns = "https://draft.parent.example/dns-query",
+            currentSavedAdoptedDns = false,
+            wasDirty = true,
+            manualDnsSaved = false,
+            subSavedManualDns = "",
+            adoptedDnsUpdated = false,
+            subHasAdoptedDns = false,
+        )
+        assertEquals("https://draft.parent.example/dns-query", case1.manualNodeDns)
+        assertFalse(case1.updateManualDnsPreference)
+        assertFalse(case1.savedAdoptedDns)
+        assertTrue(case1.dirty)
+
+        // Case 2: Parent clean + sub-page saved manual DNS -> parent DNS updated, dirty stays false
+        val case2 = resolveGroupDnsAfterSubEditorReturn(
+            resultOk = true,
+            currentDraftManualDns = "https://old.room.example/dns-query",
+            currentSavedAdoptedDns = true,
+            wasDirty = false,
+            manualDnsSaved = true,
+            subSavedManualDns = "https://extracted.sub.example/dns-query",
+            adoptedDnsUpdated = false,
+            subHasAdoptedDns = true,
+        )
+        assertEquals("https://extracted.sub.example/dns-query", case2.manualNodeDns)
+        assertTrue(case2.updateManualDnsPreference)
+        assertTrue(case2.savedAdoptedDns)
+        assertFalse(case2.dirty)
+
+        // Case 3: Parent dirty (e.g. edited group name + DNS draft) + sub-page saved manual DNS ->
+        // parent DNS updated to sub-page saved value, dirty stays true
+        val case3 = resolveGroupDnsAfterSubEditorReturn(
+            resultOk = true,
+            currentDraftManualDns = "https://draft.parent.example/dns-query",
+            currentSavedAdoptedDns = false,
+            wasDirty = true,
+            manualDnsSaved = true,
+            subSavedManualDns = "https://extracted.sub.example/dns-query",
+            adoptedDnsUpdated = false,
+            subHasAdoptedDns = false,
+        )
+        assertEquals("https://extracted.sub.example/dns-query", case3.manualNodeDns)
+        assertTrue(case3.updateManualDnsPreference)
+        assertFalse(case3.savedAdoptedDns)
+        assertTrue(case3.dirty)
+
+        // Case 4: Parent edited manual DNS draft + sub-page applied YAML (adoptedDnsUpdated = true,
+        // manualDnsSaved = false) -> savedAdoptedDns updates while parent manual DNS draft stays intact
+        val case4 = resolveGroupDnsAfterSubEditorReturn(
+            resultOk = true,
+            currentDraftManualDns = "https://draft.parent.example/dns-query",
+            currentSavedAdoptedDns = false,
+            wasDirty = true,
+            manualDnsSaved = false,
+            subSavedManualDns = "",
+            adoptedDnsUpdated = true,
+            subHasAdoptedDns = true,
+        )
+        assertEquals("https://draft.parent.example/dns-query", case4.manualNodeDns)
+        assertFalse(case4.updateManualDnsPreference)
+        assertTrue(case4.savedAdoptedDns)
+        assertTrue(case4.dirty)
+    }
 }

@@ -2,14 +2,34 @@ package io.nekohasekai.sagernet.bg.proto
 
 import android.os.SystemClock
 
+internal fun monotonicRealtimeMs(): Long = try {
+    SystemClock.elapsedRealtime()
+} catch (e: RuntimeException) {
+    if (e.message?.contains("not mocked") == true) {
+        System.nanoTime() / 1_000_000L
+    } else {
+        throw e
+    }
+}
+
 /**
  * Periodically samples atomic byte deltas from `libcore.BoxInstance.queryStats` using a
  * monotonic clock (`SystemClock.elapsedRealtime`) so NTP wall-clock jumps never skew rates.
  */
-class TrafficUpdater(
-    private val box: libcore.BoxInstance,
+class TrafficUpdater internal constructor(
+    private val queryStats: (tag: String, direction: String) -> Long,
     val items: List<TrafficLooperData>,
+    private val clockMs: () -> Long = ::monotonicRealtimeMs,
 ) {
+
+    constructor(
+        box: libcore.BoxInstance,
+        items: List<TrafficLooperData>,
+    ) : this(
+        queryStats = box::queryStats,
+        items = items,
+        clockMs = ::monotonicRealtimeMs,
+    )
 
     /**
      * Mutable traffic accumulator for one logical outbound bucket.
@@ -28,27 +48,23 @@ class TrafficUpdater(
         var rxBase: Long = 0L,
         var txRate: Long = 0L,
         var rxRate: Long = 0L,
-        var lastUpdate: Long = SystemClock.elapsedRealtime(),
+        var lastUpdate: Long = monotonicRealtimeMs(),
         var ignore: Boolean = false,
     )
 
     private fun queryTagPair(tag: String): Pair<Long, Long> {
-        val uplinkBytes = box.queryStats(tag, "uplink")
-        val downlinkBytes = box.queryStats(tag, "downlink")
+        val uplinkBytes = queryStats(tag, "uplink")
+        val downlinkBytes = queryStats(tag, "downlink")
         return uplinkBytes to downlinkBytes
     }
 
     private fun updateOne(item: TrafficLooperData): TrafficLooperData {
-        val now = SystemClock.elapsedRealtime()
+        val now = clockMs()
         val intervalMs = now - item.lastUpdate
         item.lastUpdate = now
-        if (intervalMs <= 0L) {
-            return item.apply {
-                rxRate = 0L
-                txRate = 0L
-            }
-        }
 
+        // Always drain core StatsService counters (even when intervalMs <= 0 during sub-millisecond
+        // selector switches or immediate stop() settlement) so bytes are never lost or misattributed.
         var (deltaTx, deltaRx) = queryTagPair(item.tag)
         for (extraTag in item.secondaryTags) {
             if (extraTag.isNotEmpty() && extraTag != item.tag) {
@@ -60,8 +76,13 @@ class TrafficUpdater(
 
         item.rx += deltaRx
         item.tx += deltaTx
-        item.rxRate = deltaRx * 1000L / intervalMs
-        item.txRate = deltaTx * 1000L / intervalMs
+        if (intervalMs > 0L) {
+            item.rxRate = deltaRx * 1000L / intervalMs
+            item.txRate = deltaTx * 1000L / intervalMs
+        } else {
+            item.rxRate = 0L
+            item.txRate = 0L
+        }
 
         return TrafficLooperData(
             tag = item.tag,
@@ -69,6 +90,7 @@ class TrafficUpdater(
             tx = deltaTx,
             rxRate = item.rxRate,
             txRate = item.txRate,
+            lastUpdate = now,
         )
     }
 
