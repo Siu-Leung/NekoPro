@@ -33,7 +33,7 @@ fun parseWireGuardLink(url: String): WireGuardBean {
             ?: link.queryParameter("private_key")
             ?: link.queryParameter("private-key")
             ?: link.username.takeIf { it.isNotBlank() }
-        )?.trim().orEmpty()
+        )?.trim()?.replace(' ', '+').orEmpty()
     require(parsedPrivateKey.isNotEmpty()) {
         "missing wireguard private key in ${url.redactLink()}"
     }
@@ -44,7 +44,7 @@ fun parseWireGuardLink(url: String): WireGuardBean {
             ?: link.queryParameter("public-key")
             ?: link.queryParameter("pbk")
             ?: link.queryParameter("peer_public_key")
-        )?.trim().orEmpty()
+        )?.trim()?.replace(' ', '+').orEmpty()
     require(parsedPublicKey.isNotEmpty()) {
         "missing wireguard public key in ${url.redactLink()}"
     }
@@ -72,7 +72,7 @@ fun parseWireGuardLink(url: String): WireGuardBean {
                 ?: link.queryParameter("pre_shared_key")
                 ?: link.queryParameter("pre-shared-key")
                 ?: link.queryParameter("psk")
-            )?.trim().orEmpty()
+            )?.trim()?.replace(' ', '+').orEmpty()
         localAddress = normalizeWireGuardAddresses(addrValues.joinToString("\n")).joinToString("\n")
         reserved = link.queryParameter("reserved")?.trim().orEmpty()
         mtu = link.queryParameter("mtu")?.trim()?.toIntOrNull()?.takeIf { it in 576..65535 } ?: 1420

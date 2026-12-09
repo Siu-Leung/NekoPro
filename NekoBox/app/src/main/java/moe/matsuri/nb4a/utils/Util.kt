@@ -48,16 +48,28 @@ object Util {
     }
 
     fun b64EncodeUrlSafe(b: ByteArray): String {
-        return String(Base64.encode(b, Base64.NO_PADDING or Base64.NO_WRAP or Base64.URL_SAFE))
+        return try {
+            String(Base64.encode(b, Base64.NO_PADDING or Base64.NO_WRAP or Base64.URL_SAFE))
+        } catch (_: RuntimeException) {
+            java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(b)
+        }
     }
 
     // v2rayN Style
     fun b64EncodeOneLine(b: ByteArray): String {
-        return String(Base64.encode(b, Base64.NO_WRAP))
+        return try {
+            String(Base64.encode(b, Base64.NO_WRAP))
+        } catch (_: RuntimeException) {
+            java.util.Base64.getEncoder().encodeToString(b)
+        }
     }
 
     fun b64EncodeDefault(b: ByteArray): String {
-        return String(Base64.encode(b, Base64.DEFAULT))
+        return try {
+            String(Base64.encode(b, Base64.DEFAULT))
+        } catch (_: RuntimeException) {
+            java.util.Base64.getMimeEncoder(76, "\n".toByteArray()).encodeToString(b)
+        }
     }
 
     fun b64Decode(b: String): ByteArray {
@@ -78,6 +90,17 @@ object Util {
             } catch (_: Exception) {
             }
             if (ret != null) return ret
+        }
+
+        try {
+            val cleaned = str.filterNot { it.isWhitespace() }
+            if (cleaned.isNotEmpty()) {
+                val pad = (4 - cleaned.length % 4) % 4
+                return java.util.Base64.getDecoder().decode(cleaned + "=".repeat(pad))
+            } else if (b.isEmpty()) {
+                return ByteArray(0)
+            }
+        } catch (_: Exception) {
         }
 
         throw IllegalStateException("Cannot decode base64")
