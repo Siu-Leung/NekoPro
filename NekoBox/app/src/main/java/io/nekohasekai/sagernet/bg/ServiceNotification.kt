@@ -149,6 +149,10 @@ class ServiceNotification(
         .setPriority(if (visible) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_MIN)
 
     private val buildLock = Mutex()
+    private val stateLock = Any()
+
+    @Volatile
+    private var destroyed = false
 
     private suspend fun useBuilder(f: (NotificationCompat.Builder) -> Unit) {
         buildLock.withLock {
@@ -244,8 +248,6 @@ class ServiceNotification(
         }
     }
 
-    private val stateLock = Any()
-
     /** Synchronously satisfies Android 8+ `startForeground()` contract on the main thread. */
     fun showImmediate() {
         synchronized(stateLock) {
@@ -268,9 +270,6 @@ class ServiceNotification(
             NotificationManagerCompat.from(service as Service).notify(notificationId, it.build())
         }
     }
-
-    @Volatile
-    private var destroyed = false
 
     fun destroy() {
         synchronized(stateLock) {
