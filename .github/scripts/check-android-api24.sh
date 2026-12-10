@@ -363,7 +363,14 @@ for ((attempt=0; attempt<25; attempt++)); do
 done
 if [[ "$connected_ok" != "true" ]]; then
   echo "VPN failed to reach Connected state on Android 7.0 (API 24)." >&2
-  "${adb_cmd[@]}" logcat -d -t 150 >&2 || true
+  echo "=== UI dump ===" >&2
+  ui_dump >&2 || true
+  echo "=== Service dump ===" >&2
+  "${adb_cmd[@]}" shell dumpsys activity services "$pkg" >&2 || true
+  echo "=== neko.log ===" >&2
+  "${adb_cmd[@]}" shell "cat '$data_dir/files/neko.log' '$data_dir/cache/neko.log' 2>/dev/null | tail -n 120" >&2 || true
+  echo "=== Filtered logcat ===" >&2
+  "${adb_cmd[@]}" logcat -d | grep -iE "nb4a|sager|libcore|gojni|FATAL|AndroidRuntime|System\.err|VpnService|VpnManager|VpnJni|neko" | grep -vE "uiautomator|RuntimeInit|CheckJNI|Shutting down VM" | tail -n 150 >&2 || true
   exit 1
 fi
 
