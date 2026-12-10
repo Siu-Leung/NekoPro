@@ -43,10 +43,13 @@ func (s *spyFallbackResolver) ExchangeContext(ctx context.Context, m *mDNS.Msg) 
 
 type stubDNSTransport struct {
 	adapter.DNSTransport
-	tag string
+	tag           string
+	transportType string
 }
 
 func (t *stubDNSTransport) Tag() string { return t.tag }
+
+func (t *stubDNSTransport) Type() string { return t.transportType }
 
 type stubDNSTransportManager struct {
 	adapter.DNSTransportManager
@@ -394,5 +397,78 @@ func TestMapDomainStrategy(t *testing.T) {
 		if got := MapDomainStrategy(resolverOpts); got != tc.want {
 			t.Fatalf("MapDomainStrategy(domain_resolver=%v) = %v, want %v", tc.strategy, got, tc.want)
 		}
+	}
+}
+
+func TestDefaultTransportRejectsFakeIPAndStrictLocalOnMainInstance(t *testing.T) {
+	t.Run("rejects FakeIP even when named dns-remote or default", func(t *testing.T) {
+		fakeIPTr := &stubDNSTransport{tag: "dns-remote", transportType: boxConstant.DNSTypeFakeIP}
+		tm := &stubDNSTransportManager{
+			byTag: map[string]adapter.DNSTransport{"dns-remote": fakeIPTr},
+			def:   fakeIPTr,
+		}
+		r := &singBoxResolver{
+			transports: []string{"dns-remote"},
+			strict:     true,
+		}
+		if tr, ok := r.defaultTransport(&dnsRouterHolder{transportManager: tm, test: false}); ok || tr != nil {
+			t.Fatalf("expected FakeIP transport rejected, got (%v, %v)", tr, ok)
+		}
+		nonStrict := &singBoxResolver{
+			transports: []string{"dns-direct"},
+			strict:     false,
+		}
+		if tr, ok := nonStrict.defaultTransport(&dnsRouterHolder{transportManager: tm, test: false}); ok || tr != nil {
+			t.Fatalf("expected FakeIP default rejected even when non-strict, got (%v, %v)", tr, ok)
+		}
+	})
+
+	t.Run("rejects local transport type when strict and not test", func(t *testing.T) {
+		localTr := &stubDNSTransport{tag: "dns-remote", transportType: boxConstant.DNSTypeLocal}
+		tm := &stubDNSTransportManager{
+			byTag: map[string]adapter.DNSTransport{"dns-remote": localTr},
+			def:   localTr,
+		}
+		r := &singBoxResolver{
+			transports: []string{"dns-remote"},
+			strict:     true,
+		}
+		if tr, ok := r.defaultTransport(&dnsRouterHolder{transportManager: tm, test: false}); ok || tr != nil {
+			t.Fatalf("expected local transport rejected for strict main instance, got (%v, %v)", tr, ok)
+		}
+		// Allowed in test mode.
+		if tr, ok := r.defaultTransport(&dnsRouterHolder{transportManager: tm, test: true}); !ok || tr != localTr {
+			t.Fatalf("expected local transport allowed for test instance, got (%v, %v)", tr, ok)
+		}
+	})
+}
+
+func TestNewOutboundResolverRejectsFakeIPTransport(t *testing.T) {
+	fakeIPTr := &stubDNSTransport{tag: "dns-fakeip", transportType: boxConstant.DNSTypeFakeIP}
+	tm := &stubDNSTransportManager{
+		byTag: map[string]adapter.DNSTransport{"dns-fakeip": fakeIPTr},
+		def:   fakeIPTr,
+	}
+	router := &stubDNSRouter{addrs: []netip.Addr{netip.MustParseAddr("198.18.0.2")}}
+
+	ctx := service.ContextWithDefaultRegistry(context.Background())
+	service.MustRegister[adapter.DNSRouter](ctx, router)
+	service.MustRegister[adapter.DNSTransportManager](ctx, tm)
+
+	// Explicit fakeip domain_resolver must be rejected with error.
+	var dialOpts option.DialerOptions
+	dialOpts.DomainResolver = &option.DomainResolveOptions{Server: "dns-fakeip"}
+	_, err := NewOutboundResolver(ctx, dialOpts, nil)
+	if err == nil {
+		t.Fatal("expected error when explicit DomainResolver points to FakeIP transport")
+	}
+
+	// Fallback default pointing only to FakeIP must not return a FakeIP resolver.
+	outResolver, err := NewOutboundResolver(ctx, option.DialerOptions{}, nil)
+	if err != nil {
+		t.Fatalf("unexpected error on fallback without non-fakeip transport: %v", err)
+	}
+	if outResolver != nil {
+		t.Fatalf("expected nil resolver when only FakeIP default exists, got %v", outResolver)
 	}
 }

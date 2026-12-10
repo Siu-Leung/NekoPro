@@ -2,8 +2,9 @@ package moe.matsuri.nb4a.utils
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.util.Base64
 import libcore.StringBox
+import okio.ByteString.Companion.decodeBase64
+import okio.ByteString.Companion.toByteString
 import java.io.ByteArrayOutputStream
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
@@ -41,69 +42,42 @@ object Util {
         return text.substring(zLen, yLen)
     }
 
-    // Base64 for all
+    // Base64 for all (uses okio.ByteString so it is API 21+ and host-JVM safe without java.util.Base64)
 
     fun b64EncodeUrlSafe(s: String): String {
         return b64EncodeUrlSafe(s.toByteArray())
     }
 
     fun b64EncodeUrlSafe(b: ByteArray): String {
-        return try {
-            String(Base64.encode(b, Base64.NO_PADDING or Base64.NO_WRAP or Base64.URL_SAFE))
-        } catch (_: RuntimeException) {
-            java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(b)
-        }
+        return b.toByteString().base64Url().trimEnd('=')
     }
 
     // v2rayN Style
     fun b64EncodeOneLine(b: ByteArray): String {
-        return try {
-            String(Base64.encode(b, Base64.NO_WRAP))
-        } catch (_: RuntimeException) {
-            java.util.Base64.getEncoder().encodeToString(b)
-        }
+        return b.toByteString().base64()
     }
 
     fun b64EncodeDefault(b: ByteArray): String {
-        return try {
-            String(Base64.encode(b, Base64.DEFAULT))
-        } catch (_: RuntimeException) {
-            java.util.Base64.getMimeEncoder(76, "\n".toByteArray()).encodeToString(b)
-        }
+        if (b.isEmpty()) return ""
+        return b.toByteString().base64().chunked(76).joinToString("\n")
     }
 
     fun b64Decode(b: String): ByteArray {
-        var ret: ByteArray? = null
-
         // padding 自动处理，不用理
         // URLSafe 需要替换这两个，不要用 URL_SAFE 否则处理非 Safe 的时候会乱码
-        val str = b.replace("-", "+").replace("_", "/")
-
-        val flags = listOf(
-            Base64.DEFAULT, // 多行
-            Base64.NO_WRAP, // 单行
-        )
-
-        for (flag in flags) {
-            try {
-                ret = Base64.decode(str, flag)
-            } catch (_: Exception) {
-            }
-            if (ret != null) return ret
+        val cleaned = b.replace('-', '+').replace('_', '/').filterNot { it.isWhitespace() }
+        if (cleaned.isEmpty()) {
+            return ByteArray(0)
         }
-
-        try {
-            val cleaned = str.filterNot { it.isWhitespace() }
-            if (cleaned.isNotEmpty()) {
-                val pad = (4 - cleaned.length % 4) % 4
-                return java.util.Base64.getDecoder().decode(cleaned + "=".repeat(pad))
-            } else if (b.isEmpty()) {
-                return ByteArray(0)
-            }
-        } catch (_: Exception) {
+        val unpadded = cleaned.trimEnd('=')
+        val trailingPads = cleaned.length - unpadded.length
+        if (trailingPads > 2 || unpadded.isEmpty() || unpadded.length % 4 == 1) {
+            throw IllegalStateException("Cannot decode base64")
         }
-
-        throw IllegalStateException("Cannot decode base64")
+        val pad = (4 - unpadded.length % 4) % 4
+        val normalized = if (pad == 0) unpadded else unpadded + "=".repeat(pad)
+        return normalized.decodeBase64()?.toByteArray()
+            ?: throw IllegalStateException("Cannot decode base64")
     }
 
     fun zlibCompress(input: ByteArray, level: Int): ByteArray {

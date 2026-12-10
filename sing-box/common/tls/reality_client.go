@@ -271,9 +271,22 @@ type realityVerifier struct {
 	verified    bool
 }
 
+var (
+	utlsPeerCertificatesField, utlsPeerCertificatesFound = reflect.TypeFor[utls.Conn]().FieldByName("peerCertificates")
+	utlsPeerCertificatesValid                            = utlsPeerCertificatesFound && utlsPeerCertificatesField.Type == reflect.TypeFor[[]*x509.Certificate]()
+)
+
 func (c *realityVerifier) VerifyPeerCertificate(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
-	p, _ := reflect.TypeFor[utls.Conn]().FieldByName("peerCertificates")
-	certs := *(*([]*x509.Certificate))(unsafe.Add(unsafe.Pointer(c.Conn), p.Offset))
+	if c.UConn == nil || c.Conn == nil {
+		return E.New("reality: missing TLS connection state")
+	}
+	if !utlsPeerCertificatesValid {
+		return E.New("reality: incompatible utls.Conn peerCertificates field")
+	}
+	certs := *(*([]*x509.Certificate))(unsafe.Add(unsafe.Pointer(c.Conn), utlsPeerCertificatesField.Offset))
+	if len(certs) == 0 || certs[0] == nil {
+		return E.New("reality: server presented no peer certificates")
+	}
 	if pub, ok := certs[0].PublicKey.(ed25519.PublicKey); ok {
 		h := hmac.New(sha512.New, c.authKey)
 		h.Write(pub)

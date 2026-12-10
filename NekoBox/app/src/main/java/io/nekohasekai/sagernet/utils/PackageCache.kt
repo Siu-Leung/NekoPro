@@ -5,33 +5,62 @@ import android.annotation.SuppressLint
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
+import io.nekohasekai.sagernet.ktx.Logs
 import io.nekohasekai.sagernet.ktx.app
 import io.nekohasekai.sagernet.ktx.listenForPackageChanges
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import moe.matsuri.nb4a.plugin.Plugins
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 object PackageCache {
 
-    lateinit var installedPackages: Map<String, PackageInfo>
-    lateinit var installedPluginPackages: Map<String, PackageInfo>
-    lateinit var installedApps: Map<String, ApplicationInfo>
-    lateinit var packageMap: Map<String, Int>
-    val uidMap = HashMap<Int, HashSet<String>>()
-    val loaded = Mutex(true)
+    @Volatile
+    var installedPackages: Map<String, PackageInfo> = emptyMap()
+        private set
+
+    @Volatile
+    var installedPluginPackages: Map<String, PackageInfo> = emptyMap()
+        private set
+
+    @Volatile
+    var installedApps: Map<String, ApplicationInfo> = emptyMap()
+        private set
+
+    @Volatile
+    var packageMap: Map<String, Int> = emptyMap()
+        private set
+
+    @Volatile
+    var uidMap: Map<Int, Set<String>> = emptyMap()
+        private set
+
+    private val loaded = CompletableDeferred<Unit>()
     var registerd = AtomicBoolean(false)
+    private val reloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     // called from init (suspend)
     fun register() {
         if (registerd.getAndSet(true)) return
-        reload()
-        app.listenForPackageChanges(false) {
+        try {
             reload()
-            labelMap.clear()
+            app.listenForPackageChanges(false) {
+                reloadScope.launch {
+                    runCatching { reload() }.onFailure { Logs.w(it) }
+                    labelMap.clear()
+                }
+            }
+        } catch (t: Throwable) {
+            Logs.w(t)
+        } finally {
+            loaded.complete(Unit)
         }
-        loaded.unlock()
     }
 
     @SuppressLint("InlinedApi")
@@ -43,32 +72,44 @@ object PackageCache {
                     or PackageManager.GET_META_DATA
         )
 
-        installedPackages = rawPackageInfo.filter {
-            when (it.packageName) {
-                "android" -> true
-                else -> it.requestedPermissions?.contains(Manifest.permission.INTERNET) == true
-            }
-        }.associateBy { it.packageName }
+        val nextInstalledPackages = Collections.unmodifiableMap(
+            rawPackageInfo.filter {
+                when (it.packageName) {
+                    "android" -> true
+                    else -> it.requestedPermissions?.contains(Manifest.permission.INTERNET) == true
+                }
+            }.associateBy { it.packageName }
+        )
 
-        installedPluginPackages = rawPackageInfo.filter {
-            Plugins.isExe(it)
-        }.associateBy { it.packageName }
+        val nextInstalledPluginPackages = Collections.unmodifiableMap(
+            rawPackageInfo.filter {
+                Plugins.isExe(it)
+            }.associateBy { it.packageName }
+        )
 
         val installed = app.packageManager.getInstalledApplications(PackageManager.GET_META_DATA)
-        installedApps = installed.associateBy { it.packageName }
-        packageMap = installed.associate { it.packageName to it.uid }
-        uidMap.clear()
+        val nextInstalledApps = Collections.unmodifiableMap(installed.associateBy { it.packageName })
+        val nextPackageMap = Collections.unmodifiableMap(installed.associate { it.packageName to it.uid })
+        val mutableUidMap = HashMap<Int, MutableSet<String>>()
         for (info in installed) {
-            val uid = info.uid
-            uidMap.getOrPut(uid) { HashSet() }.add(info.packageName)
+            mutableUidMap.getOrPut(info.uid) { LinkedHashSet() }.add(info.packageName)
         }
+        val nextUidMap = Collections.unmodifiableMap(
+            mutableUidMap.mapValues { (_, pkgs) -> Collections.unmodifiableSet(pkgs) }
+        )
+
+        installedPackages = nextInstalledPackages
+        installedPluginPackages = nextInstalledPluginPackages
+        installedApps = nextInstalledApps
+        packageMap = nextPackageMap
+        uidMap = nextUidMap
     }
 
-    operator fun get(uid: Int) = uidMap[uid]
-    operator fun get(packageName: String) = packageMap[packageName]
+    operator fun get(uid: Int): Set<String>? = uidMap[uid]
+    operator fun get(packageName: String): Int? = packageMap[packageName]
 
     fun awaitLoadSync() {
-        if (::packageMap.isInitialized) {
+        if (loaded.isCompleted) {
             return
         }
         if (!registerd.get()) {
@@ -76,18 +117,15 @@ object PackageCache {
             return
         }
         runBlocking {
-            loaded.withLock {
-                // just await
-            }
+            loaded.await()
         }
     }
 
-    private val labelMap = mutableMapOf<String, String>()
+    private val labelMap = ConcurrentHashMap<String, String>()
     fun loadLabel(packageName: String): String {
-        var label = labelMap[packageName]
-        if (label != null) return label
+        labelMap[packageName]?.let { return it }
         val info = installedApps[packageName] ?: return packageName
-        label = info.loadLabel(app.packageManager).toString()
+        val label = info.loadLabel(app.packageManager).toString()
         labelMap[packageName] = label
         return label
     }

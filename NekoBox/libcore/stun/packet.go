@@ -51,20 +51,21 @@ func newPacketFromBytes(packetBytes []byte) (*packet, error) {
 	pkt := new(packet)
 	pkt.types = binary.BigEndian.Uint16(packetBytes[0:2])
 	pkt.length = binary.BigEndian.Uint16(packetBytes[2:4])
-	pkt.transID = packetBytes[4:20]
+	pkt.transID = append([]byte(nil), packetBytes[4:20]...)
 	pkt.attributes = make([]attribute, 0, 10)
 	packetBytes = packetBytes[20:]
-	for pos := uint16(0); pos+4 < uint16(len(packetBytes)); {
+	for pos := 0; pos+4 <= len(packetBytes); {
 		types := binary.BigEndian.Uint16(packetBytes[pos : pos+2])
-		length := binary.BigEndian.Uint16(packetBytes[pos+2 : pos+4])
+		length := int(binary.BigEndian.Uint16(packetBytes[pos+2 : pos+4]))
 		end := pos + 4 + length
-		if end < pos+4 || end > uint16(len(packetBytes)) {
+		if end < pos+4 || end > len(packetBytes) {
 			return nil, errors.New("Received data format mismatch.")
 		}
 		value := packetBytes[pos+4 : end]
 		attribute := newAttribute(types, value)
 		pkt.addAttribute(*attribute)
-		pos += align(length) + 4
+		alignedLen := (length + 3) &^ 3
+		pos += alignedLen + 4
 	}
 	return pkt, nil
 }

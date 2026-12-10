@@ -20,8 +20,11 @@ import (
 
 // Padding the length of the byte slice to multiple of 4.
 func padding(bytes []byte) []byte {
-	length := uint16(len(bytes))
-	return append(bytes, make([]byte, align(length)-length)...)
+	n := len(bytes)
+	paddedLen := (n + 3) &^ 3
+	out := make([]byte, paddedLen)
+	copy(out, bytes)
+	return out
 }
 
 // Align the uint16 number to the smallest multiple of 4, which is larger than

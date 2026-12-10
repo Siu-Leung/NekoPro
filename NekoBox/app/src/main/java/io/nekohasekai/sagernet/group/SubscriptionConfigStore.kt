@@ -2,12 +2,17 @@ package io.nekohasekai.sagernet.group
 
 import io.nekohasekai.sagernet.SagerNet
 import io.nekohasekai.sagernet.utils.atomicReplaceFile
+import io.nekohasekai.sagernet.utils.posixAtomicRename
+import io.nekohasekai.sagernet.utils.posixChmodOwnerOnly
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.io.StringReader
+import java.nio.channels.FileLock
 import java.util.Properties
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Metadata and raw body of a locally persisted subscription configuration snapshot,
@@ -47,12 +52,25 @@ data class SubscriptionSnapshotToken(
 class SubscriptionConfigFileStore internal constructor(
     private val baseDirectory: File,
     private val writer: (File, ByteArray) -> Unit,
+    private val hasCustomWriter: Boolean,
 ) {
+
+    internal constructor(
+        baseDirectory: File,
+        writer: (File, ByteArray) -> Unit,
+    ) : this(
+        baseDirectory = baseDirectory,
+        writer = writer,
+        hasCustomWriter = true,
+    )
 
     constructor(baseDirectory: File) : this(
         baseDirectory = baseDirectory,
         writer = { target, bytes -> atomicReplaceFile(target = target, bytes = bytes, ownerOnly = true) },
+        hasCustomWriter = false,
     )
+
+    internal fun canPreStage(): Boolean = !hasCustomWriter
 
     /**
      * Atomically writes [content] and its metadata for [groupId], incrementing its revision.
@@ -189,13 +207,25 @@ class SubscriptionConfigFileStore internal constructor(
      */
     fun deleteAll() {
         if (!baseDirectory.isDirectory) return
-        baseDirectory.listFiles()?.forEach { file ->
-            if (file.isFile &&
-                !file.name.endsWith(".lock") &&
-                (file.name.startsWith("group_") || file.name.startsWith(".group_"))
-            ) {
-                runCatching { file.delete() }
+        val files = baseDirectory.listFiles() ?: return
+        val groupIdRegex = Regex("""^group_(\d+)\.(?:conf|meta\.json)$""")
+        val groupIds = LinkedHashSet<Long>()
+        val strayFiles = ArrayList<File>()
+        for (file in files) {
+            if (!file.isFile || file.name.endsWith(".lock")) continue
+            val match = groupIdRegex.matchEntire(file.name)
+            val parsedGroupId = match?.groupValues?.get(1)?.toLongOrNull()
+            if (parsedGroupId != null && parsedGroupId > 0L) {
+                groupIds.add(parsedGroupId)
+            } else if (file.name.startsWith("group_") || file.name.startsWith(".group_")) {
+                strayFiles.add(file)
             }
+        }
+        for (gid in groupIds) {
+            delete(gid)
+        }
+        for (file in strayFiles) {
+            runCatching { file.delete() }
         }
     }
 
@@ -300,21 +330,141 @@ class SubscriptionConfigFileStore internal constructor(
         writeAtomically(metaFile(groupId), metaBytes)
     }
 
-    private inline fun <T> withGroupLock(groupId: Long, block: () -> T): T {
-        val jvmMutex = JVM_GROUP_LOCKS.getOrPut(groupId) { Any() }
-        return synchronized(jvmMutex) {
+    internal class StagedSnapshot(
+        val groupId: Long,
+        val expectedToken: SubscriptionSnapshotToken?,
+        val configTemp: File,
+        val configTarget: File,
+        val metaTemp: File,
+        val metaTarget: File,
+    )
+
+    internal fun preStageSnapshot(
+        groupId: Long,
+        content: String,
+        userAgent: String,
+        updatedAtMs: Long = System.currentTimeMillis(),
+        expectedToken: SubscriptionSnapshotToken? = null,
+    ): StagedSnapshot {
+        require(groupId > 0L) { "groupId must be positive" }
+        val encoded = validateAndEncode(content)
+        ensureDirectory()
+        val currentToken = withGroupLock(groupId) { readTokenUnlocked(groupId) }
+        val nextRevision = currentToken.revision + 1L
+        val cf = configFile(groupId)
+        val mf = metaFile(groupId)
+        val props = Properties().apply {
+            setProperty("userAgent", userAgent)
+            setProperty("updatedAtMs", updatedAtMs.toString())
+            setProperty("revision", nextRevision.toString())
+        }
+        val metaBytes = ByteArrayOutputStream().also { out ->
+            props.store(out, null)
+        }.toByteArray()
+
+        val configTemp = File.createTempFile(".${cf.name}.", ".tmp", baseDirectory)
+        var metaTemp: File? = null
+        try {
+            posixChmodOwnerOnly(configTemp, allowExecute = false)
+            FileOutputStream(configTemp).use { out ->
+                out.write(encoded)
+                out.flush()
+                out.fd.sync()
+            }
+            val mt = File.createTempFile(".${mf.name}.", ".tmp", baseDirectory)
+            metaTemp = mt
+            posixChmodOwnerOnly(mt, allowExecute = false)
+            FileOutputStream(mt).use { out ->
+                out.write(metaBytes)
+                out.flush()
+                out.fd.sync()
+            }
+            return StagedSnapshot(
+                groupId = groupId,
+                expectedToken = expectedToken,
+                configTemp = configTemp,
+                configTarget = cf,
+                metaTemp = mt,
+                metaTarget = mf,
+            )
+        } catch (t: Throwable) {
+            runCatching { configTemp.delete() }
+            runCatching { metaTemp?.delete() }
+            throw t
+        }
+    }
+
+    internal fun commitStagedSnapshot(staged: StagedSnapshot): Boolean {
+        return withGroupLock(staged.groupId) {
+            val expected = staged.expectedToken
+            if (expected != null && !isTokenUnchanged(expected, readTokenUnlocked(staged.groupId))) {
+                return@withGroupLock false
+            }
+            posixAtomicRename(staged.configTemp, staged.configTarget)
+            posixAtomicRename(staged.metaTemp, staged.metaTarget)
+            true
+        }
+    }
+
+    internal fun discardStagedSnapshot(staged: StagedSnapshot?) {
+        if (staged == null) return
+        if (staged.configTemp.exists()) runCatching { staged.configTemp.delete() }
+        if (staged.metaTemp.exists()) runCatching { staged.metaTemp.delete() }
+    }
+
+    internal class HeldCrossProcessLock internal constructor(
+        private val lockState: ProcessFileLockState,
+    ) : AutoCloseable {
+        private val closed = AtomicBoolean(false)
+        override fun close() {
+            if (closed.compareAndSet(false, true)) {
+                lockState.release()
+            }
+        }
+    }
+
+    internal fun acquireCrossProcessLock(groupId: Long): HeldCrossProcessLock {
+        require(groupId > 0L) { "groupId must be positive" }
+        ensureDirectory()
+        val lf = lockFile(groupId)
+        val lockState = lockStateFor(lf)
+        lockState.acquire {
             ensureDirectory()
-            val lf = lockFile(groupId)
             if (!lf.exists()) {
                 runCatching { lf.createNewFile() }
             }
             restrictToOwner(lf, allowExecute = false)
-            RandomAccessFile(lf, "rw").use { raf ->
-                raf.channel.lock().use {
-                    block()
+            lf
+        }
+        return HeldCrossProcessLock(lockState)
+    }
+
+    private inline fun <T> withGroupLock(groupId: Long, block: () -> T): T {
+        ensureDirectory()
+        val lf = lockFile(groupId)
+        val lockKey = runCatching { lf.canonicalPath }.getOrDefault(lf.absolutePath)
+        val jvmMutex = JVM_GROUP_LOCKS.getOrPut(lockKey) { Any() }
+        val lockState = FILE_LOCK_STATES.getOrPut(lockKey) { ProcessFileLockState() }
+        return synchronized(jvmMutex) {
+            lockState.acquire {
+                ensureDirectory()
+                if (!lf.exists()) {
+                    runCatching { lf.createNewFile() }
                 }
+                restrictToOwner(lf, allowExecute = false)
+                lf
+            }
+            try {
+                block()
+            } finally {
+                lockState.release()
             }
         }
+    }
+
+    private fun lockStateFor(lf: File): ProcessFileLockState {
+        val lockKey = runCatching { lf.canonicalPath }.getOrDefault(lf.absolutePath)
+        return FILE_LOCK_STATES.getOrPut(lockKey) { ProcessFileLockState() }
     }
 
     private fun configFile(groupId: Long): File = File(baseDirectory, "group_${groupId}.conf")
@@ -335,21 +485,56 @@ class SubscriptionConfigFileStore internal constructor(
     }
 
     private fun restrictToOwner(file: File, allowExecute: Boolean) {
-        if (!file.exists()) return
-        file.setReadable(false, false)
-        file.setWritable(false, false)
-        file.setExecutable(false, false)
-        file.setReadable(true, true)
-        file.setWritable(true, true)
-        if (allowExecute) {
-            file.setExecutable(true, true)
+        posixChmodOwnerOnly(file, allowExecute = allowExecute)
+    }
+
+    internal class ProcessFileLockState {
+        private val guard = Any()
+        private var refCount = 0
+        private var raf: RandomAccessFile? = null
+        private var fileLock: FileLock? = null
+
+        fun acquire(prepareLockFile: () -> File) {
+            synchronized(guard) {
+                if (refCount > 0) {
+                    refCount++
+                    return
+                }
+                val lf = prepareLockFile()
+                val openedRaf = RandomAccessFile(lf, "rw")
+                val acquiredLock = try {
+                    openedRaf.channel.lock()
+                } catch (t: Throwable) {
+                    runCatching { openedRaf.close() }
+                    throw t
+                }
+                raf = openedRaf
+                fileLock = acquiredLock
+                refCount = 1
+            }
+        }
+
+        fun release() {
+            synchronized(guard) {
+                if (refCount <= 0) return
+                refCount--
+                if (refCount == 0) {
+                    val fl = fileLock
+                    val r = raf
+                    fileLock = null
+                    raf = null
+                    runCatching { fl?.release() }
+                    runCatching { r?.close() }
+                }
+            }
         }
     }
 
     companion object {
         const val MAX_CONFIG_BYTES = 8 * 1024 * 1024
         const val LOCAL_EDIT_USER_AGENT = "local-edit"
-        private val JVM_GROUP_LOCKS = ConcurrentHashMap<Long, Any>()
+        private val JVM_GROUP_LOCKS = ConcurrentHashMap<String, Any>()
+        private val FILE_LOCK_STATES = ConcurrentHashMap<String, ProcessFileLockState>()
     }
 }
 

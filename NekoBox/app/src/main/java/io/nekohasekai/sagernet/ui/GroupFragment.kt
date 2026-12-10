@@ -102,6 +102,7 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
 
             override fun onSwiped(viewHolder: RecyclerView.ViewHolder, direction: Int) {
                 val index = viewHolder.bindingAdapterPosition
+                if (index == RecyclerView.NO_POSITION) return
                 groupAdapter.remove(index)
                 undoManager.remove(index to (viewHolder as GroupHolder).proxyGroup)
             }
@@ -110,9 +111,12 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
                 recyclerView: RecyclerView,
                 viewHolder: RecyclerView.ViewHolder, target: RecyclerView.ViewHolder,
             ): Boolean {
+                val from = viewHolder.bindingAdapterPosition
+                val to = target.bindingAdapterPosition
+                if (from == RecyclerView.NO_POSITION || to == RecyclerView.NO_POSITION) return false
                 val targetGroup = (target as? GroupHolder)?.proxyGroup ?: return false
                 if (targetGroup.ungrouped || targetGroup.id in GroupUpdater.updating) return false
-                groupAdapter.move(viewHolder.bindingAdapterPosition, target.bindingAdapterPosition)
+                groupAdapter.move(from, to)
                 return true
             }
 
@@ -265,18 +269,19 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
             return groupList[position].id
         }
 
-        private val updated = HashSet<ProxyGroup>()
+        private val updatedOrders = LinkedHashMap<Long, Long>()
 
         fun move(from: Int, to: Int) {
-            val moved = synchronized(updated) {
-                reorderWithUserOrder(
+            val moved = synchronized(updatedOrders) {
+                reorderWithUserOrderById(
                     items = groupList,
                     fromIndex = from,
                     toIndex = to,
                     resolveEntity = { it },
+                    getId = { it.id },
                     getOrder = { it.userOrder },
                     setOrder = { entity, order -> entity.userOrder = order },
-                    updated = updated,
+                    updatedOrders = updatedOrders,
                 )
             }
             if (moved) {
@@ -285,10 +290,15 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
         }
 
         fun commitMove() = runOnDefaultDispatcher {
-            val toSave = synchronized(updated) {
-                updated.toList().also { updated.clear() }
+            val toSave = synchronized(updatedOrders) {
+                if (updatedOrders.isEmpty()) return@runOnDefaultDispatcher
+                LinkedHashMap(updatedOrders).also { updatedOrders.clear() }
             }
-            toSave.forEach { SagerDatabase.groupDao.updateGroup(it) }
+            SagerDatabase.instance.runInTransaction {
+                toSave.forEach { (groupId, order) ->
+                    SagerDatabase.groupDao.updateUserOrder(groupId, order)
+                }
+            }
         }
 
         fun remove(index: Int) {
@@ -299,8 +309,9 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
 
         override fun undo(actions: List<Pair<Int, ProxyGroup>>) {
             for ((index, item) in actions) {
-                groupList.add(index.coerceIn(0, groupList.size), item)
-                notifyItemInserted(index)
+                val insertIndex = index.coerceIn(0, groupList.size)
+                groupList.add(insertIndex, item)
+                notifyItemInserted(insertIndex)
             }
         }
 
@@ -379,6 +390,13 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
 
     }
 
+    override fun onDestroyView() {
+        if (::undoManager.isInitialized) {
+            undoManager.flush()
+        }
+        super.onDestroyView()
+    }
+
     override fun onDestroy() {
         if (::groupAdapter.isInitialized) {
             GroupManager.removeListener(groupAdapter)
@@ -406,6 +424,12 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
         val subscriptionUpdateProgress = binding.subscriptionUpdateProgress
 
         override fun onMenuItemClick(item: MenuItem): Boolean {
+            return handleGroupMenuItemClick(item, proxyGroup)
+        }
+
+        private fun handleGroupMenuItemClick(item: MenuItem, targetGroup: ProxyGroup): Boolean {
+            val targetGroupId = targetGroup.id
+            val targetGroupName = targetGroup.displayName()
 
             fun export(link: String) {
                 val success = SagerNet.trySetPrimaryClip(link, sensitive = true)
@@ -417,30 +441,29 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
                 R.id.action_edit_subscription_config -> {
                     startActivity(
                         Intent(requireContext(), SubscriptionConfigActivity::class.java).apply {
-                            putExtra(SubscriptionConfigActivity.EXTRA_GROUP_ID, proxyGroup.id)
+                            putExtra(SubscriptionConfigActivity.EXTRA_GROUP_ID, targetGroupId)
                         }
                     )
                 }
 
                 R.id.action_group_private_dns -> {
-                    PrivateDnsDialogHelper.showManagerForGroup(activity, proxyGroup.id)
+                    PrivateDnsDialogHelper.showManagerForGroup(activity, targetGroupId)
                 }
 
                 R.id.action_universal_qr -> {
                     QRCodeDialog(
-                        proxyGroup.toUniversalLink(), proxyGroup.displayName()
+                        targetGroup.toUniversalLink(), targetGroupName
                     ).showAllowingStateLoss(parentFragmentManager)
                 }
 
                 R.id.action_universal_clipboard -> {
-                    export(proxyGroup.toUniversalLink())
+                    export(targetGroup.toUniversalLink())
                 }
 
                 R.id.action_export_clipboard -> {
-                    val groupId = proxyGroup.id
                     viewLifecycleOwner.lifecycleScope.launch {
                         try {
-                            val (links, unresolved) = groupExport(groupId)
+                            val (links, unresolved) = groupExport(targetGroupId)
                             if (isAdded) showGroupExportResult(
                                 SagerNet.trySetPrimaryClip(links, sensitive = true),
                                 unresolved,
@@ -454,8 +477,8 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
                 }
 
                 R.id.action_export_file -> {
-                    pendingExportGroupId = proxyGroup.id
-                    startFilesForResult(exportProfiles, "profiles_${proxyGroup.displayName()}.txt")
+                    pendingExportGroupId = targetGroupId
+                    startFilesForResult(exportProfiles, "profiles_${targetGroupName}.txt")
                 }
 
                 R.id.action_clear -> {
@@ -463,7 +486,7 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
                         .setMessage(R.string.clear_profiles_message)
                         .setPositiveButton(R.string.yes) { _, _ ->
                             runOnDefaultDispatcher {
-                                GroupManager.clearGroup(proxyGroup.id)
+                                GroupManager.clearGroup(targetGroupId)
                             }
                         }
                         .setNegativeButton(android.R.string.cancel, null)
@@ -499,18 +522,21 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
             }
 
             updateButton.setOnClickListener {
-                GroupUpdater.startUpdate(proxyGroup, true)
+                GroupUpdater.startUpdate(group, true)
             }
 
             optionsButton.setOnClickListener {
+                val snapshotGroup = group
                 val popup = PopupMenu(requireContext(), it)
                 popup.menuInflater.inflate(R.menu.group_action_menu, popup.menu)
 
-                if (!isSubscription) {
+                if (snapshotGroup.type != GroupType.SUBSCRIPTION) {
                     popup.menu.removeItem(R.id.action_share_subscription)
                     popup.menu.removeItem(R.id.action_edit_subscription_config)
                 }
-                popup.setOnMenuItemClickListener(this)
+                popup.setOnMenuItemClickListener { menuItem ->
+                    handleGroupMenuItemClick(menuItem, snapshotGroup)
+                }
                 popup.show()
             }
 
@@ -612,13 +638,19 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
                     groupTraffic.isVisible = true
                     groupTraffic.text = text
                     groupStatus.setPadding(0)
+                } else {
+                    groupTraffic.isVisible = false
+                    groupTraffic.text = ""
+                    groupStatus.setPadding(0, 0, 0, dp2px(4))
                 }
             } else {
                 groupTraffic.isVisible = false
+                groupTraffic.text = ""
                 groupStatus.setPadding(0, 0, 0, dp2px(4))
             }
 
             groupUser.text = subscription?.username ?: ""
+            groupStatus.text = ""
 
             val boundGroupId = group.id
             runOnDefaultDispatcher {

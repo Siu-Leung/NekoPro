@@ -8,6 +8,7 @@ import io.nekohasekai.sagernet.ktx.Logs
 import io.nekohasekai.sagernet.ktx.app
 import io.nekohasekai.sagernet.ktx.applyDefaultValues
 import android.database.SQLException
+import androidx.room.withTransaction
 import java.io.IOException
 import java.util.*
 
@@ -233,26 +234,48 @@ object ProfileManager {
         iterator { onUpdated(TrafficData(id = profileId, rx = rx, tx = tx)) }
     }
 
+    internal suspend fun disableDanglingRulesForDeletedProfiles(
+        deletedIds: Set<Long>,
+        getRulesByOutbounds: (List<Long>) -> List<RuleEntity>,
+        disableRulesByOutbounds: (List<Long>) -> Int,
+        onRuleUpdated: suspend (RuleEntity) -> Unit,
+    ): Boolean {
+        val idList = deletedIds.filter { it > 0L }
+        if (idList.isEmpty()) return false
+        var enabledRulesAffected = false
+        for (chunk in idList.chunked(500)) {
+            val affectedRules = getRulesByOutbounds(chunk)
+            if (affectedRules.isNotEmpty()) {
+                disableRulesByOutbounds(chunk)
+                affectedRules.forEach { rule ->
+                    if (rule.enabled) {
+                        enabledRulesAffected = true
+                        rule.enabled = false
+                        onRuleUpdated(rule)
+                    }
+                }
+            }
+        }
+        return enabledRulesAffected
+    }
+
     suspend fun cleanupDanglingProfileReferences(
         deletedIds: Set<Long>,
         affectedGroupIds: Set<Long> = emptySet(),
         triggerReloadIfActiveAffected: Boolean = true,
-    ) {
+    ): Boolean {
         val positiveIds = deletedIds.filter { it > 0L }.toSet()
-        if (positiveIds.isEmpty() && affectedGroupIds.isEmpty()) return
+        if (positiveIds.isEmpty() && affectedGroupIds.isEmpty()) return false
 
-        var rulesChanged = false
-        if (positiveIds.isNotEmpty()) {
-            val idList = positiveIds.toList()
-            val affectedRules = SagerDatabase.rulesDao.getRulesByOutbounds(idList)
-            if (affectedRules.isNotEmpty()) {
-                rulesChanged = true
-                SagerDatabase.rulesDao.resetOutboundForDeletedProfiles(idList)
-                affectedRules.forEach { rule ->
-                    rule.outbound = 0L
-                    ruleIterator { onUpdated(rule) }
-                }
-            }
+        val enabledRulesAffected = if (positiveIds.isNotEmpty()) {
+            disableDanglingRulesForDeletedProfiles(
+                deletedIds = positiveIds,
+                getRulesByOutbounds = { SagerDatabase.rulesDao.getRulesByOutbounds(it) },
+                disableRulesByOutbounds = { SagerDatabase.rulesDao.disableRulesForDeletedProfiles(it) },
+                onRuleUpdated = { rule -> ruleIterator { onUpdated(rule) } },
+            )
+        } else {
+            false
         }
 
         // Intentionally preserve both ChainBean.proxies hop IDs and ProxyGroup.frontProxy / landingProxy IDs
@@ -268,11 +291,40 @@ object ProfileManager {
                 deps != null && deps.activeGroupIsSelector && affectedGroupIds.contains(deps.activeGroupId)
             val affectsReferencedHops =
                 deps != null && positiveIds.any { it in deps.referencedProfileIds }
-            if (activeCleared || rulesChanged || affectsSelectorMembership || affectsReferencedHops) {
+            if (activeCleared || enabledRulesAffected || affectsSelectorMembership || affectsReferencedHops) {
                 io.nekohasekai.sagernet.SagerNet.reloadService(
                     io.nekohasekai.sagernet.bg.ReloadReason.CoreConfigChanged
                 )
             }
+        }
+        return enabledRulesAffected
+    }
+
+    suspend fun deleteProfiles(groupId: Long, profileIds: Collection<Long>) {
+        val ids = profileIds.filter { it > 0L }.distinct()
+        if (ids.isEmpty()) return
+        val existingIds = SagerDatabase.instance.withTransaction {
+            val found = ArrayList<Long>(ids.size)
+            for (chunk in ids.chunked(500)) {
+                val present = SagerDatabase.proxyDao.getExistingIds(chunk)
+                if (present.isNotEmpty()) {
+                    found.addAll(present)
+                    SagerDatabase.proxyDao.deleteByIds(present)
+                }
+            }
+            found
+        }
+        if (existingIds.isEmpty()) return
+        val deletedSet = existingIds.toSet()
+        if (DataStore.selectedProxy in deletedSet) {
+            DataStore.selectedProxy = 0L
+        }
+        cleanupDanglingProfileReferences(deletedSet, affectedGroupIds = setOf(groupId))
+        for (profileId in existingIds) {
+            iterator { onRemoved(groupId, profileId) }
+        }
+        if (SagerDatabase.proxyDao.countByGroup(groupId) > 1) {
+            GroupManager.rearrange(groupId)
         }
     }
 
@@ -311,7 +363,11 @@ object ProfileManager {
     fun getProfiles(profileIds: List<Long>): List<ProxyEntity> {
         if (profileIds.isEmpty()) return listOf()
         return try {
-            SagerDatabase.proxyDao.getEntities(profileIds)
+            if (profileIds.size <= 500) {
+                SagerDatabase.proxyDao.getEntities(profileIds)
+            } else {
+                profileIds.chunked(500).flatMap { SagerDatabase.proxyDao.getEntities(it) }
+            }
         } catch (ex: SQLiteCantOpenDatabaseException) {
             throw IOException(ex)
         } catch (ex: SQLException) {

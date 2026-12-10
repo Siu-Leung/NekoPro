@@ -1,5 +1,6 @@
 package io.nekohasekai.sagernet.widget
 
+import android.app.Dialog
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.os.Bundle
@@ -7,6 +8,7 @@ import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -35,6 +37,12 @@ class QRCodeDialog() : DialogFragment() {
         arguments = bundleOf(
             Pair(KEY_URL, url), Pair(KEY_NAME, displayName)
         )
+    }
+
+    override fun onCreateDialog(savedInstanceState: Bundle?): Dialog {
+        return super.onCreateDialog(savedInstanceState).apply {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
     }
 
     /**
@@ -79,10 +87,15 @@ class QRCodeDialog() : DialogFragment() {
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
                 )
-                setImageBitmap(Bitmap.createBitmap(size, size, Bitmap.Config.RGB_565).apply {
-                    for (x in 0 until size) for (y in 0 until size) {
-                        setPixel(x, y, if (qrBits.get(x, y)) Color.BLACK else Color.WHITE)
+                val pixels = IntArray(size * size)
+                for (y in 0 until size) {
+                    val rowOffset = y * size
+                    for (x in 0 until size) {
+                        pixels[rowOffset + x] = if (qrBits.get(x, y)) Color.BLACK else Color.WHITE
                     }
+                }
+                setImageBitmap(Bitmap.createBitmap(size, size, Bitmap.Config.RGB_565).apply {
+                    setPixels(pixels, 0, size, 0, 0, size, size)
                 })
             })
 

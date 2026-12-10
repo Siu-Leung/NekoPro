@@ -21,6 +21,7 @@ import (
 
 	"github.com/Mahdi-zarei/speedtest-go/speedtest"
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
 	M "github.com/sagernet/sing/common/metadata"
 )
 
@@ -51,6 +52,7 @@ const (
 	speedTestUploadPayloadBytes     = int64(999490)
 	speedTestSampleInterval         = 100 * time.Millisecond
 	speedTestMaximumServerListBytes = 4 * 1024 * 1024
+	speedTestMaxControlDrainBytes   = 64 << 10
 )
 
 // SpeedTestResult is an immutable snapshot returned to Android. All rates use
@@ -293,7 +295,7 @@ func (s *SpeedTestSession) run() {
 	runCfg := s.config
 	runCfg.usingProxyOutbound = true
 	if s.box.dnsRouter != nil && s.box.dnsTransportManager != nil {
-		if remoteTransport, ok := s.box.dnsTransportManager.Transport("dns-remote"); ok && remoteTransport != nil {
+		if remoteTransport := selectSpeedTestRemoteTransport(s.box.dnsTransportManager); remoteTransport != nil {
 			dnsRouter := s.box.dnsRouter
 			runCfg.proxyLookupHost = func(ctx context.Context, host string) ([]netip.Addr, error) {
 				return dnsRouter.Lookup(ctx, host, adapter.DNSQueryOptions{
@@ -308,6 +310,31 @@ func (s *SpeedTestSession) run() {
 	}
 	outcome, err := executeSpeedTest(s.ctx, runCfg, dialerFunc, s.updateProgress)
 	s.finish(outcome, err)
+}
+
+func selectSpeedTestRemoteTransport(mgr adapter.DNSTransportManager) adapter.DNSTransport {
+	if mgr == nil {
+		return nil
+	}
+	if tr, ok := mgr.Transport("dns-remote"); ok && tr != nil && tr.Type() != C.DNSTypeFakeIP {
+		return tr
+	}
+	if def := mgr.Default(); def != nil && def.Type() != C.DNSTypeFakeIP {
+		return def
+	}
+	var localFallback adapter.DNSTransport
+	for _, tr := range mgr.Transports() {
+		if tr == nil || tr.Type() == C.DNSTypeFakeIP {
+			continue
+		}
+		if tr.Type() != C.DNSTypeLocal {
+			return tr
+		}
+		if localFallback == nil {
+			localFallback = tr
+		}
+	}
+	return localFallback
 }
 
 func (s *SpeedTestSession) updateProgress(progress speedTestProgress) {
@@ -446,15 +473,25 @@ func wrapSpeedTestDialer(dialer speedTestDialer, config speedTestConfig) speedTe
 			if len(addrs) == 0 {
 				return nil, &net.DNSError{Err: "no such host", Name: cleanHost, IsNotFound: true}
 			}
+			targets := make([]string, 0, len(addrs))
 			for _, addr := range addrs {
 				unmapped := addr.Unmap()
 				if isForbiddenRedirectAddr(unmapped) {
 					return nil, fmt.Errorf("%w: speed-test host %q resolved to non-public IP %s", errUnsafeRedirect, host, unmapped)
 				}
+				targets = append(targets, net.JoinHostPort(unmapped.String(), port))
 			}
-			return dialer(ctx, network, net.JoinHostPort(addrs[0].Unmap().String(), port))
+			var lastErr error
+			for _, target := range targets {
+				conn, dialErr := dialer(ctx, network, target)
+				if dialErr == nil {
+					return conn, nil
+				}
+				lastErr = dialErr
+			}
+			return nil, lastErr
 		}
-		return dialer(ctx, network, address)
+		return nil, fmt.Errorf("%w: no proxy DNS resolver available to validate speed-test target %q", errUnsafeRedirect, host)
 	}
 }
 
@@ -633,7 +670,7 @@ func executeCloudflareFallback(
 		req.Header.Set("Referer", "https://speed.cloudflare.com/")
 		started := time.Now()
 		if resp, doErr := client.Do(req); doErr == nil {
-			_, _ = io.Copy(io.Discard, resp.Body)
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, speedTestMaxControlDrainBytes))
 			_ = resp.Body.Close()
 			if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
 				outcome.latencyMs = max(1, time.Since(started).Milliseconds())
@@ -905,7 +942,7 @@ func measureSpeedTestLatency(ctx context.Context, client *http.Client, uploadURL
 		if err != nil {
 			return 0, err
 		}
-		_, copyErr := io.Copy(io.Discard, resp.Body)
+		_, copyErr := io.Copy(io.Discard, io.LimitReader(resp.Body, speedTestMaxControlDrainBytes))
 		closeErr := resp.Body.Close()
 		if statusErr := requireSuccessfulStatus(resp); statusErr != nil {
 			return 0, statusErr
@@ -1101,7 +1138,7 @@ func uploadSpeedTestPayload(
 	if err := requireSuccessfulStatus(resp); err != nil {
 		return err
 	}
-	_, err = io.Copy(io.Discard, resp.Body)
+	_, err = io.Copy(io.Discard, io.LimitReader(resp.Body, speedTestMaxControlDrainBytes))
 	return err
 }
 
@@ -1168,6 +1205,7 @@ func runSimpleDownload(
 				downloadBytes:         total,
 			})
 		case <-downloadCtx.Done():
+			_ = resp.Body.Close()
 			copyErr := <-done
 			total := transferred.Load()
 			rate := calculateSpeedTestRate(total, time.Since(started))

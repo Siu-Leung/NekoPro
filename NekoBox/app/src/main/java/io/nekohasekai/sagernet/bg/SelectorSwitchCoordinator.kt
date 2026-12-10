@@ -20,7 +20,7 @@ internal sealed interface SelectorSwitchOutcome {
 internal sealed interface SelectorCallbackOutcome {
     data class Reconciled(val liveProfileId: Long) : SelectorCallbackOutcome
     data object NoOp : SelectorCallbackOutcome
-    data object RequiresFullReload : SelectorCallbackOutcome
+    data class RequiresFullReload(val targetProfileId: Long? = null) : SelectorCallbackOutcome
 }
 
 internal data class SelectorRuntimeSnapshot(
@@ -135,7 +135,7 @@ internal class SelectorSwitchCoordinator(
         }
         val liveTag = runCatching { querySelectedCoreTag() }.getOrDefault("").ifEmpty { callbackTag }
         val liveId = snapshot.tagToProfileId[liveTag]
-            ?: return@withLock SelectorCallbackOutcome.RequiresFullReload
+            ?: return@withLock SelectorCallbackOutcome.RequiresFullReload(null)
         val ent = loadProfile(liveId)
         val group = loadGroup(snapshot.runningSelectorGroupId)
 
@@ -146,7 +146,7 @@ internal class SelectorSwitchCoordinator(
         }
         val confirmedTag = runCatching { querySelectedCoreTag() }.getOrDefault("").ifEmpty { liveTag }
         val confirmedId = latest.tagToProfileId[confirmedTag]
-            ?: return@withLock SelectorCallbackOutcome.RequiresFullReload
+            ?: return@withLock SelectorCallbackOutcome.RequiresFullReload(null)
         val confirmedEnt = if (confirmedId == liveId) ent else loadProfile(confirmedId)
         val confirmedGroup = if (latest.runningSelectorGroupId == snapshot.runningSelectorGroupId) {
             group
@@ -158,16 +158,16 @@ internal class SelectorSwitchCoordinator(
             !confirmedGroup.isSelector ||
             confirmedEnt.groupId != latest.runningSelectorGroupId
         ) {
-            return@withLock SelectorCallbackOutcome.RequiresFullReload
+            return@withLock SelectorCallbackOutcome.RequiresFullReload(confirmedEnt?.id)
         }
         if (computeGroupMetaDigest(confirmedGroup) != latest.selectorGroupMetaDigest) {
-            return@withLock SelectorCallbackOutcome.RequiresFullReload
+            return@withLock SelectorCallbackOutcome.RequiresFullReload(confirmedId)
         }
         val builtProfileDigest = latest.profileConfigDigests[confirmedId]
         if (builtProfileDigest.isNullOrEmpty() ||
             computeTargetDigest(confirmedEnt, confirmedGroup) != builtProfileDigest
         ) {
-            return@withLock SelectorCallbackOutcome.RequiresFullReload
+            return@withLock SelectorCallbackOutcome.RequiresFullReload(confirmedId)
         }
         val expectedTitle = generateTitle(confirmedEnt)
         if (needsSync(confirmedId, expectedTitle)) {

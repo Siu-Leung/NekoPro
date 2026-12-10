@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"unsafe"
 
 	"github.com/metacubex/mihomo/common/contextutils"
 
@@ -25,6 +24,7 @@ type L4Client struct {
 	runLock    *semaphore.Weighted
 	runCtx     context.Context
 	clientConn *http3.ClientConn
+	quicConn   *quic.Conn
 }
 
 func NewL4Client(runCtx context.Context, dialFn DialQuicFn) *L4Client {
@@ -48,6 +48,7 @@ func (c *L4Client) closeConn(clientConn *http3.ClientConn) error {
 	}
 	if c.clientConn == clientConn {
 		c.clientConn = nil
+		c.quicConn = nil
 	}
 	c.runLock.Release(1)
 
@@ -57,18 +58,18 @@ func (c *L4Client) closeConn(clientConn *http3.ClientConn) error {
 	return nil
 }
 
-func (c *L4Client) dialConn(ctx context.Context) (*http3.ClientConn, error) {
+func (c *L4Client) dialConn(ctx context.Context) (*http3.ClientConn, *quic.Conn, error) {
 	err := c.runLock.Acquire(ctx, 1)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer c.runLock.Release(1)
 	if c.clientConn != nil {
-		return c.clientConn, nil
+		return c.clientConn, c.quicConn, nil
 	}
 
 	if err = c.runCtx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	dialCtx, cancel := context.WithCancel(ctx)
@@ -78,16 +79,17 @@ func (c *L4Client) dialConn(ctx context.Context) (*http3.ClientConn, error) {
 
 	_, quicConn, err := c.dialFn(dialCtx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	tr := &http3.Transport{}
 	clientConn := tr.NewClientConn(quicConn)
 	c.clientConn = clientConn
-	return clientConn, nil
+	c.quicConn = quicConn
+	return clientConn, quicConn, nil
 }
 
 func (c *L4Client) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	clientConn, err := c.dialConn(ctx)
+	clientConn, quicConn, err := c.dialConn(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -96,39 +98,53 @@ func (c *L4Client) DialContext(ctx context.Context, network, address string) (ne
 		_ = c.closeConn(clientConn) // close underlay connection if we failed to open a stream
 		return nil, err
 	}
+	closeStream := func() {
+		stream.CancelRead(0)
+		stream.CancelWrite(0)
+		_ = stream.Close()
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodConnect, "https://"+address, nil)
 	if err != nil {
+		closeStream()
 		return nil, err
 	}
 	req.Host = address
 	if err = stream.SendRequestHeader(req); err != nil {
+		closeStream()
 		return nil, err
 	}
 	response, err := stream.ReadResponse()
 	if err != nil {
+		closeStream()
 		return nil, err
 	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {
+		if response.Body != nil {
+			_ = response.Body.Close()
+		}
+		closeStream()
 		return nil, fmt.Errorf("CONNECT rejected with status %d", response.StatusCode)
 	}
-	return &l4StreamConn{stream, clientConn}, nil
+	return &l4StreamConn{RequestStream: stream, quicConn: quicConn}, nil
 }
 
 type l4StreamConn struct {
 	*http3.RequestStream
-	clientConn *http3.ClientConn
-}
-
-func (c *l4StreamConn) quicConn() *quic.Conn {
-	return *(**quic.Conn)(unsafe.Pointer(c.clientConn)) // the first field of the http3.ClientConn is a *quic.Conn
+	quicConn *quic.Conn
 }
 
 func (c *l4StreamConn) LocalAddr() net.Addr {
-	return c.quicConn().LocalAddr()
+	if c.quicConn == nil {
+		return nil
+	}
+	return c.quicConn.LocalAddr()
 }
 
 func (c *l4StreamConn) RemoteAddr() net.Addr {
-	return c.quicConn().RemoteAddr()
+	if c.quicConn == nil {
+		return nil
+	}
+	return c.quicConn.RemoteAddr()
 }
 
 func (c *l4StreamConn) Close() error {

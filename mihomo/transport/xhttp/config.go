@@ -206,7 +206,7 @@ func (c *Config) GetNormalizedScMaxBufferedPosts() (Range, error) {
 	if err != nil {
 		return Range{}, fmt.Errorf("invalid sc-max-buffered-posts: %w", err)
 	}
-	if r.Max == 0 {
+	if r.Min <= 0 {
 		return Range{}, fmt.Errorf("invalid sc-max-buffered-posts: must be greater than zero")
 	}
 	return r, nil
@@ -217,7 +217,7 @@ func (c *Config) GetNormalizedScMaxEachPostBytes() (Range, error) {
 	if err != nil {
 		return Range{}, fmt.Errorf("invalid sc-max-each-post-bytes: %w", err)
 	}
-	if r.Max == 0 {
+	if r.Min <= 0 {
 		return Range{}, fmt.Errorf("invalid sc-max-each-post-bytes: must be greater than zero")
 	}
 	return r, nil
@@ -228,7 +228,7 @@ func (c *Config) GetNormalizedScMinPostsIntervalMs() (Range, error) {
 	if err != nil {
 		return Range{}, fmt.Errorf("invalid sc-min-posts-interval-ms: %w", err)
 	}
-	if r.Max == 0 {
+	if r.Min <= 0 {
 		return Range{}, fmt.Errorf("invalid sc-min-posts-interval-ms: must be greater than zero")
 	}
 	return r, nil

@@ -74,7 +74,9 @@ fun parseWireGuardLink(url: String): WireGuardBean {
                 ?: link.queryParameter("psk")
             )?.trim()?.replace(' ', '+').orEmpty()
         localAddress = normalizeWireGuardAddresses(addrValues.joinToString("\n")).joinToString("\n")
-        reserved = link.queryParameter("reserved")?.trim().orEmpty()
+        reserved = link.queryParameter("reserved")?.trim()?.let { raw ->
+            if (',' in raw) raw else raw.replace(' ', '+')
+        }.orEmpty()
         mtu = link.queryParameter("mtu")?.trim()?.toIntOrNull()?.takeIf { it in 576..65535 } ?: 1420
         persistentKeepalive = (
             link.queryParameter("keepalive")

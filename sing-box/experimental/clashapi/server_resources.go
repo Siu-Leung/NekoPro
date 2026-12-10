@@ -347,8 +347,9 @@ func zipIsInSingleDirectory(files []*zip.File) bool {
 		if file.FileInfo().IsDir() {
 			continue
 		}
-		pathElements := strings.Split(file.Name, "/")
-		if len(pathElements) == 0 {
+		normalizedName := strings.ReplaceAll(file.Name, "\\", "/")
+		pathElements := strings.Split(normalizedName, "/")
+		if len(pathElements) < 2 || pathElements[0] == "" || pathElements[0] == "." {
 			return false
 		}
 		if singleDirectory == "" {
@@ -357,5 +358,5 @@ func zipIsInSingleDirectory(files []*zip.File) bool {
 			return false
 		}
 	}
-	return true
+	return singleDirectory != ""
 }

@@ -193,3 +193,105 @@ func TestCheckPeerUID(t *testing.T) {
 		t.Fatalf("expected negative expectedUID to fail")
 	}
 }
+
+func TestServeProtectRecoversHandlerPanicAndSurvives(t *testing.T) {
+	sockPath := filepath.Join(t.TempDir(), "protect_path")
+	var calls atomic.Int32
+	closer, err := ServeProtect(sockPath, false, 0, func(fd int) error {
+		if calls.Add(1) == 1 {
+			panic("simulated protect callback panic")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ServeProtect: %v", err)
+	}
+	defer closer.Close()
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+
+	// First request triggers panic inside ctl -> server must recover and close conn cleanly.
+	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: sockPath, Net: "unix"})
+	if err != nil {
+		t.Fatalf("dial unix: %v", err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := conn.WriteMsgUnix([]byte{0}, syscall.UnixRights(int(r.Fd())), nil); err != nil {
+		_ = conn.Close()
+		t.Fatalf("WriteMsgUnix: %v", err)
+	}
+	var reply [1]byte
+	_, _ = conn.Read(reply[:])
+	_ = conn.Close()
+
+	// Subsequent request must still succeed!
+	if got := sendFds(t, sockPath, []byte{0}, int(r.Fd())); got != 1 {
+		t.Fatalf("subsequent request after handler panic got reply %d, want 1", got)
+	}
+}
+
+func TestServeProtectConcurrencySemaphoreCap(t *testing.T) {
+	sockPath := filepath.Join(t.TempDir(), "protect_path")
+	var active atomic.Int32
+	var maxActive atomic.Int32
+	closer, err := ServeProtect(sockPath, false, 0, func(fd int) error {
+		cur := active.Add(1)
+		for {
+			prev := maxActive.Load()
+			if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+		active.Add(-1)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ServeProtect: %v", err)
+	}
+	defer closer.Close()
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+
+	const total = maxProtectConcurrent + 16
+	errCh := make(chan error, total)
+	for i := 0; i < total; i++ {
+		go func() {
+			conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: sockPath, Net: "unix"})
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+			if _, _, err := conn.WriteMsgUnix([]byte{0}, syscall.UnixRights(int(r.Fd())), nil); err != nil {
+				errCh <- err
+				return
+			}
+			var reply [1]byte
+			if n, err := conn.Read(reply[:]); err != nil || n != 1 || reply[0] != 1 {
+				errCh <- os.ErrInvalid
+				return
+			}
+			errCh <- nil
+		}()
+	}
+	for i := 0; i < total; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent protect request %d failed: %v", i, err)
+		}
+	}
+	if peak := maxActive.Load(); peak > maxProtectConcurrent {
+		t.Fatalf("peak concurrent handlers = %d, exceeded cap %d", peak, maxProtectConcurrent)
+	}
+}

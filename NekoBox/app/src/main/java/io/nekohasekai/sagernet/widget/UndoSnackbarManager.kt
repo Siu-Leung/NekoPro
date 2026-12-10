@@ -11,10 +11,41 @@ import io.nekohasekai.sagernet.ui.ThemedActivity
  * @param commit Callback for committing removals.
  * @tparam T Item type.
  */
-class UndoSnackbarManager<in T>(
-    private val activity: ThemedActivity,
+class UndoSnackbarManager<in T> internal constructor(
     private val callback: Interface<T>,
+    private val presentSnackbar: (
+        count: Int,
+        onUndo: () -> Unit,
+        onDismissedWithoutUndo: () -> Unit,
+    ) -> (() -> Unit),
 ) {
+
+    constructor(
+        activity: ThemedActivity,
+        callback: Interface<T>,
+    ) : this(
+        callback = callback,
+        presentSnackbar = { count, onUndo, onDismissedWithoutUndo ->
+            val snackbar = activity.snackbar(
+                activity.resources.getQuantityString(R.plurals.removed, count, count)
+            )
+            val dismissCb = object : Snackbar.Callback() {
+                override fun onDismissed(transientBottomBar: Snackbar?, event: Int) {
+                    if (event != DISMISS_EVENT_ACTION) {
+                        onDismissedWithoutUndo()
+                    }
+                }
+            }
+            snackbar.addCallback(dismissCb)
+            snackbar.setAction(R.string.undo) { onUndo() }
+            snackbar.show()
+            val dismiss: () -> Unit = {
+                snackbar.removeCallback(dismissCb)
+                snackbar.dismiss()
+            }
+            dismiss
+        },
+    )
 
     interface Interface<in T> {
         fun undo(actions: List<Pair<Int, T>>)
@@ -22,34 +53,54 @@ class UndoSnackbarManager<in T>(
     }
 
     private val recycleBin = ArrayList<Pair<Int, T>>()
-    private val removedCallback = object : Snackbar.Callback() {
-        override fun onDismissed(transientBottomBar: Snackbar?, event: Int) {
-            if (last === transientBottomBar && event != DISMISS_EVENT_ACTION) {
-                callback.commit(recycleBin)
-                recycleBin.clear()
-                last = null
-            }
-        }
-    }
-
-    private var last: Snackbar? = null
+    private var activeToken = 0L
+    private var dismissCurrent: (() -> Unit)? = null
 
     fun remove(items: Collection<Pair<Int, T>>) {
+        if (items.isEmpty()) return
         recycleBin.addAll(items)
         val count = recycleBin.size
-        activity.snackbar(activity.resources.getQuantityString(R.plurals.removed, count, count))
-            .apply {
-                addCallback(removedCallback)
-                setAction(R.string.undo) {
-                    callback.undo(recycleBin.reversed())
+        val token = ++activeToken
+        dismissCurrent = presentSnackbar(
+            count,
+            {
+                if (activeToken != token) return@presentSnackbar
+                activeToken++
+                dismissCurrent = null
+                if (recycleBin.isNotEmpty()) {
+                    val toUndo = recycleBin.reversed()
                     recycleBin.clear()
+                    callback.undo(toUndo)
                 }
-                last = this
-                show()
-            }
+            },
+            {
+                if (activeToken != token) return@presentSnackbar
+                activeToken++
+                dismissCurrent = null
+                if (recycleBin.isNotEmpty()) {
+                    val pending = ArrayList(recycleBin)
+                    recycleBin.clear()
+                    callback.commit(pending)
+                }
+            },
+        )
     }
 
     fun remove(vararg items: Pair<Int, T>) = remove(items.toList())
 
-    fun flush() = last?.dismiss()
+    /**
+     * Synchronously commits and clears any pending removals before dismissing the Snackbar,
+     * preventing async drops during teardown or races with subsequent mutations/imports.
+     */
+    fun flush() {
+        activeToken++
+        val dismiss = dismissCurrent
+        dismissCurrent = null
+        if (recycleBin.isNotEmpty()) {
+            val pending = ArrayList(recycleBin)
+            recycleBin.clear()
+            callback.commit(pending)
+        }
+        dismiss?.invoke()
+    }
 }

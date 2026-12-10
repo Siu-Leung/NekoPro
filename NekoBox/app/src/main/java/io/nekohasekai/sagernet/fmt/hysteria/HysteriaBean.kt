@@ -51,8 +51,9 @@ class HysteriaBean : AbstractBean() {
         if (streamReceiveWindow == null) streamReceiveWindow = 0
         if (connectionReceiveWindow == null) connectionReceiveWindow = 0
         if (disableMtuDiscovery == null) disableMtuDiscovery = false
-        if (hopInterval == null) hopInterval = 10
-        if (serverPorts == null) serverPorts = "443"
+        if (hopInterval == null || hopInterval!! <= 0) hopInterval = 10
+        if (serverPorts.isNullOrBlank()) serverPorts = "443"
+        serverPort = getFirstPort(serverPorts!!)
     }
 
     override fun serialize(output: ByteBufferOutput) {

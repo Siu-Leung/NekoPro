@@ -169,6 +169,7 @@ class ServiceNotification(
         })
 
         runOnMainDispatcher {
+            if (destroyed) return@runOnMainDispatcher
             updateActions()
             show()
         }
@@ -243,33 +244,46 @@ class ServiceNotification(
         }
     }
 
+    private val stateLock = Any()
+
     /** Synchronously satisfies Android 8+ `startForeground()` contract on the main thread. */
     fun showImmediate() {
-        startForegroundCompat(builder.build())
+        synchronized(stateLock) {
+            if (destroyed) return
+            startForegroundCompat(builder.build())
+        }
     }
 
     private suspend fun show() =
         useBuilder {
-            startForegroundCompat(it.build())
+            synchronized(stateLock) {
+                if (destroyed) return@useBuilder
+                startForegroundCompat(it.build())
+            }
         }
 
     private suspend fun update() = useBuilder {
-        NotificationManagerCompat.from(service as Service).notify(notificationId, it.build())
+        synchronized(stateLock) {
+            if (destroyed) return@useBuilder
+            NotificationManagerCompat.from(service as Service).notify(notificationId, it.build())
+        }
     }
 
     @Volatile
     private var destroyed = false
 
     fun destroy() {
-        if (destroyed) return
-        destroyed = true
-        listenPostSpeed = false
-        runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                (service as Service).stopForeground(Service.STOP_FOREGROUND_REMOVE)
-            } else {
-                @Suppress("DEPRECATION")
-                (service as Service).stopForeground(true)
+        synchronized(stateLock) {
+            if (destroyed) return
+            destroyed = true
+            listenPostSpeed = false
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    (service as Service).stopForeground(Service.STOP_FOREGROUND_REMOVE)
+                } else {
+                    @Suppress("DEPRECATION")
+                    (service as Service).stopForeground(true)
+                }
             }
         }
         runCatching {

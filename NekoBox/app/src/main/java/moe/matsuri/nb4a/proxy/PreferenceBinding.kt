@@ -115,7 +115,6 @@ class PreferenceBinding(
         }
     }
 
-    val preference by lazy {
-        pf!!.findPreference<Preference>(cacheName)!!
-    }
+    val preference: Preference
+        get() = pf!!.findPreference(cacheName)!!
 }

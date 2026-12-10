@@ -93,7 +93,7 @@ const (
 )
 
 func sendFdToProtect(fd int, path string) error {
-	socketFd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	socketFd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return fmt.Errorf("failed to create unix socket: %w", err)
 	}
@@ -107,18 +107,36 @@ func sendFdToProtect(fd int, path string) error {
 	_ = unix.SetsockoptTimeval(socketFd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &timeout)
 	_ = unix.SetsockoptTimeval(socketFd, unix.SOL_SOCKET, unix.SO_SNDTIMEO, &timeout)
 
-	err = unix.Connect(socketFd, &unix.SockaddrUnix{Name: path})
+	sa := &unix.SockaddrUnix{Name: path}
+	for {
+		err = unix.Connect(socketFd, sa)
+		if err != unix.EINTR {
+			break
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("failed to connect: %w", err)
 	}
 
-	err = unix.Sendmsg(socketFd, nil, unix.UnixRights(fd), nil, 0)
+	rights := unix.UnixRights(fd)
+	for {
+		err = unix.Sendmsg(socketFd, nil, rights, nil, 0)
+		if err != unix.EINTR {
+			break
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("failed to send: %w", err)
 	}
 
 	dummy := []byte{0}
-	n, err := unix.Read(socketFd, dummy)
+	var n int
+	for {
+		n, err = unix.Read(socketFd, dummy)
+		if err != unix.EINTR {
+			break
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("failed to receive: %w", err)
 	}

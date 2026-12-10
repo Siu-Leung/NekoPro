@@ -35,7 +35,12 @@ func isNilDNSTransport(tr adapter.DNSTransport) bool {
 }
 
 func NewECHClientConfig(domain string, tlsConfig *tls.Config, localDnsTransport adapter.DNSTransport) *ECHClientConfig {
-	config := tlsConfig.Clone()
+	var config *tls.Config
+	if tlsConfig != nil {
+		config = tlsConfig.Clone()
+	} else {
+		config = &tls.Config{}
+	}
 	config.ServerName = domain
 	if isNilDNSTransport(localDnsTransport) {
 		localDnsTransport = nil
@@ -48,6 +53,15 @@ func NewECHClientConfig(domain string, tlsConfig *tls.Config, localDnsTransport 
 }
 
 func (s *ECHClientConfig) Client(ctx context.Context, conn net.Conn) (*tls.Conn, error) {
+	if s == nil || conn == nil {
+		return nil, os.ErrInvalid
+	}
+	if s.Config == nil {
+		s.Config = &tls.Config{ServerName: s.domain}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	err := s.fetchEchKeys(ctx, conn)
 	if err != nil {
 		// allow empty ech keys
@@ -57,6 +71,12 @@ func (s *ECHClientConfig) Client(ctx context.Context, conn net.Conn) (*tls.Conn,
 }
 
 func (s *ECHClientConfig) fetchEchKeys(ctx context.Context, conn net.Conn) error {
+	if s == nil || s.Config == nil || s.domain == "" {
+		return os.ErrInvalid
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	message := &mDNS.Msg{
 		MsgHdr: mDNS.MsgHdr{
 			RecursionDesired: true,
@@ -76,16 +96,25 @@ func (s *ECHClientConfig) fetchEchKeys(ctx context.Context, conn net.Conn) error
 	if err != nil {
 		return exceptions.Cause(err, "fetch ECH config list")
 	}
+	if response == nil {
+		return exceptions.New("fetch ECH config list: nil response")
+	}
 	if response.Rcode != mDNS.RcodeSuccess {
 		return exceptions.Cause(dns.RcodeError(response.Rcode), "fetch ECH config list")
 	}
 	for _, rr := range response.Answer {
 		switch resource := rr.(type) {
 		case *mDNS.HTTPS:
+			if resource == nil {
+				continue
+			}
 			for _, value := range resource.Value {
+				if value == nil {
+					continue
+				}
 				if value.Key().String() == "ech" {
 					echConfigList, err := base64.StdEncoding.DecodeString(value.String())
-					if err == nil {
+					if err == nil && len(echConfigList) > 0 {
 						s.Config.EncryptedClientHelloConfigList = echConfigList
 					}
 				}

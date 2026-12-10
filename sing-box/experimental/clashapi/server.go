@@ -297,6 +297,16 @@ func authenticationWithPort(serverSecret string, controllerPort string) func(nex
 	}
 }
 
+const (
+	maxWebSocketClientFrameBytes int64 = 4096
+	webSocketWriteTimeout              = 10 * time.Second
+)
+
+func writeWebSocketServerText(conn net.Conn, data []byte) error {
+	_ = conn.SetWriteDeadline(time.Now().Add(webSocketWriteTimeout))
+	return wsutil.WriteServerText(conn, data)
+}
+
 // monitorWebSocketClient reads and discards incoming client WebSocket frames until
 // EOF or error, then closes conn and signals clientDone so write-only/idle server
 // streams exit immediately when a WebView tab reloads or closes.
@@ -305,8 +315,29 @@ func monitorWebSocketClient(conn net.Conn) <-chan struct{} {
 	go func() {
 		defer close(clientDone)
 		defer conn.Close()
+		controlHandler := wsutil.ControlFrameHandler(conn, ws.StateServerSide)
+		reader := &wsutil.Reader{
+			Source:         conn,
+			State:          ws.StateServerSide,
+			MaxFrameSize:   maxWebSocketClientFrameBytes,
+			OnIntermediate: controlHandler,
+		}
 		for {
-			if _, _, err := wsutil.ReadClientData(conn); err != nil {
+			hdr, err := reader.NextFrame()
+			if err != nil {
+				return
+			}
+			if hdr.OpCode.IsControl() {
+				_ = conn.SetWriteDeadline(time.Now().Add(webSocketWriteTimeout))
+				if err = controlHandler(hdr, reader); err != nil {
+					return
+				}
+				continue
+			}
+			if hdr.Length > maxWebSocketClientFrameBytes {
+				return
+			}
+			if err = reader.Discard(); err != nil {
 				return
 			}
 		}
@@ -380,7 +411,7 @@ func traffic(ctx context.Context, trafficManager *trafficcontrol.Manager) func(w
 					flusher.Flush()
 				}
 			} else {
-				err = wsutil.WriteServerText(conn, buf.Bytes())
+				err = writeWebSocketServerText(conn, buf.Bytes())
 			}
 			if err != nil {
 				break
@@ -467,7 +498,7 @@ func getLogs(ctx context.Context, logFactory log.ObservableFactory) func(w http.
 					flusher.Flush()
 				}
 			} else {
-				err = wsutil.WriteServerText(conn, buf.Bytes())
+				err = writeWebSocketServerText(conn, buf.Bytes())
 			}
 
 			if err != nil {

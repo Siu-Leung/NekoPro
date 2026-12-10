@@ -2,6 +2,7 @@ package clashapi
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sort"
 	"strconv"
@@ -99,11 +100,13 @@ func getProxies(server *Server) func(w http.ResponseWriter, r *http.Request) {
 		outbounds := common.Filter(server.outbound.Outbounds(), func(detour adapter.Outbound) bool {
 			return detour.Tag() != ""
 		})
-		outbounds = append(outbounds, common.Map(common.Filter(server.endpoint.Endpoints(), func(detour adapter.Endpoint) bool {
-			return detour.Tag() != ""
-		}), func(it adapter.Endpoint) adapter.Outbound {
-			return it
-		})...)
+		if server.endpoint != nil {
+			outbounds = append(outbounds, common.Map(common.Filter(server.endpoint.Endpoints(), func(detour adapter.Endpoint) bool {
+				return detour.Tag() != ""
+			}), func(it adapter.Endpoint) adapter.Outbound {
+				return it
+			})...)
+		}
 
 		allProxies := make([]string, 0, len(outbounds))
 
@@ -115,7 +118,10 @@ func getProxies(server *Server) func(w http.ResponseWriter, r *http.Request) {
 			allProxies = append(allProxies, detour.Tag())
 		}
 
-		defaultTag := server.outbound.Default().Tag()
+		defaultTag := ""
+		if def := server.outbound.Default(); def != nil {
+			defaultTag = def.Tag()
+		}
 
 		sort.SliceStable(allProxies, func(i, j int) bool {
 			return allProxies[i] == defaultTag
@@ -218,14 +224,39 @@ func groupContains(outboundManager adapter.OutboundManager, outboundGroup adapte
 	return false
 }
 
+const (
+	defaultDelayTestTimeoutMs = 5000
+	minDelayTestTimeoutMs     = 100
+	maxDelayTestTimeoutMs     = 60000
+)
+
+func parseDelayTestTimeout(raw string) time.Duration {
+	if raw == "" {
+		return defaultDelayTestTimeoutMs * time.Millisecond
+	}
+	timeout, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) && timeout > 0 {
+			return maxDelayTestTimeoutMs * time.Millisecond
+		}
+		return defaultDelayTestTimeoutMs * time.Millisecond
+	}
+	if timeout <= 0 {
+		return defaultDelayTestTimeoutMs * time.Millisecond
+	}
+	if timeout < minDelayTestTimeoutMs {
+		timeout = minDelayTestTimeoutMs
+	} else if timeout > maxDelayTestTimeoutMs {
+		timeout = maxDelayTestTimeoutMs
+	}
+	return time.Duration(timeout) * time.Millisecond
+}
+
 func getProxyDelay(server *Server) func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()
 		url := query.Get("url")
-		timeout, err := strconv.ParseInt(query.Get("timeout"), 10, 32)
-		if err != nil || timeout <= 0 {
-			timeout = 5000
-		}
+		timeout := parseDelayTestTimeout(query.Get("timeout"))
 
 		proxy := r.Context().Value(CtxKeyProxy).(adapter.Outbound)
 		realTag := group.RealTag(proxy, N.NetworkTCP)
@@ -236,7 +267,7 @@ func getProxyDelay(server *Server) func(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(timeout))
+		ctx, cancel := context.WithTimeout(r.Context(), timeout)
 		defer cancel()
 
 		delay, err := urltest.URLTest(ctx, url, targetProxy)

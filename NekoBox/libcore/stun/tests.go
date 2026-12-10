@@ -37,6 +37,9 @@ func (c *Client) sendWithLog(conn net.PacketConn, addr *net.UDPAddr, changeIP bo
 
 // Make sure IP and port  have or haven't change
 func addrCompare(host *Host, addr *net.UDPAddr, IPChange, portChange bool) bool {
+	if host == nil || addr == nil {
+		return false
+	}
 	isIPChange := host.IP() != addr.IP.String()
 	isPortChange := host.Port() != uint16(addr.Port)
 	return isIPChange == IPChange && isPortChange == portChange

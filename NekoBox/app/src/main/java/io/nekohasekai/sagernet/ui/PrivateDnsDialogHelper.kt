@@ -280,8 +280,13 @@ object PrivateDnsDialogHelper {
         autoAdoptSwitch.setOnCheckedChangeListener { _, _ -> refreshStatusLabel() }
         refreshStatusLabel()
 
-        val triggerDetectSubscriptionDns: () -> Unit = {
-            loadAndPickSubscriptionDns(activity, group, manualInput.text.toString()) { chosen ->
+        val triggerDetectSubscriptionDns: (Boolean) -> Unit = { isAuto ->
+            loadAndPickSubscriptionDns(
+                activity = activity,
+                group = group,
+                currentManual = manualInput.text.toString(),
+                isAutoTrigger = isAuto,
+            ) { chosen ->
                 manualInput.setText(chosen)
                 refreshStatusLabel()
             }
@@ -320,7 +325,7 @@ object PrivateDnsDialogHelper {
             actionsRow.addView(viewConfigBtn)
             root.addView(actionsRow)
 
-            extractBtn.setOnClickListener { triggerDetectSubscriptionDns() }
+            extractBtn.setOnClickListener { triggerDetectSubscriptionDns(false) }
             viewConfigBtn.setOnClickListener {
                 activity.startActivity(
                     Intent(activity, SubscriptionConfigActivity::class.java).apply {
@@ -363,7 +368,7 @@ object PrivateDnsDialogHelper {
         // When invoked from the main toolbar "DoH Manager" shortcut on a subscription group,
         // automatically launch the subscription DNS candidate detector if no DoH is active yet.
         if (isSubscription && autoInspectDns && initialManualDns.isBlank() && adoptedList.isEmpty()) {
-            triggerDetectSubscriptionDns()
+            triggerDetectSubscriptionDns(true)
         }
 
         dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
@@ -436,16 +441,63 @@ object PrivateDnsDialogHelper {
         activity: AppCompatActivity,
         group: ProxyGroup,
         currentManual: String,
+        isAutoTrigger: Boolean = false,
         onPicked: (String) -> Unit,
     ) {
         val link = group.subscription?.link.orEmpty()
-        if (link.isBlank() && !SubscriptionConfigStore.exists(group.id)) {
-            Toast.makeText(activity, R.string.group_dns_candidates_failed, Toast.LENGTH_SHORT).show()
-            return
+        val updateWhenConnectedOnly = group.subscription?.updateWhenConnectedOnly == true
+        activity.lifecycleScope.launch {
+            val hasCache = withContext(Dispatchers.IO) { SubscriptionConfigStore.exists(group.id) }
+            if (activity.isFinishing || activity.isDestroyed) return@launch
+            if (link.isBlank() && !hasCache) {
+                Toast.makeText(activity, R.string.group_dns_candidates_failed, Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            val needsNetworkFetch = !hasCache && link.isNotBlank() && !link.trim().startsWith("content://", ignoreCase = true)
+            val connected = DataStore.serviceState.connected
+            if (needsNetworkFetch && requiresSubscriptionFetchConfirmation(link, updateWhenConnectedOnly, connected)) {
+                if (isAutoTrigger) {
+                    // Never auto-fetch offline when updateWhenConnectedOnly is enabled or over plaintext http://.
+                    return@launch
+                }
+                MaterialAlertDialogBuilder(activity)
+                    .setMessage(R.string.update_subscription_warning)
+                    .setPositiveButton(R.string.group_dns_candidates_load) { _, _ ->
+                        executeSubscriptionDnsInspection(
+                            activity = activity,
+                            group = group,
+                            link = link,
+                            currentManual = currentManual,
+                            forceProxy = DataStore.serviceState.connected,
+                            onPicked = onPicked,
+                        )
+                    }
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .show()
+                return@launch
+            }
+            executeSubscriptionDnsInspection(
+                activity = activity,
+                group = group,
+                link = link,
+                currentManual = currentManual,
+                forceProxy = connected,
+                onPicked = onPicked,
+            )
         }
+    }
+
+    private fun executeSubscriptionDnsInspection(
+        activity: AppCompatActivity,
+        group: ProxyGroup,
+        link: String,
+        currentManual: String,
+        forceProxy: Boolean,
+        onPicked: (String) -> Unit,
+    ) {
+        if (activity.isFinishing || activity.isDestroyed) return
         Toast.makeText(activity, R.string.group_dns_candidates_loading, Toast.LENGTH_SHORT).show()
         val customUa = group.subscription?.customUserAgent?.trim()?.takeIf { it.isNotEmpty() }
-        val forceProxy = DataStore.serviceState.connected
         activity.lifecycleScope.launch {
             val profile = try {
                 withContext(Dispatchers.IO) {

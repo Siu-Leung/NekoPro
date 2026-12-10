@@ -13,6 +13,7 @@ import io.nekohasekai.sagernet.aidl.ISagerNetServiceCallback
 import io.nekohasekai.sagernet.aidl.SpeedDisplayData
 import io.nekohasekai.sagernet.aidl.TrafficData
 import io.nekohasekai.sagernet.database.DataStore
+import io.nekohasekai.sagernet.ktx.Logs
 import io.nekohasekai.sagernet.ktx.runOnMainDispatcher
 
 class SagerConnection(
@@ -64,7 +65,7 @@ class SagerConnection(
 
         override fun stateChanged(state: Int, profileName: String?, msg: String?) {
             if (state < 0) return // skip private
-            val s = BaseService.State.values()[state]
+            val s = BaseService.State.values().getOrNull(state) ?: return
             DataStore.serviceState = s
             val callback = callback ?: return
             runOnMainDispatcher {
@@ -110,14 +111,16 @@ class SagerConnection(
         connectionId = id
         try {
             service?.registerCallback(serviceCallback, id)
+        } catch (e: RemoteException) {
+            Logs.w(e)
         } catch (e: Exception) {
-            e.printStackTrace()
+            Logs.w(e)
         }
     }
 
     override fun onServiceConnected(name: ComponentName?, binder: IBinder) {
         this.binder = binder
-        val service = ISagerNetService.Stub.asInterface(binder)!!
+        val service = ISagerNetService.Stub.asInterface(binder) ?: return
         this.service = service
         try {
             if (listenForDeath) binder.linkToDeath(this, 0)
@@ -125,7 +128,11 @@ class SagerConnection(
             service.registerCallback(serviceCallback, connectionId)
             callbackRegistered = true
         } catch (e: RemoteException) {
-            e.printStackTrace()
+            Logs.w(e)
+            this.service = null
+            this.binder = null
+            callbackRegistered = false
+            return
         }
         callback?.onServiceConnected(service)
     }

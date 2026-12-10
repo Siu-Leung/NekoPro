@@ -25,6 +25,7 @@ import android.content.Intent
 import android.content.pm.ShortcutManager
 import android.os.Build
 import android.os.Bundle
+import android.os.RemoteException
 import androidx.core.content.getSystemService
 import androidx.core.content.pm.ShortcutInfoCompat
 import androidx.core.content.pm.ShortcutManagerCompat
@@ -64,9 +65,15 @@ class QuickToggleShortcut : Activity(), SagerConnection.Callback {
     }
 
     override fun onServiceConnected(service: ISagerNetService) {
-        val state = BaseService.State.values()[service.state]
+        val stateOrdinal = try {
+            service.state
+        } catch (_: RemoteException) {
+            finish()
+            return
+        }
+        val state = BaseService.State.values().getOrNull(stateOrdinal)
         when {
-            state.canStop -> {
+            state != null && state.canStop -> {
                 if (profileId == DataStore.selectedProxy || profileId == -1L) {
                     SagerNet.stopService()
                 } else {

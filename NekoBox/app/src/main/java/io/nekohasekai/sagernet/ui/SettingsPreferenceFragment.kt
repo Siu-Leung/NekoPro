@@ -12,6 +12,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.app.ActivityCompat
 import androidx.preference.*
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import io.nekohasekai.sagernet.BootReceiver
 import io.nekohasekai.sagernet.Key
 import io.nekohasekai.sagernet.R
 import io.nekohasekai.sagernet.SagerNet
@@ -172,11 +173,19 @@ class SettingsPreferenceFragment : PreferenceFragmentCompat() {
         } else {
             metedNetwork.onPreferenceChangeListener = reloadListener
         }
+        findPreference<SwitchPreference>(Key.PERSIST_ACROSS_REBOOT)?.setOnPreferenceChangeListener { _, newValue ->
+            BootReceiver.enabled = newValue as Boolean
+            true
+        }
+
         isProxyApps = findPreference(Key.PROXY_APPS)!!
         isProxyApps.setOnPreferenceChangeListener { _, newValue ->
-            startActivity(Intent(activity, AppManagerActivity::class.java))
-            if (newValue as Boolean) DataStore.dirty = true
-            newValue
+            val enabled = newValue as Boolean
+            if (enabled) {
+                startActivity(Intent(activity, AppManagerActivity::class.java))
+            }
+            needReload()
+            true
         }
 
         val profileTrafficStatistics =

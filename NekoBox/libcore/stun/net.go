@@ -94,9 +94,14 @@ func (c *Client) send(pkt *packet, conn net.PacketConn, addr net.Addr) (*respons
 			if !bytes.Equal(pkt.transID, p.transID) {
 				continue
 			}
+			if p.types != typeBindingResponse {
+				return nil, errors.New("unexpected STUN packet type")
+			}
 			c.logger.Info("\n" + hex.Dump(packetBytes[0:length]))
 			resp := newResponse(p, conn)
-			resp.serverAddr = newHostFromStr(raddr.String())
+			if raddr != nil {
+				resp.serverAddr = newHostFromStr(raddr.String())
+			}
 			return resp, err
 		}
 	}

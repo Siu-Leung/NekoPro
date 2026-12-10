@@ -18,9 +18,16 @@ fun parseTrojan(server: String): TrojanBean {
         if (hasUserInfoColon && link.encodedPassword.isEmpty()) {
             password = "${link.username}:"
         }
-        link.queryParameter("allowInsecure")
-            ?.apply { if (this == "1" || this.equals("true", ignoreCase = true)) allowInsecure = true }
-        link.queryParameter("peer")?.apply { if (this.isNotBlank()) sni = this }
+        val hasUnsupportedCertPin = !link.queryParameter("pcs").isNullOrBlank() ||
+            !link.queryParameter("pinSHA256").isNullOrBlank()
+        link.queryParameter("allowInsecure")?.apply {
+            if (!hasUnsupportedCertPin && (this == "1" || this.equals("true", ignoreCase = true))) {
+                allowInsecure = true
+            }
+        }
+        if (sni.isNullOrBlank()) {
+            link.queryParameter("peer")?.apply { if (this.isNotBlank()) sni = this }
+        }
     }
 
 }

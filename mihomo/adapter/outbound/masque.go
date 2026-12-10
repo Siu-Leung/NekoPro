@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
@@ -33,6 +34,11 @@ import (
 	"golang.org/x/sync/semaphore"
 )
 
+type masqueSession struct {
+	ipConn masque.IpConn
+	cancel context.CancelFunc
+}
+
 type Masque struct {
 	*Base
 	tlsConfig      *tls.Config
@@ -44,11 +50,16 @@ type Masque struct {
 	h2Transport    *http.Transport
 	l4Client       *masque.L4Client
 
-	runCtx    context.Context
-	runCancel context.CancelFunc
-	runLock   *semaphore.Weighted
-	running   atomic.Bool
-	runDevice atomic.Bool
+	runCtx        context.Context
+	runCancel     context.CancelFunc
+	runLock       *semaphore.Weighted
+	running       atomic.Bool
+	runDevice     atomic.Bool
+	activeSession atomic.Pointer[masqueSession]
+	tunReadOnce   sync.Once
+
+	// testDialTunnel optionally overrides tunnel establishment in unit tests.
+	testDialTunnel func(ctx context.Context) (io.Closer, masque.IpConn, error)
 
 	option MasqueOption
 }
@@ -365,6 +376,53 @@ func (w *Masque) run(ctx context.Context) error {
 	return w.startLocked(runCtx)
 }
 
+func (w *Masque) startTunReaderOnce() {
+	w.tunReadOnce.Do(func() {
+		go func() {
+			buf := pool.Get(pool.UDPBufferSize)
+			defer pool.Put(buf)
+			bufs := [][]byte{buf}
+			sizes := []int{0}
+			for w.runCtx.Err() == nil {
+				n, err := w.tunDevice.Read(bufs, sizes, 0)
+				if err != nil {
+					if w.runCtx.Err() == nil {
+						log.Errorln("[Masque](%s) error reading from TUN device: %v", w.name, err)
+					}
+					if session := w.activeSession.Load(); session != nil {
+						session.cancel()
+					}
+					return
+				}
+				if n == 0 || sizes[0] <= 0 {
+					continue
+				}
+				session := w.activeSession.Load()
+				if session == nil {
+					continue
+				}
+				icmp, err := session.ipConn.WritePacket(buf[:sizes[0]])
+				if err != nil {
+					if errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
+						log.Errorln("[Masque](%s) connection closed while writing to IP connection: %v", w.name, err)
+						w.activeSession.CompareAndSwap(session, nil)
+						session.cancel()
+						continue
+					}
+					log.Warnln("[Masque](%s) error writing to IP connection: %v, continuing...", w.name, err)
+					continue
+				}
+
+				if len(icmp) > 0 {
+					if _, err := w.tunDevice.Write([][]byte{icmp}, 0); err != nil {
+						log.Warnln("[Masque](%s) error writing ICMP to TUN device: %v, continuing...", w.name, err)
+					}
+				}
+			}
+		}()
+	})
+}
+
 func (w *Masque) startLocked(ctx context.Context) error {
 	if !w.runDevice.Load() {
 		err := w.tunDevice.Start()
@@ -375,16 +433,21 @@ func (w *Masque) startLocked(ctx context.Context) error {
 	}
 
 	var pc net.PacketConn
+	var quicConn *quic.Conn
 	var closer io.Closer
 	var ipConn masque.IpConn
 	var err error
-	if w.h2Transport != nil {
+	if w.testDialTunnel != nil {
+		closer, ipConn, err = w.testDialTunnel(ctx)
+		if err != nil {
+			return err
+		}
+	} else if w.h2Transport != nil {
 		closer, ipConn, err = masque.ConnectTunnelH2(ctx, w.h2Transport, w.uri)
 		if err != nil {
 			return err
 		}
 	} else {
-		var quicConn *quic.Conn
 		pc, quicConn, err = w.dialQuic(ctx)
 		if err != nil {
 			return err
@@ -392,52 +455,36 @@ func (w *Masque) startLocked(ctx context.Context) error {
 
 		closer, ipConn, err = masque.ConnectTunnel(ctx, quicConn, w.uri)
 		if err != nil {
+			_ = quicConn.CloseWithError(0, "connect tunnel failed")
 			_ = pc.Close()
 			return err
 		}
 	}
 
+	runCtx, runCancel := context.WithCancel(w.runCtx)
+	session := &masqueSession{
+		ipConn: ipConn,
+		cancel: runCancel,
+	}
+	w.activeSession.Store(session)
 	w.running.Store(true)
 
-	runCtx, runCancel := context.WithCancel(w.runCtx)
 	contextutils.AfterFunc(runCtx, func() {
+		w.activeSession.CompareAndSwap(session, nil)
 		w.running.Store(false)
 		_ = ipConn.Close()
-		_ = closer.Close()
+		if closer != nil {
+			_ = closer.Close()
+		}
+		if quicConn != nil {
+			_ = quicConn.CloseWithError(0, "tunnel closed")
+		}
 		if pc != nil {
 			_ = pc.Close()
 		}
 	})
 
-	go func() {
-		defer runCancel()
-		buf := pool.Get(pool.UDPBufferSize)
-		defer pool.Put(buf)
-		bufs := [][]byte{buf}
-		sizes := []int{0}
-		for runCtx.Err() == nil {
-			_, err := w.tunDevice.Read(bufs, sizes, 0)
-			if err != nil {
-				log.Errorln("[Masque](%s) error reading from TUN device: %v", w.name, err)
-				return
-			}
-			icmp, err := ipConn.WritePacket(buf[:sizes[0]])
-			if err != nil {
-				if errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
-					log.Errorln("[Masque](%s) connection closed while writing to IP connection: %v", w.name, err)
-					return
-				}
-				log.Warnln("[Masque](%s) error writing to IP connection: %v, continuing...", w.name, err)
-				continue
-			}
-
-			if len(icmp) > 0 {
-				if _, err := w.tunDevice.Write([][]byte{icmp}, 0); err != nil {
-					log.Warnln("[Masque](%s) error writing ICMP to TUN device: %v, continuing...", w.name, err)
-				}
-			}
-		}
-	}()
+	w.startTunReaderOnce()
 
 	go func() {
 		defer runCancel()
@@ -445,7 +492,7 @@ func (w *Masque) startLocked(ctx context.Context) error {
 			buf, err := ipConn.ReadPacket()
 			if err != nil {
 				if errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
-					log.Errorln("[Masque](%s) connection closed while writing to IP connection: %v", w.name, err)
+					log.Errorln("[Masque](%s) connection closed while reading from IP connection: %v", w.name, err)
 					return
 				}
 				log.Warnln("[Masque](%s) error reading from IP connection: %v, continuing...", w.name, err)

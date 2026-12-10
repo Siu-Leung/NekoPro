@@ -385,10 +385,7 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
 				continue
 			}
 			if action.OverrideDestination && M.IsDomainName(metadata.Domain) {
-				metadata.Destination = M.Socksaddr{
-					Fqdn: metadata.Domain,
-					Port: metadata.Destination.Port,
-				}
+				overrideSniffDestination(&metadata)
 			}
 			if metadata.Domain != "" && metadata.Client != "" {
 				r.logger.DebugContext(ctx, "sniffed packet protocol: ", metadata.Protocol, ", domain: ", metadata.Domain, ", client: ", metadata.Client)
@@ -763,10 +760,7 @@ func (r *Router) actionSniff(
 		metadata.SniffError = err
 		if err == nil {
 			if action.OverrideDestination && M.IsDomainName(metadata.Domain) {
-				metadata.Destination = M.Socksaddr{
-					Fqdn: metadata.Domain,
-					Port: metadata.Destination.Port,
-				}
+				overrideSniffDestination(metadata)
 			}
 			if metadata.Domain != "" && metadata.Client != "" {
 				r.logger.DebugContext(ctx, "sniffed protocol: ", metadata.Protocol, ", domain: ", metadata.Domain, ", client: ", metadata.Client)
@@ -885,10 +879,7 @@ func (r *Router) actionSniff(
 	finally:
 		if err == nil {
 			if action.OverrideDestination && M.IsDomainName(metadata.Domain) {
-				metadata.Destination = M.Socksaddr{
-					Fqdn: metadata.Domain,
-					Port: metadata.Destination.Port,
-				}
+				overrideSniffDestination(metadata)
 			}
 			if metadata.Domain != "" && metadata.Client != "" {
 				r.logger.DebugContext(ctx, "sniffed packet protocol: ", metadata.Protocol, ", domain: ", metadata.Domain, ", client: ", metadata.Client)
@@ -902,6 +893,17 @@ func (r *Router) actionSniff(
 		}
 	}
 	return
+}
+
+func overrideSniffDestination(metadata *adapter.InboundContext) {
+	if !metadata.RouteOriginalDestination.IsValid() {
+		metadata.RouteOriginalDestination = metadata.Destination
+	}
+	metadata.Destination = M.Socksaddr{
+		Fqdn: metadata.Domain,
+		Port: metadata.Destination.Port,
+	}
+	metadata.DestinationAddresses = nil
 }
 
 func (r *Router) actionResolve(ctx context.Context, metadata *adapter.InboundContext, action *R.RuleActionResolve) error {

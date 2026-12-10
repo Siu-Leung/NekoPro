@@ -333,3 +333,63 @@ func TestSetupLogTruncateOnStartUsesSidecarLockFile(t *testing.T) {
 		t.Fatalf("truncated log = %q, want %q", string(got), "TAIL")
 	}
 }
+
+func TestLogFilesUse0600PermsAndTruncateRemovesRotatedFiles(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix permissions test")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "neko.log")
+
+	prevWriter := LogWriter
+	prevTruncate := TruncateOnStart
+	LogWriter = nil
+	TruncateOnStart = true
+	t.Cleanup(func() {
+		if LogWriter != nil {
+			_ = LogWriter.Close()
+		}
+		LogWriter = prevWriter
+		TruncateOnStart = prevTruncate
+	})
+
+	if err := SetupLog(16, path); err != nil {
+		t.Fatalf("SetupLog: %v", err)
+	}
+
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat %s: %v", path, err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0600 {
+		t.Fatalf("log file mode = %#o, want 0600", perm)
+	}
+
+	// Trigger multiple rotations so neko.log.1 and neko.log.2 exist.
+	for i := 0; i < 6; i++ {
+		if _, err := LogWriter.Write([]byte("0123456789")); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+	for _, rotated := range []string{path + ".1", path + ".2"} {
+		rfi, err := os.Stat(rotated)
+		if err != nil {
+			t.Fatalf("expected rotated file %s to exist: %v", rotated, err)
+		}
+		if perm := rfi.Mode().Perm(); perm != 0600 {
+			t.Fatalf("rotated file %s mode = %#o, want 0600", rotated, perm)
+		}
+	}
+
+	LogWriter.Truncate()
+
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) != 0 {
+		t.Fatalf("active log after Truncate = (%q, %v), want empty", string(data), err)
+	}
+	for _, rotated := range []string{path + ".1", path + ".2"} {
+		if _, err := os.Stat(rotated); !os.IsNotExist(err) {
+			t.Fatalf("expected rotated file %s to be removed by Truncate, stat err=%v", rotated, err)
+		}
+	}
+}

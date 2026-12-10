@@ -5,7 +5,7 @@ import io.nekohasekai.sagernet.bg.GuardedProcessPool
 import io.nekohasekai.sagernet.database.ProxyEntity
 import io.nekohasekai.sagernet.fmt.buildConfig
 import io.nekohasekai.sagernet.ktx.Logs
-import io.nekohasekai.sagernet.ktx.runOnDefaultDispatcher
+import io.nekohasekai.sagernet.ktx.runOnIoDispatcher
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
@@ -35,23 +35,25 @@ class TestInstance(profile: ProxyEntity, val link: String, private val timeout: 
 
     @OptIn(DelicateCoroutinesApi::class)
     private fun closeResources() {
-        val boxToClose = synchronized(lifecycleLock) {
+        val (boxToClose, poolToClose) = synchronized(lifecycleLock) {
             isClosed = true
-            if (isBoxInitialized && !isBoxClosed) {
+            val b = if (isBoxInitialized && !isBoxClosed) {
                 isBoxClosed = true
                 box
             } else {
                 null
             }
+            val p = if (isProcessesInitialized) processes else null
+            b to p
         }
         runCatching { boxToClose?.close() }.onFailure { Logs.w(it) }
         for (instance in externalInstances.values) {
             runCatching { instance.close() }.onFailure { Logs.w(it) }
         }
         deleteCacheFiles()
-        if (isProcessesInitialized) {
+        if (poolToClose != null) {
             runCatching {
-                processes.close(GlobalScope + Dispatchers.IO)
+                poolToClose.close(GlobalScope + Dispatchers.IO)
             }.onFailure { Logs.w(it) }
         }
     }
@@ -64,21 +66,29 @@ class TestInstance(profile: ProxyEntity, val link: String, private val timeout: 
      */
     suspend fun doTest(): Int {
         return suspendCancellableCoroutine { continuation ->
-            processes = GuardedProcessPool { error ->
-                Logs.w(error)
-                if (continuation.isActive) continuation.resumeWithException(error)
+            synchronized(lifecycleLock) {
+                processes = GuardedProcessPool { error ->
+                    Logs.w(error)
+                    if (continuation.isActive) continuation.resumeWithException(error)
+                }
             }
-            val workerJob = runOnDefaultDispatcher {
+            val workerJob = runOnIoDispatcher {
                 try {
-                    if (isClosed) throw CancellationException("TestInstance cancelled before init")
+                    if (synchronized(lifecycleLock) { isClosed }) {
+                        throw CancellationException("TestInstance cancelled before init")
+                    }
                     init()
-                    if (isClosed) throw CancellationException("TestInstance cancelled before launch")
+                    if (synchronized(lifecycleLock) { isClosed }) {
+                        throw CancellationException("TestInstance cancelled before launch")
+                    }
                     launch()
                     if (processes.processCount > 0) {
                         // Wait briefly for external plugin subprocesses to bind their local port.
                         delay(500)
                     }
-                    if (isClosed) throw CancellationException("TestInstance cancelled before urlTest")
+                    if (synchronized(lifecycleLock) { isClosed }) {
+                        throw CancellationException("TestInstance cancelled before urlTest")
+                    }
                     val result = Libcore.urlTest(box, link, timeout)
                     if (continuation.isActive) continuation.resume(result)
                 } catch (e: Exception) {
@@ -92,7 +102,7 @@ class TestInstance(profile: ProxyEntity, val link: String, private val timeout: 
                     isClosed = true
                 }
                 workerJob.cancel()
-                runOnDefaultDispatcher {
+                runOnIoDispatcher {
                     closeResources()
                 }
             }

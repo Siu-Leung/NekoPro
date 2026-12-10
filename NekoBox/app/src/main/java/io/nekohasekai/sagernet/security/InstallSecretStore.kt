@@ -2,6 +2,7 @@ package io.nekohasekai.sagernet.security
 
 import io.nekohasekai.sagernet.SagerNet
 import io.nekohasekai.sagernet.utils.atomicReplaceFile
+import io.nekohasekai.sagernet.utils.posixChmodOwnerOnly
 import java.io.File
 import java.io.RandomAccessFile
 import java.security.SecureRandom
@@ -48,12 +49,7 @@ class InstallSecretStore(
     }
 
     private fun restrictToOwner(file: File) {
-        if (!file.exists()) return
-        file.setReadable(false, false)
-        file.setWritable(false, false)
-        file.setExecutable(false, false)
-        file.setReadable(true, true)
-        file.setWritable(true, true)
+        posixChmodOwnerOnly(file, allowExecute = false)
     }
 
     companion object {

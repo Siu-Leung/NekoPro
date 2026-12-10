@@ -71,8 +71,36 @@ func (t *fallbackTransport) Start(stage adapter.StartStage, _ *adapter.Scope) er
 	return nil
 }
 
-// Members own connections and are reset by the transport manager's caller.
-func (t *fallbackTransport) Reset() {}
+var _ adapter.DNSTransportWithEnvironment = (*fallbackTransport)(nil)
+
+func (t *fallbackTransport) Environment() []string {
+	members := t.members.Load()
+	if members == nil {
+		return nil
+	}
+	var environment []string
+	for _, member := range *members {
+		envTransport, ok := member.(adapter.DNSTransportWithEnvironment)
+		if !ok {
+			continue
+		}
+		environment = append(environment, member.Tag())
+		environment = append(environment, envTransport.Environment()...)
+	}
+	return environment
+}
+
+// Propagate Reset to member transports so direct resets of the fallback
+// transport also clear stale member connections.
+func (t *fallbackTransport) Reset() {
+	members := t.members.Load()
+	if members == nil {
+		return
+	}
+	for _, member := range *members {
+		member.Reset()
+	}
+}
 
 func (t *fallbackTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
 	members := t.members.Load()

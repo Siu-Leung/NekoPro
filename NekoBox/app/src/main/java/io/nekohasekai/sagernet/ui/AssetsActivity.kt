@@ -25,13 +25,16 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileWriter
 import java.util.*
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.Job
 
 class AssetsActivity : ThemedActivity() {
 
     lateinit var adapter: AssetAdapter
     lateinit var layout: LayoutAssetsBinding
     lateinit var undoManager: UndoSnackbarManager<File>
+    private val pendingDeleteJobs = CopyOnWriteArrayList<Job>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -73,6 +76,7 @@ class AssetsActivity : ThemedActivity() {
 
             override fun onSwiped(viewHolder: RecyclerView.ViewHolder, direction: Int) {
                 val index = viewHolder.bindingAdapterPosition
+                if (index == RecyclerView.NO_POSITION) return
                 adapter.remove(index)
                 undoManager.remove(index to (viewHolder as AssetHolder).file)
             }
@@ -121,16 +125,23 @@ class AssetsActivity : ThemedActivity() {
                     return@registerForActivityResult
                 }
 
+            if (::undoManager.isInitialized) {
+                undoManager.flush()
+            }
+            val deleteJobsSnapshot = pendingDeleteJobs.toList()
+
             runOnDefaultDispatcher {
+                deleteJobsSnapshot.forEach { it.join() }
                 runCatching {
                     val parent = outFile.parentFile ?: filesDir
                     parent.mkdirs()
                     val tmpFile = File.createTempFile("${outFile.name}.", ".tmp", parent)
                     try {
                         contentResolver.openInputStream(file)?.use { input ->
-                            tmpFile.outputStream().use { input.copyTo(it) }
+                            copyBoundedAssetStream(input, tmpFile, MAX_ASSET_IMPORT_BYTES)
                         } ?: error("Unable to open selected file")
                         if (tmpFile.length() == 0L) error("Imported asset file is empty")
+                        validateImportedAssetFile(tmpFile)
                         if (!tmpFile.renameTo(outFile)) {
                             tmpFile.copyTo(outFile, overwrite = true)
                             tmpFile.delete()
@@ -218,22 +229,29 @@ class AssetsActivity : ThemedActivity() {
         }
 
         fun remove(index: Int) {
+            if (index !in assets.indices) return
             assets.removeAt(index)
             notifyItemRemoved(index)
         }
 
         override fun undo(actions: List<Pair<Int, File>>) {
             for ((index, item) in actions) {
-                assets.add(index, item)
-                notifyItemInserted(index)
+                val safeIndex = index.coerceIn(0, assets.size)
+                assets.add(safeIndex, item)
+                notifyItemInserted(safeIndex)
             }
         }
 
         override fun commit(actions: List<Pair<Int, File>>) {
-            val groups = actions.map { it.second }.toTypedArray()
-            runOnDefaultDispatcher {
-                groups.forEach { it.deleteRecursively() }
+            val filesToDelete = actions.map { it.second }
+            val job = runOnDefaultDispatcher {
+                filesToDelete.forEach { assetFile ->
+                    assetFile.deleteRecursively()
+                    File(assetFile.parentFile, "${assetFile.nameWithoutExtension}.version.txt").delete()
+                }
             }
+            pendingDeleteJobs.add(job)
+            job.invokeOnCompletion { pendingDeleteJobs.remove(job) }
         }
 
     }
@@ -450,6 +468,13 @@ class AssetsActivity : ThemedActivity() {
         }
     }
 
+    override fun onDestroy() {
+        if (::undoManager.isInitialized) {
+            undoManager.flush()
+        }
+        super.onDestroy()
+    }
+
     private data class RuleAssetsProvider(
         val repoByFileName: Map<String, String>
     ) {
@@ -463,4 +488,121 @@ class AssetsActivity : ThemedActivity() {
             )
         )
     }
+
+    companion object {
+        internal const val MAX_ASSET_IMPORT_BYTES = 64L * 1024L * 1024L
+    }
+}
+
+private val SQLITE_HEADER_MAGIC = "SQLite format 3\u0000".toByteArray(Charsets.US_ASCII)
+private val MAXMIND_METADATA_MARKER = byteArrayOf(
+    0xAB.toByte(), 0xCD.toByte(), 0xEF.toByte(),
+    'M'.code.toByte(), 'a'.code.toByte(), 'x'.code.toByte(),
+    'M'.code.toByte(), 'i'.code.toByte(), 'n'.code.toByte(), 'd'.code.toByte(),
+    '.'.code.toByte(), 'c'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(),
+)
+
+internal fun copyBoundedAssetStream(
+    input: java.io.InputStream,
+    target: File,
+    maxBytes: Long = AssetsActivity.MAX_ASSET_IMPORT_BYTES,
+): Long {
+    var total = 0L
+    val buffer = ByteArray(16 * 1024)
+    target.outputStream().use { out ->
+        while (true) {
+            val n = input.read(buffer)
+            if (n < 0) break
+            if (n == 0) continue
+            total += n.toLong()
+            if (total > maxBytes) {
+                throw IllegalArgumentException("Imported asset exceeds maximum allowed size (${maxBytes / (1024 * 1024)} MiB)")
+            }
+            out.write(buffer, 0, n)
+        }
+    }
+    return total
+}
+
+private fun readUvarintFromBytes(bytes: ByteArray, offset: Int): Pair<Long, Int>? {
+    var result = 0L
+    var shift = 0
+    var i = offset
+    while (i < bytes.size && shift < 64) {
+        val b = bytes[i].toInt() and 0xFF
+        result = result or ((b and 0x7F).toLong() shl shift)
+        i++
+        if ((b and 0x80) == 0) return result to i
+        shift += 7
+    }
+    return null
+}
+
+private fun isValidSingBoxGeositeHeader(header: ByteArray, fileLength: Long): Boolean {
+    if (header.size < 6 || header[0].toInt() != 0) return false
+    val (entryCount, afterCount) = readUvarintFromBytes(header, 1) ?: return false
+    if (entryCount !in 1L..200_000L) return false
+    val (codeLen, afterCodeLen) = readUvarintFromBytes(header, afterCount) ?: return false
+    if (codeLen !in 1L..128L) return false
+    val codeEnd = afterCodeLen + codeLen.toInt()
+    if (codeEnd > header.size) return false
+    for (idx in afterCodeLen until codeEnd) {
+        val ch = header[idx].toInt() and 0xFF
+        if (ch < 0x21 || ch > 0x7E) return false
+    }
+    val (codeIndex, afterIndex) = readUvarintFromBytes(header, codeEnd) ?: return false
+    val (codeLength, _) = readUvarintFromBytes(header, afterIndex) ?: return false
+    return codeIndex >= 0L && codeIndex <= fileLength && codeLength in 0L..10_000_000L
+}
+
+private fun containsSubarray(haystack: ByteArray, length: Int, needle: ByteArray): Boolean {
+    if (needle.isEmpty() || length < needle.size) return false
+    outer@ for (i in 0..(length - needle.size)) {
+        for (j in needle.indices) {
+            if (haystack[i + j] != needle[j]) continue@outer
+        }
+        return true
+    }
+    return false
+}
+
+/**
+ * Validates that an imported `.db` asset matches a supported binary database/rule-set structure:
+ * SQLite 3, sing-box SRS rule-set, MaxMind DB (`geoip.db`), or sing-box GeoSite (`geosite.db`).
+ */
+internal fun validateImportedAssetFile(file: File) {
+    val length = file.length()
+    require(length >= 16L) { "Imported asset file is too small or corrupted" }
+
+    val head = ByteArray(minOf(length, 512L).toInt())
+    java.io.RandomAccessFile(file, "r").use { raf ->
+        raf.readFully(head)
+        // 1. SQLite 3 magic ("SQLite format 3\0")
+        if (head.size >= SQLITE_HEADER_MAGIC.size &&
+            SQLITE_HEADER_MAGIC.indices.all { head[it] == SQLITE_HEADER_MAGIC[it] }
+        ) {
+            return
+        }
+        // 2. sing-box binary rule-set (SRS magic + supported version 1..3)
+        if (head[0] == 'S'.code.toByte() &&
+            head[1] == 'R'.code.toByte() &&
+            head[2] == 'S'.code.toByte() &&
+            (head[3].toInt() and 0xFF) in 1..3
+        ) {
+            return
+        }
+        // 3. sing-box GeoSite DB (version 0 + valid entry metadata header)
+        if (isValidSingBoxGeositeHeader(head, length)) {
+            return
+        }
+        // 4. MaxMind DB (geoip.db trailing metadata marker within last 128 KiB)
+        val tailLen = minOf(length, 128L * 1024L).toInt()
+        val tail = ByteArray(tailLen)
+        raf.seek(length - tailLen)
+        raf.readFully(tail)
+        if (containsSubarray(tail, tailLen, MAXMIND_METADATA_MARKER)) {
+            return
+        }
+    }
+    throw IllegalArgumentException("Unrecognized or invalid asset database format")
 }

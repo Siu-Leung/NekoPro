@@ -57,17 +57,20 @@ class GuardedProcessPool(private val onFatal: suspend (IOException) -> Unit) : C
         suspend fun looper(onRestartCallback: (suspend () -> Unit)?) {
             var running = true
             val cmdName = File(cmd.first()).nameWithoutExtension
-            val exitChannel = Channel<Int>()
+            val exitChannel = Channel<Int>(Channel.UNLIMITED)
+            fun spawnReaders(proc: Process) {
+                thread(name = "stderr-$cmdName") {
+                    streamLogger(proc.errorStream) { Libcore.nekoLogPrintln("[$cmdName] $it") }
+                }
+                thread(name = "stdout-$cmdName") {
+                    streamLogger(proc.inputStream) { Libcore.nekoLogPrintln("[$cmdName] $it") }
+                    // this thread also acts as a daemon thread for waitFor
+                    exitChannel.trySend(proc.waitFor())
+                }
+            }
             try {
+                spawnReaders(process)
                 while (true) {
-                    thread(name = "stderr-$cmdName") {
-                        streamLogger(process.errorStream) { Libcore.nekoLogPrintln("[$cmdName] $it") }
-                    }
-                    thread(name = "stdout-$cmdName") {
-                        streamLogger(process.inputStream) { Libcore.nekoLogPrintln("[$cmdName] $it") }
-                        // this thread also acts as a daemon thread for waitFor
-                        runBlocking { exitChannel.send(process.waitFor()) }
-                    }
                     val startTime = SystemClock.elapsedRealtime()
                     val exitCode = exitChannel.receive()
                     running = false
@@ -82,13 +85,14 @@ class GuardedProcessPool(private val onFatal: suspend (IOException) -> Unit) : C
                     Logs.i("restart process: ${Commandline.toString(cmd)} (last exit code: $exitCode)")
                     start()
                     running = true
+                    spawnReaders(process)
                     onRestartCallback?.invoke()
                 }
             } catch (e: IOException) {
                 Logs.w("error occurred. stop guard: ${Commandline.toString(cmd)}")
                 GlobalScope.launch(Dispatchers.Main) { onFatal(e) }
             } finally {
-                if (running) withContext(NonCancellable) {  // clean-up cannot be cancelled
+                if (running) withContext(NonCancellable + Dispatchers.IO) {  // clean-up cannot be cancelled
                     if (Build.VERSION.SDK_INT < 24) {
                         try {
                             Os.kill(pid.get(process) as Int, OsConstants.SIGTERM)
@@ -104,13 +108,13 @@ class GuardedProcessPool(private val onFatal: suspend (IOException) -> Unit) : C
                         if (withTimeoutOrNull(1000) { exitChannel.receive() } != null) return@withContext
                         process.destroyForcibly()           // Force to kill the process if it's still alive
                     }
-                    exitChannel.receive()
+                    withTimeoutOrNull(2000) { exitChannel.receive() }
                 }                                           // otherwise process already exited, nothing to be done
             }
         }
     }
 
-    override val coroutineContext = Dispatchers.Main.immediate + Job()
+    override val coroutineContext = Dispatchers.IO + Job()
     private val stateLock = Any()
     @Volatile
     private var isClosed = false
@@ -153,7 +157,7 @@ class GuardedProcessPool(private val onFatal: suspend (IOException) -> Unit) : C
             isClosed = true
             cancel()
         }
-        coroutineContext[Job]!!.also { job -> scope.launch { job.cancelAndJoin() } }
+        coroutineContext[Job]!!.also { job -> scope.launch(Dispatchers.IO) { job.cancelAndJoin() } }
     }
 
     /** Synchronously cancels and awaits external process termination before protect server teardown. */

@@ -27,10 +27,7 @@ class ProxyService : Service(), BaseService.Interface {
         super<BaseService.Interface>.onStartCommand(intent, flags, startId)
 
     override fun onDestroy() {
-        data.notification?.destroy()
-        data.notification = null
-        data.close()
-        data.binder.close()
+        onDestroyCleanup()
         super.onDestroy()
     }
 }

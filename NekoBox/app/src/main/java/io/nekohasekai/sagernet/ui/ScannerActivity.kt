@@ -3,10 +3,12 @@ package io.nekohasekai.sagernet.ui
 import android.Manifest
 import android.content.Intent
 import android.content.pm.ShortcutManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.provider.MediaStore
 import android.view.Menu
 import android.view.MenuItem
 import android.widget.Toast
@@ -39,7 +41,9 @@ class ScannerActivity : ThemedActivity(),
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        if (Build.VERSION.SDK_INT >= 25) getSystemService<ShortcutManager>()!!.reportShortcutUsed("scan")
+        if (Build.VERSION.SDK_INT >= 25) {
+            getSystemService<ShortcutManager>()?.reportShortcutUsed("scan")
+        }
         binding = LayoutScannerBinding.inflate(layoutInflater)
         setContentView(binding.root)
         setSupportActionBar(findViewById(R.id.toolbar))
@@ -59,25 +63,55 @@ class ScannerActivity : ThemedActivity(),
         return true
     }
 
-    val importCodeFile = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) {
+    private fun decodeDownsampledBitmap(uri: Uri): Bitmap? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            ImageDecoder.decodeBitmap(
+                ImageDecoder.createSource(contentResolver, uri)
+            ) { decoder, info, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                decoder.isMutableRequired = true
+                val sampleSize = computeBitmapSampleSize(
+                    info.size.width,
+                    info.size.height,
+                    MAX_QR_BITMAP_DIMENSION,
+                )
+                if (sampleSize > 1) {
+                    decoder.setTargetSampleSize(sampleSize)
+                }
+            }
+        } else {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            contentResolver.openInputStream(uri)?.use { input ->
+                BitmapFactory.decodeStream(input, null, bounds)
+            } ?: return null
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = computeBitmapSampleSize(
+                    bounds.outWidth,
+                    bounds.outHeight,
+                    MAX_QR_BITMAP_DIMENSION,
+                )
+                inMutable = true
+            }
+            contentResolver.openInputStream(uri)?.use { input ->
+                BitmapFactory.decodeStream(input, null, opts)
+            }
+        }
+    }
+
+    val importCodeFile = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+        if (uris.isEmpty()) return@registerForActivityResult
         runOnDefaultDispatcher {
             try {
-                it.forEachTry { uri ->
-                    val bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        ImageDecoder.decodeBitmap(
-                            ImageDecoder.createSource(
-                                contentResolver, uri
-                            )
-                        ) { decoder, _, _ ->
-                            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                            decoder.isMutableRequired = true
+                uris.forEachTry { uri ->
+                    val bitmap = decodeDownsampledBitmap(uri)
+                        ?: throw IllegalArgumentException("Unable to decode image")
+                    val result = try {
+                        CodeUtils.parseCodeResult(bitmap)
+                    } finally {
+                        if (!bitmap.isRecycled) {
+                            bitmap.recycle()
                         }
-                    } else {
-                        @Suppress("DEPRECATION") MediaStore.Images.Media.getBitmap(
-                            contentResolver, uri
-                        )
                     }
-                    val result = CodeUtils.parseCodeResult(bitmap)
                     importScanResult(result)
                 }
                 onMainDispatcher {
@@ -242,7 +276,8 @@ class ScannerActivity : ThemedActivity(),
         ) {
             startCamera()
         } else {
-            finish()
+            // Keep ScannerActivity open so the toolbar gallery import action remains usable.
+            Toast.makeText(this, R.string.action_import_file, Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -255,4 +290,25 @@ class ScannerActivity : ThemedActivity(),
             Toast.makeText(app, text, Toast.LENGTH_LONG).show()
         }
     }
+
+    companion object {
+        private const val MAX_QR_BITMAP_DIMENSION = 2048
+    }
+}
+
+internal fun computeBitmapSampleSize(
+    width: Int,
+    height: Int,
+    maxDimension: Int = 2048,
+): Int {
+    if (width <= 0 || height <= 0 || maxDimension <= 0) return 1
+    var sampleSize = 1
+    var halfW = width
+    var halfH = height
+    while (halfW > maxDimension || halfH > maxDimension) {
+        sampleSize *= 2
+        halfW /= 2
+        halfH /= 2
+    }
+    return sampleSize
 }

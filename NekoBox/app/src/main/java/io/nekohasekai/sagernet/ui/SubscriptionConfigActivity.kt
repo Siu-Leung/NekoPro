@@ -290,8 +290,19 @@ class SubscriptionConfigActivity : ThemedActivity() {
                     binding.editor.post { jumpToDnsSection(showToastWhenMissing = false) }
                 }
             } else {
-                // Automatically download the raw configuration on first open if not yet cached on disk.
-                fetchRemoteSubscriptionConfig(preferredUserAgents = null, isAutoLoad = true)
+                val link = group.subscription?.link.orEmpty()
+                val updateWhenConnectedOnly = group.subscription?.updateWhenConnectedOnly == true
+                val connected = DataStore.serviceState.connected
+                if (shouldAutoFetchSubscriptionConfig(link, updateWhenConnectedOnly, connected)) {
+                    // Automatically download the raw configuration on first open if allowed.
+                    fetchRemoteSubscriptionConfig(preferredUserAgents = null, isAutoLoad = true)
+                } else {
+                    Toast.makeText(
+                        this@SubscriptionConfigActivity,
+                        R.string.update_subscription_warning,
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
             }
         }
     }
@@ -394,19 +405,21 @@ class SubscriptionConfigActivity : ThemedActivity() {
         isAutoLoad: Boolean,
     ) {
         if (isBusy) return
+        isBusy = true
+        binding.configLoadingProgress.isVisible = true
         val startEditGeneration = editorEditGeneration
         lifecycleScope.launch {
-            val group = withContext(Dispatchers.IO) { SagerDatabase.groupDao.getById(groupId) }
-            val link = group?.subscription?.link.orEmpty()
-            if (group == null || link.isBlank()) {
-                Toast.makeText(this@SubscriptionConfigActivity, R.string.group_dns_candidates_failed, Toast.LENGTH_SHORT).show()
-                return@launch
-            }
-            isBusy = true
-            binding.configLoadingProgress.isVisible = true
-            val customUa = group.subscription?.customUserAgent?.trim()?.takeIf { it.isNotEmpty() }
-            val forceProxy = DataStore.serviceState.connected
             try {
+                val group = withContext(Dispatchers.IO) { SagerDatabase.groupDao.getById(groupId) }
+                val link = group?.subscription?.link.orEmpty()
+                if (group == null || link.isBlank()) {
+                    if (!isFinishing && !isDestroyed) {
+                        Toast.makeText(this@SubscriptionConfigActivity, R.string.group_dns_candidates_failed, Toast.LENGTH_SHORT).show()
+                    }
+                    return@launch
+                }
+                val customUa = group.subscription?.customUserAgent?.trim()?.takeIf { it.isNotEmpty() }
+                val forceProxy = DataStore.serviceState.connected
                 if (isAutoLoad) {
                     val (body, stored) = withContext(Dispatchers.IO) {
                         val preToken = SubscriptionConfigStore.snapshotToken(groupId)
@@ -451,22 +464,26 @@ class SubscriptionConfigActivity : ThemedActivity() {
                             forceProxy = forceProxy,
                             customUserAgent = if (preferredUserAgents == null) customUa else null,
                         )
-                        persistDraftFile(fetchedBody)
                         fetchedBody to SubscriptionConfigStore.read(groupId)
                     }
-                    if (!isFinishing && !isDestroyed) {
-                        isSuppressingDirtyTracking = true
-                        try {
-                            binding.editor.setTextContent(body)
-                        } finally {
-                            isSuppressingDirtyTracking = false
+                    if (!isFinishing && !isDestroyed && editorEditGeneration == startEditGeneration) {
+                        withContext(Dispatchers.IO) {
+                            persistDraftFile(body)
                         }
-                        hasUnsavedEdits = true
-                        restoredUnsavedDraft = true
-                        editorEditGeneration++
-                        updateMetaBanner(group, existingStored)
-                        if (focusDnsOnLoad) {
-                            binding.editor.post { jumpToDnsSection(showToastWhenMissing = false) }
+                        if (!isFinishing && !isDestroyed && editorEditGeneration == startEditGeneration) {
+                            isSuppressingDirtyTracking = true
+                            try {
+                                binding.editor.setTextContent(body)
+                            } finally {
+                                isSuppressingDirtyTracking = false
+                            }
+                            hasUnsavedEdits = true
+                            restoredUnsavedDraft = true
+                            editorEditGeneration++
+                            updateMetaBanner(group, existingStored)
+                            if (focusDnsOnLoad) {
+                                binding.editor.post { jumpToDnsSection(showToastWhenMissing = false) }
+                            }
                         }
                     }
                 }
@@ -486,22 +503,46 @@ class SubscriptionConfigActivity : ThemedActivity() {
         }
     }
 
+    private fun confirmNetworkSafetyThenFetch(
+        link: String,
+        updateWhenConnectedOnly: Boolean,
+        preferredUserAgents: List<String>?,
+    ) {
+        if (isFinishing || isDestroyed) return
+        val connected = DataStore.serviceState.connected
+        if (requiresSubscriptionFetchConfirmation(link, updateWhenConnectedOnly, connected)) {
+            MaterialAlertDialogBuilder(this@SubscriptionConfigActivity)
+                .setMessage(R.string.update_subscription_warning)
+                .setPositiveButton(android.R.string.ok) { _, _ ->
+                    fetchRemoteSubscriptionConfig(preferredUserAgents, isAutoLoad = false)
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+        } else {
+            fetchRemoteSubscriptionConfig(preferredUserAgents, isAutoLoad = false)
+        }
+    }
+
     private fun confirmFetchRemoteSubscriptionConfig(preferredUserAgents: List<String>?) {
         if (isBusy) return
         lifecycleScope.launch {
-            val hasLocalEdit = hasUnsavedEdits || withContext(Dispatchers.IO) {
-                SubscriptionConfigStore.isLocalEdit(groupId)
-            }
-            if (!hasLocalEdit) {
-                fetchRemoteSubscriptionConfig(preferredUserAgents, isAutoLoad = false)
-                return@launch
+            val (group, hasLocalEdit) = withContext(Dispatchers.IO) {
+                val grp = SagerDatabase.groupDao.getById(groupId)
+                val localEdit = hasUnsavedEdits || SubscriptionConfigStore.isLocalEdit(groupId)
+                grp to localEdit
             }
             if (isFinishing || isDestroyed) return@launch
+            val link = group?.subscription?.link.orEmpty()
+            val updateWhenConnectedOnly = group?.subscription?.updateWhenConnectedOnly == true
+            if (!hasLocalEdit) {
+                confirmNetworkSafetyThenFetch(link, updateWhenConnectedOnly, preferredUserAgents)
+                return@launch
+            }
             MaterialAlertDialogBuilder(this@SubscriptionConfigActivity)
                 .setTitle(R.string.subscription_config_overwrite_title)
                 .setMessage(R.string.subscription_config_overwrite_message)
                 .setPositiveButton(android.R.string.ok) { _, _ ->
-                    fetchRemoteSubscriptionConfig(preferredUserAgents, isAutoLoad = false)
+                    confirmNetworkSafetyThenFetch(link, updateWhenConnectedOnly, preferredUserAgents)
                 }
                 .setNegativeButton(android.R.string.cancel, null)
                 .show()
@@ -564,9 +605,12 @@ class SubscriptionConfigActivity : ThemedActivity() {
             } catch (e: Exception) {
                 Logs.w(e)
                 if (!isFinishing && !isDestroyed) {
+                    val safeMessage = io.nekohasekai.sagernet.ipinfo.AddressRedactor.scrub(
+                        moe.matsuri.nb4a.Protocols.sanitizeErrorMessage(e.readableMessage)
+                    )
                     MaterialAlertDialogBuilder(this@SubscriptionConfigActivity)
                         .setTitle(R.string.error_title)
-                        .setMessage(e.readableMessage)
+                        .setMessage(safeMessage)
                         .setPositiveButton(android.R.string.ok, null)
                         .show()
                 }
@@ -644,3 +688,24 @@ internal fun canPopulateAutoLoadedConfig(
     startEditGeneration: Long,
     currentEditGeneration: Long,
 ): Boolean = !hasUnsavedEdits && !restoredUnsavedDraft && startEditGeneration == currentEditGeneration
+
+internal fun requiresSubscriptionFetchConfirmation(
+    link: String,
+    updateWhenConnectedOnly: Boolean,
+    isConnected: Boolean,
+): Boolean {
+    val trimmed = link.trim()
+    if (trimmed.isEmpty() || trimmed.startsWith("content://", ignoreCase = true)) return false
+    val isPlainHttp = trimmed.startsWith("http://", ignoreCase = true)
+    return isPlainHttp || (!isConnected && updateWhenConnectedOnly)
+}
+
+internal fun shouldAutoFetchSubscriptionConfig(
+    link: String,
+    updateWhenConnectedOnly: Boolean,
+    isConnected: Boolean,
+): Boolean {
+    val trimmed = link.trim()
+    if (trimmed.isEmpty()) return false
+    return !requiresSubscriptionFetchConfirmation(trimmed, updateWhenConnectedOnly, isConnected)
+}

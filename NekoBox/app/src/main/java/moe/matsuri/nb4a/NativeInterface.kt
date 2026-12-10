@@ -92,8 +92,13 @@ class NativeInterface : BoxPlatformInterface, NB4AInterface {
             Logs.d("other selector: $selectorTag")
             return
         }
-        Libcore.resetAllConnections(true)
-        DataStore.baseService?.apply {
+        val service = DataStore.baseService ?: return
+        if (service.data.state == io.nekohasekai.sagernet.bg.BaseService.State.Connected) {
+            runOnDefaultDispatcher {
+                runCatching { Libcore.resetAllConnections(true) }.onFailure { Logs.w(it) }
+            }
+        }
+        service.apply {
             runOnDefaultDispatcher {
                 var targetProxyRef: io.nekohasekai.sagernet.bg.proto.ProxyInstance? = null
                 val outcome = data.selectorCoordinator.reconcileCoreCallback(
@@ -142,7 +147,11 @@ class NativeInterface : BoxPlatformInterface, NB4AInterface {
                 if (outcome is io.nekohasekai.sagernet.bg.SelectorCallbackOutcome.RequiresFullReload) {
                     val activeProxy = targetProxyRef
                     if (activeProxy != null && activeProxy === data.proxy) {
-                        Logs.w("Clash Dashboard selected deleted or stale outbound '$tag'; forcing full reload")
+                        val targetId = outcome.targetProfileId
+                        if (targetId != null && targetId > 0L) {
+                            DataStore.selectedProxy = targetId
+                        }
+                        Logs.w("Clash Dashboard selected deleted or stale outbound '$tag'; forcing full reload (target=$targetId)")
                         reload(io.nekohasekai.sagernet.bg.ReloadReason.CoreConfigChanged)
                     }
                 }

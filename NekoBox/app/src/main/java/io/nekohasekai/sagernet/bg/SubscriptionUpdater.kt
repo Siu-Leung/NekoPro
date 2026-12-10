@@ -3,8 +3,10 @@ package io.nekohasekai.sagernet.bg
 import android.content.Context
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy.UPDATE
+import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequest
 import androidx.work.WorkerParameters
 import androidx.work.multiprocess.RemoteWorkManager
@@ -15,6 +17,8 @@ import io.nekohasekai.sagernet.group.GroupUpdater
 import io.nekohasekai.sagernet.ktx.Logs
 import io.nekohasekai.sagernet.ktx.app
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.TimeUnit
 
@@ -26,15 +30,19 @@ object SubscriptionUpdater {
     private const val WORK_NAME = "SubscriptionUpdater"
     private const val MIN_PERIODIC_INTERVAL_MINUTES = 15L
     private const val MAX_INITIAL_DELAY_SECONDS = 60L
+    private const val MAX_TRANSIENT_RETRIES = 3
     private const val NOTIFICATION_ID_SUBSCRIPTION_UPDATE = 2
+
+    private val reconfigureMutex = Mutex()
+    private val updateWorkMutex = Mutex()
 
     /**
      * Reconfigures the periodic background subscription updater based on current group settings.
      *
-     * Awaits cancellation before re-enqueuing so the new schedule cannot race with a pending
-     * cancel IPC against `RemoteWorkManagerService`.
+     * Serialized via [reconfigureMutex] and awaits cancellation before re-enqueuing so the new
+     * schedule cannot race with a pending cancel IPC against `RemoteWorkManagerService`.
      */
-    suspend fun reconfigureUpdater() {
+    suspend fun reconfigureUpdater() = reconfigureMutex.withLock {
         val remoteWorkManager = RemoteWorkManager.getInstance(app)
         withContext(Dispatchers.IO) {
             runCatching { remoteWorkManager.cancelUniqueWork(WORK_NAME).get() }
@@ -43,7 +51,7 @@ object SubscriptionUpdater {
 
         val subscriptions = SagerDatabase.groupDao.subscriptions()
             .filter { it.subscription?.autoUpdate == true }
-        if (subscriptions.isEmpty()) return
+        if (subscriptions.isEmpty()) return@withLock
 
         // PeriodicWorkRequest.MIN_PERIODIC_INTERVAL_MILLIS requires at least 15 minutes.
         val minDelayMinutes = subscriptions
@@ -59,11 +67,15 @@ object SubscriptionUpdater {
             (lastUpdatedSeconds + intervalSeconds - nowSeconds).coerceAtLeast(0L)
         }.coerceAtMost(MAX_INITIAL_DELAY_SECONDS)
 
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build()
+
         val request = PeriodicWorkRequest.Builder(
             UpdateTask::class.java,
             minDelayMinutes,
             TimeUnit.MINUTES,
-        ).apply {
+        ).setConstraints(constraints).apply {
             if (minInitDelaySeconds > 0L) {
                 setInitialDelay(minInitDelaySeconds, TimeUnit.SECONDS)
             }
@@ -92,7 +104,7 @@ object SubscriptionUpdater {
             .setSmallIcon(R.drawable.ic_service_active)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
 
-        override suspend fun doWork(): Result {
+        override suspend fun doWork(): Result = updateWorkMutex.withLock {
             var subscriptions = SagerDatabase.groupDao.subscriptions()
                 .filter { it.subscription?.autoUpdate == true }
             if (!DataStore.serviceState.connected) {
@@ -100,8 +112,9 @@ object SubscriptionUpdater {
                 subscriptions = subscriptions.filter { it.subscription?.updateWhenConnectedOnly != true }
             }
 
-            if (subscriptions.isEmpty()) return Result.success()
+            if (subscriptions.isEmpty()) return@withLock Result.success()
 
+            var anyTransientFailure = false
             // Always dismiss the progress notification even when the worker is cancelled or throws.
             try {
                 for (profile in subscriptions) {
@@ -128,13 +141,20 @@ object SubscriptionUpdater {
                         )
                     }.onFailure { Logs.w(it) }
 
-                    GroupUpdater.executeUpdate(profile, false)
+                    val updated = GroupUpdater.executeUpdate(profile, false)
+                    if (!updated && (DataStore.serviceState.connected || subscription.updateWhenConnectedOnly != true)) {
+                        anyTransientFailure = true
+                    }
                 }
             } finally {
                 notificationManager.cancel(NOTIFICATION_ID_SUBSCRIPTION_UPDATE)
             }
 
-            return Result.success()
+            if (anyTransientFailure && runAttemptCount < MAX_TRANSIENT_RETRIES) {
+                Result.retry()
+            } else {
+                Result.success()
+            }
         }
     }
 

@@ -643,27 +643,27 @@ class ReloadDecisionTest {
                 commitSelection = { liveId, _ -> committedId = liveId },
             )
 
-        // 1. Deleted target profile B in Room -> RequiresFullReload without mutating committedId!
+        // 1. Deleted target profile B in Room -> RequiresFullReload(null) without mutating committedId!
         liveDb.remove(20L)
         liveCoreTag.set("Node-B")
-        assertEquals(SelectorCallbackOutcome.RequiresFullReload, runReconcile("Node-B"))
+        assertEquals(SelectorCallbackOutcome.RequiresFullReload(null), runReconcile("Node-B"))
         assertEquals(10L, committedId)
 
-        // 2. Non-active profile B modified in DB (host changed) -> RequiresFullReload!
+        // 2. Non-active profile B modified in DB (host changed) -> RequiresFullReload(20L) preserves target!
         liveDb[20L] = makeNode(20L, "Node-B", "b-new.example.test")
-        assertEquals(SelectorCallbackOutcome.RequiresFullReload, runReconcile("Node-B"))
+        assertEquals(SelectorCallbackOutcome.RequiresFullReload(20L), runReconcile("Node-B"))
         assertEquals(10L, committedId)
 
-        // 3. Restore B's built host, but group.isSelector toggled to false in DB -> RequiresFullReload!
+        // 3. Restore B's built host, but group.isSelector toggled to false in DB -> RequiresFullReload(20L)!
         liveDb[20L] = nodeBBuilt
         liveGroup = builtGroup.copy(isSelector = false)
-        assertEquals(SelectorCallbackOutcome.RequiresFullReload, runReconcile("Node-B"))
+        assertEquals(SelectorCallbackOutcome.RequiresFullReload(20L), runReconcile("Node-B"))
         assertEquals(10L, committedId)
 
-        // 4. Unknown tag selected in core -> RequiresFullReload!
+        // 4. Unknown tag selected in core -> RequiresFullReload(null)!
         liveGroup = builtGroup
         liveCoreTag.set("Unknown-Tag")
-        assertEquals(SelectorCallbackOutcome.RequiresFullReload, runReconcile("Unknown-Tag"))
+        assertEquals(SelectorCallbackOutcome.RequiresFullReload(null), runReconcile("Unknown-Tag"))
         assertEquals(10L, committedId)
 
         // 5. Clean valid profile B + valid selector group -> Reconciled(20L)

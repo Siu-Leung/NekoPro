@@ -1,6 +1,7 @@
 package protect_server
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -12,8 +13,9 @@ import (
 )
 
 const (
-	maxControlFds  = 16
-	protectTimeout = 5 * time.Second
+	maxControlFds        = 16
+	protectTimeout       = 5 * time.Second
+	maxProtectConcurrent = 64
 )
 
 func closeAllFds(fds []int) {
@@ -121,17 +123,43 @@ func ServeProtect(path string, verbose bool, fwmark int, protectCtl func(fd int)
 		return nil, err
 	}
 
+	sem := make(chan struct{}, maxProtectConcurrent)
+
 	go func(ctl func(fd int) error) {
+		var tempDelay time.Duration
 		for {
 			c, err := l.AcceptUnix()
 			if err != nil {
-				if verbose {
-					log.Println("protect server accept:", err)
+				if errors.Is(err, net.ErrClosed) {
+					if verbose {
+						log.Println("protect server closed:", err)
+					}
+					return
 				}
-				return
+				if tempDelay == 0 {
+					tempDelay = 5 * time.Millisecond
+				} else {
+					tempDelay *= 2
+					if tempDelay > time.Second {
+						tempDelay = time.Second
+					}
+				}
+				if verbose {
+					log.Printf("protect server accept error (retrying in %v): %v", tempDelay, err)
+				}
+				time.Sleep(tempDelay)
+				continue
 			}
+			tempDelay = 0
 
+			sem <- struct{}{}
 			go func(conn *net.UnixConn) {
+				defer func() {
+					if r := recover(); r != nil {
+						log.Println("protect server handler panic:", r)
+					}
+					<-sem
+				}()
 				defer conn.Close()
 				_ = conn.SetDeadline(time.Now().Add(protectTimeout))
 

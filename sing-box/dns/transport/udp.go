@@ -24,7 +24,10 @@ import (
 	mDNS "github.com/miekg/dns"
 )
 
-const defaultUDPPayloadBufferBytes int32 = 4096
+const (
+	defaultUDPPayloadBufferBytes int32 = 4096
+	maxUDPPayloadBufferBytes     int32 = 4096
+)
 
 var errMalformedUoTDNSResponse = E.New("malformed UDP-over-TCP DNS response")
 
@@ -154,14 +157,13 @@ func (t *UDPTransport) updateUDPSize(message *mDNS.Msg) {
 	if edns0Opt == nil {
 		return
 	}
-	udpSize := int32(edns0Opt.UDPSize())
+	udpSize := min(int32(edns0Opt.UDPSize()), maxUDPPayloadBufferBytes)
 	for {
 		current := t.udpSize.Load()
 		if udpSize <= current {
 			return
 		}
 		if t.udpSize.CompareAndSwap(current, udpSize) {
-			t.Reset()
 			return
 		}
 	}

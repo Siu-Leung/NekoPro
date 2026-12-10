@@ -656,7 +656,7 @@ class Batch4ProtocolAndChainRegressionTest {
         tagMap[21L] = decisionChain2.tagOut
 
         // 4. Two-hop Chain[A -> B] (id = 30L, index 0 = exit B, index 1 = entry A):
-        // exit B gets selector tag "JP-Exit", while entry A (index = 1 != 0) cleanly reuses "HK-01" as detour!
+        // exit B gets selector tag from chain's rootEntityDisplayName "HK-to-JP", while entry A (index = 1 != 0) cleanly reuses "HK-01" as detour!
         val decisionTwoHopExit = resolveChainHopOutboundTag(
             chainId = 30L,
             index = 0,
@@ -681,7 +681,7 @@ class Batch4ProtocolAndChainRegressionTest {
             selectorCandidateTags = tagMap.values,
             allocator = allocator,
         )
-        assertEquals("JP-Exit", decisionTwoHopExit.tagOut)
+        assertEquals("HK-to-JP", decisionTwoHopExit.tagOut)
         assertFalse(decisionTwoHopExit.reusedExistingGlobal)
         assertEquals("HK-01", decisionTwoHopEntry.tagOut)
         assertTrue(decisionTwoHopEntry.reusedExistingGlobal)
@@ -695,7 +695,7 @@ class Batch4ProtocolAndChainRegressionTest {
         assertEquals(10L, tagToProfileId["HK-01"])
         assertEquals(20L, tagToProfileId["Chain-HK"])
         assertEquals(21L, tagToProfileId["HK-01-1"])
-        assertEquals(30L, tagToProfileId["JP-Exit"])
+        assertEquals(30L, tagToProfileId["HK-to-JP"])
     }
 
     @Test

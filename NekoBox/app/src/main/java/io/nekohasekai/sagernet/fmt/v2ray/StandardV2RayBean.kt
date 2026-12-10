@@ -61,8 +61,11 @@ abstract class StandardV2RayBean : AbstractBean() {
         if (JavaUtil.isNullOrBlank(path)) path = ""
         if (httpMethod == null) httpMethod = ""
         if (vlessEncryption == null) vlessEncryption = ""
-        if (JavaUtil.isNullOrBlank(security)) {
-            security = if (this is TrojanBean) "tls" else "none"
+        security = if (JavaUtil.isNullOrBlank(security)) {
+            if (this is TrojanBean) "tls" else "none"
+        } else {
+            val normalized = security!!.trim().lowercase()
+            if (normalized == "reality") "tls" else normalized
         }
         if (JavaUtil.isNullOrBlank(sni)) sni = ""
         if (JavaUtil.isNullOrBlank(alpn)) alpn = ""

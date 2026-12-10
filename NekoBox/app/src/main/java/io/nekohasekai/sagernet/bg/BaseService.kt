@@ -81,7 +81,9 @@ class BaseService {
                         } else {
                             activeProxy?.box?.wake()
                             if (DataStore.wakeResetConnections) {
-                                Libcore.resetAllConnections(true)
+                                serviceScope.launch(Dispatchers.IO) {
+                                    runCatching { Libcore.resetAllConnections(true) }.onFailure { Logs.w(it) }
+                                }
                             }
                         }
                     }
@@ -110,6 +112,8 @@ class BaseService {
         var generation = 0L
         @Volatile
         var pendingRestart = false
+        @Volatile
+        internal var lastConnectedNetwork: NetworkIdentity? = null
 
         internal fun currentSelectorSnapshot(): SelectorRuntimeSnapshot? {
             val currentProxy = proxy ?: return null
@@ -366,6 +370,25 @@ class BaseService {
             }
             upstreamInterfaceName = null
             lastConnectedInterfaceName = null
+            data.lastConnectedNetwork = null
+        }
+
+        fun onDestroyCleanup() {
+            if (DataStore.baseService === this) {
+                DataStore.baseService = null
+            }
+            data.connectingJob?.cancel()
+            data.connectingJob = null
+            data.notification?.destroy()
+            data.notification = null
+            if (data.closeReceiverRegistered) {
+                runCatching { (this as Context).unregisterReceiver(data.receiver) }
+                data.closeReceiverRegistered = false
+            }
+            runCatching { killProcesses() }.onFailure { Logs.w(it) }
+            data.proxy = null
+            data.close()
+            data.binder.close()
         }
 
         fun stopRunner(restart: Boolean = false, msg: String? = null) {
@@ -424,6 +447,7 @@ class BaseService {
         suspend fun preInit() {
             upstreamInterfaceName = null
             lastConnectedInterfaceName = null
+            data.lastConnectedNetwork = null
             DefaultNetworkListener.start(this) { network ->
                 val link = network?.let { SagerNet.connectivity.getLinkProperties(it) }
                 if (network == null || link == null) {
@@ -433,16 +457,33 @@ class BaseService {
                 } else {
                     SagerNet.underlyingNetwork = network
                     DataStore.vpnService?.updateUnderlyingNetwork()
-                    val newName = link.interfaceName
-                    upstreamInterfaceName = newName
-                    val previousConnected = lastConnectedInterfaceName
-                    if (!newName.isNullOrEmpty()) {
-                        lastConnectedInterfaceName = newName
+                    val newName = link.interfaceName.orEmpty()
+                    upstreamInterfaceName = newName.takeIf { it.isNotEmpty() }
+                    val handle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        network.networkHandle
+                    } else {
+                        network.hashCode().toLong()
                     }
-                    if (shouldResetConnectionsForInterfaceTransition(previousConnected, newName)) {
+                    val addresses = link.linkAddresses.mapNotNull { it.address?.hostAddress }.toSet()
+                    val currentIdentity = if (newName.isNotEmpty()) {
+                        NetworkIdentity(handle, newName, addresses)
+                    } else {
+                        null
+                    }
+                    val previousIdentity = data.lastConnectedNetwork
+                    val previousConnected = lastConnectedInterfaceName
+                    if (newName.isNotEmpty()) {
+                        lastConnectedInterfaceName = newName
+                        data.lastConnectedNetwork = currentIdentity
+                    }
+                    if (shouldResetConnectionsForNetworkTransition(previousIdentity, currentIdentity) ||
+                        shouldResetConnectionsForInterfaceTransition(previousConnected, newName)
+                    ) {
                         Logs.d("Network changed: $previousConnected -> $newName")
-                        if (DataStore.networkChangeResetConnections) {
-                            Libcore.resetAllConnections(true)
+                        if (DataStore.networkChangeResetConnections && data.state == State.Connected) {
+                            data.serviceScope.launch(Dispatchers.IO) {
+                                runCatching { Libcore.resetAllConnections(true) }.onFailure { Logs.w(it) }
+                            }
                         }
                     }
                 }
@@ -484,18 +525,15 @@ class BaseService {
                 }
                 return Service.START_NOT_STICKY
             }
-            val profile = SagerDatabase.proxyDao.getById(DataStore.selectedProxy)
             this as Context
-            if (profile == null) { // gracefully shutdown: https://stackoverflow.com/q/47337857/2245107
-                data.notification?.destroy()
-                data.notification = createNotification("").apply { showImmediate() }
-                stopRunner(false, getString(R.string.profile_empty))
-                return Service.START_NOT_STICKY
+            // WHY: Satisfy Android 8+/14+ startForeground() synchronously with a lightweight
+            // placeholder BEFORE touching Room / SQLite so slow DB I/O on :bg can never trigger
+            // ForegroundServiceDidNotStartInTimeException or ANR on the main thread.
+            data.notification?.destroy()
+            data.notification = createNotification(getString(R.string.app_name)).apply {
+                showImmediate()
             }
 
-            val proxy = ProxyInstance(profile, this)
-            data.proxy = proxy
-            BootReceiver.enabled = DataStore.persistAcrossReboot
             if (!data.closeReceiverRegistered) {
                 val filter = IntentFilter().apply {
                     addAction(Action.RELOAD)
@@ -528,12 +566,27 @@ class BaseService {
 
             data.changeState(State.Connecting)
             val startGeneration = ++data.generation
-            data.notification?.destroy()
-            data.notification = createNotification(ServiceNotification.genTitle(profile)).apply {
-                showImmediate()
-            }
             val connectingJob = data.serviceScope.launch(start = CoroutineStart.LAZY) {
                 try {
+                    val profile = withContext(Dispatchers.IO) {
+                        BootReceiver.enabled = DataStore.persistAcrossReboot
+                        SagerDatabase.proxyDao.getById(DataStore.selectedProxy)
+                    }
+                    if (profile == null) { // gracefully shutdown: https://stackoverflow.com/q/47337857/2245107
+                        stopRunner(false, getString(R.string.profile_empty))
+                        return@launch
+                    }
+                    if (startGeneration != data.generation || data.state != State.Connecting) {
+                        throw CancellationException("stale service start")
+                    }
+
+                    val proxy = ProxyInstance(profile, this@Interface)
+                    data.proxy = proxy
+                    val title = withContext(Dispatchers.IO) {
+                        ServiceNotification.genTitle(profile)
+                    }
+                    data.notification?.postNotificationTitle(title)
+
                     Executable.killAll()    // clean up old processes
                     preInit()
                     proxy.init()
@@ -541,7 +594,9 @@ class BaseService {
 
                     proxy.processes = GuardedProcessPool {
                         Logs.w(it)
-                        stopRunner(false, Protocols.sanitizeErrorMessage(it.readableMessage))
+                        if (startGeneration == data.generation && data.proxy === proxy) {
+                            stopRunner(false, Protocols.sanitizeErrorMessage(it.readableMessage))
+                        }
                     }
 
                     startProcesses()

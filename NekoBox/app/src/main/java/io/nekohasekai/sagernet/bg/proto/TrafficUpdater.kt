@@ -58,17 +58,27 @@ class TrafficUpdater internal constructor(
         return uplinkBytes to downlinkBytes
     }
 
-    private fun updateOne(item: TrafficLooperData): TrafficLooperData {
+    private fun updateOne(
+        item: TrafficLooperData,
+        tagDeltaCache: MutableMap<String, Pair<Long, Long>>,
+    ) {
         val now = clockMs()
         val intervalMs = now - item.lastUpdate
         item.lastUpdate = now
 
         // Always drain core StatsService counters (even when intervalMs <= 0 during sub-millisecond
         // selector switches or immediate stop() settlement) so bytes are never lost or misattributed.
-        var (deltaTx, deltaRx) = queryTagPair(item.tag)
+        // Cache read-and-reset deltas per individual tag so a shared tag (e.g. a chain outbound also
+        // aggregated with secondary tags on another item) is never drained to zero on the second read.
+        fun readTagDelta(tag: String): Pair<Long, Long> =
+            tagDeltaCache.getOrPut(tag) { queryTagPair(tag) }
+
+        var (deltaTx, deltaRx) = readTagDelta(item.tag)
+        val seenTags = HashSet<String>(item.secondaryTags.size + 1)
+        seenTags.add(item.tag)
         for (extraTag in item.secondaryTags) {
-            if (extraTag.isNotEmpty() && extraTag != item.tag) {
-                val (extraTx, extraRx) = queryTagPair(extraTag)
+            if (extraTag.isNotEmpty() && seenTags.add(extraTag)) {
+                val (extraTx, extraRx) = readTagDelta(extraTag)
                 deltaTx += extraTx
                 deltaRx += extraRx
             }
@@ -83,42 +93,13 @@ class TrafficUpdater internal constructor(
             item.rxRate = 0L
             item.txRate = 0L
         }
-
-        return TrafficLooperData(
-            tag = item.tag,
-            rx = deltaRx,
-            tx = deltaTx,
-            rxRate = item.rxRate,
-            txRate = item.txRate,
-            lastUpdate = now,
-        )
     }
 
     fun updateAll() {
-        val updated = mutableMapOf<String, TrafficLooperData>()
+        val tagDeltaCache = HashMap<String, Pair<Long, Long>>()
         items.forEach { item ->
             if (item.ignore) return@forEach
-            val cacheKey = if (item.secondaryTags.isEmpty()) {
-                item.tag
-            } else {
-                buildString {
-                    append(item.tag)
-                    item.secondaryTags.forEach {
-                        append('|')
-                        append(it)
-                    }
-                }
-            }
-            var diff = updated[cacheKey]
-            if (diff == null) {
-                diff = updateOne(item)
-                updated[cacheKey] = diff
-            } else {
-                item.rx += diff.rx
-                item.tx += diff.tx
-                item.rxRate = diff.rxRate
-                item.txRate = diff.txRate
-            }
+            updateOne(item, tagDeltaCache)
         }
     }
 }

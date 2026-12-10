@@ -306,13 +306,28 @@ fun buildConfig(
             if (profileList.isEmpty()) {
                 throw IllegalStateException("Empty proxy chain for ${entity.displayName()}")
             }
-            resolvedChainHops[entity.id] = profileList.toList()
-            if (entity.id > 0L) referencedProfileIds.add(entity.id)
-            (entity.requireBean() as? ChainBean)?.proxies?.forEach { hopId ->
-                if (hopId > 0L) referencedProfileIds.add(hopId)
-            }
+            // Reject full sing-box ConfigBean(type == 0) anywhere in a chain or routing rule target.
             profileList.forEach { hop ->
-                if (hop.id > 0L) referencedProfileIds.add(hop.id)
+                val hopBean = hop.requireBean()
+                if (hopBean is ConfigBean && hopBean.type == 0) {
+                    throw IllegalStateException(
+                        "Full sing-box config '${hopBean.displayName()}' cannot be used in a proxy chain or rule target"
+                    )
+                }
+            }
+
+            // Stage all mutations locally and snapshot allocator/DNS plan so a broken chain
+            // never pollutes shared outbounds, endpoints, route rules, or globalOutbounds.
+            val allocatorSnapshot = selectorTagAllocator.snapshot()
+            val dnsPlanSnapshot = groupNodeDnsPlan.snapshot()
+            val stagedReferencedProfileIds = LinkedHashSet<Long>().apply {
+                if (entity.id > 0L) add(entity.id)
+                (entity.requireBean() as? ChainBean)?.proxies?.forEach { hopId ->
+                    if (hopId > 0L) add(hopId)
+                }
+                profileList.forEach { hop ->
+                    if (hop.id > 0L) add(hop.id)
+                }
             }
             val chainTrafficSet = HashSet<ProxyEntity>().apply {
                 plusAssign(profileList)
@@ -324,8 +339,13 @@ fun buildConfig(
             lateinit var pastInboundTag: String
             var pastEntity: ProxyEntity? = null
             val externalChainMap = LinkedHashMap<Int, ProxyEntity>()
-            externalIndexMap.add(IndexEntity(externalChainMap))
-            val chainOutbounds = ArrayList<SingBoxOption>()
+            val stagedOutbounds = ArrayList<SingBoxOption>()
+            val stagedEndpoints = ArrayList<SingBoxOption>()
+            val stagedInbounds = ArrayList<Inbound>()
+            val stagedRouteRules = ArrayList<Rule_DefaultOptions>()
+            val stagedGlobalOutbounds = LinkedHashMap<Long, String>()
+            val stagedGroupDirectOutbounds = LinkedHashMap<Long, Pair<String, Outbound>>()
+            val stagedBypassDNSBeans = HashSet<AbstractBean>()
 
             // chainTagOut: v2ray outbound tag for this chain
             var chainTagOut = ""
@@ -335,292 +355,320 @@ fun buildConfig(
             val defaultServerDomainStrategy = SingBoxOptionsUtil.domainStrategy("server")
             val nonDialerCustomTypes = setOf("selector", "urltest", "block", "direct", "dns")
 
-            profileList.forEachIndexed { index, proxyEntity ->
-                val bean = proxyEntity.requireBean()
+            try {
+                profileList.forEachIndexed { index, proxyEntity ->
+                    val bean = proxyEntity.requireBean()
 
-                // tagOut: v2ray outbound tag for a profile
-                // profile2 (in) (global)   tag g-(id)
-                // profile1                 tag (chainTag)-(id)
-                // profile0 (out)           tag (chainTag)-(id) / single: "proxy"
-                var tagOut = "$chainTag-${proxyEntity.id}"
+                    // tagOut: v2ray outbound tag for a profile
+                    // profile2 (in) (global)   tag g-(id)
+                    // profile1                 tag (chainTag)-(index)-(id)
+                    // profile0 (out)           tag (chainTag)-(index)-(id) / single: "proxy"
+                    var tagOut = "$chainTag-$index-${proxyEntity.id}"
 
-                // needGlobal: can only contain one?
-                var needGlobal = false
+                    // needGlobal: can only contain one?
+                    var needGlobal = false
 
-                val entityGroup = SagerDatabase.groupDao.getById(proxyEntity.groupId)
-                val groupNodeDnsList = entityGroup?.effectiveNodeDnsList().orEmpty()
-                // A custom outbound owns its `server` (or WireGuard `peers[].address`) setting.
-                val entryHosts = if (bean is ConfigBean) {
-                    extractConfigBeanEntryHosts(bean.config)
-                } else {
-                    listOfNotNull(bean.serverAddress?.trim()?.takeIf { it.isNotEmpty() })
-                }
-                val entryHost = entryHosts.firstOrNull().orEmpty()
-                val entryDomainHosts = entryHosts.filter { !SingBoxDnsServerParser.isIpLiteral(it) }
-                val entryIsDomain = entryDomainHosts.isNotEmpty()
-                if (entryIsDomain && groupNodeDnsList.isEmpty()) {
-                    entryDomainHosts.forEach(groupNodeDnsPlan::registerDefaultDomain)
-                    if (entityGroup?.requiresNodeDnsAdoption() == true) {
-                        // 逻辑修正（2026-11-21）：不再硬性中止构建。自动采纳开启但订阅源从不提供
-                        // dns.proxy-server-nameserver 时（如纯节点订阅），回退 default_domain_resolver=dns-direct
-                        // 拨号，由 GroupSettings 的状态行和刷新提示引导手填。
-                        Logs.w("Group '${entityGroup.displayName()}' has auto-adopt node DNS enabled but no resolver; falling back to the default resolver for ${bean.displayName()}")
-                    }
-                }
-
-                // first profile set as global
-                if (index == profileList.lastIndex) {
-                    needGlobal = true
-                    if (groupNodeDnsList.isEmpty()) {
-                        bypassDNSBeans += proxyEntity.requireBean()
-                    }
-                }
-
-                val tagDecision = resolveChainHopOutboundTag(
-                    chainId = chainId,
-                    index = index,
-                    lastIndex = profileList.lastIndex,
-                    hopEntityId = proxyEntity.id,
-                    hopDisplayName = bean.displayName(),
-                    rootEntityDisplayName = entity.displayName(),
-                    buildSelector = buildSelector,
-                    globalOutbounds = globalOutbounds,
-                    selectorCandidateTags = tagMap.values,
-                    allocator = selectorTagAllocator,
-                )
-                tagOut = tagDecision.tagOut
-
-                // chain rules
-                if (index > 0) {
-                    // chain route/proxy rules
-                    if (pastEntity!!.needExternal()) {
-                        route.rules.add(Rule_DefaultOptions().apply {
-                            inbound = listOf(pastInboundTag)
-                            outbound = tagOut
-                        })
+                    val entityGroup = SagerDatabase.groupDao.getById(proxyEntity.groupId)
+                    val groupNodeDnsList = entityGroup?.effectiveNodeDnsList().orEmpty()
+                    // A custom outbound owns its `server` (or WireGuard `peers[].address`) setting.
+                    val entryHosts = if (bean is ConfigBean) {
+                        extractConfigBeanEntryHosts(bean.config)
                     } else {
-                        pastOutbound._hack_config_map["detour"] = tagOut
+                        listOfNotNull(bean.serverAddress?.trim()?.takeIf { it.isNotEmpty() })
                     }
-                } else {
-                    // index == 0 means last profile in chain / not chain
-                    chainTagOut = tagOut
-                }
-
-                // now tagOut is determined
-                if (needGlobal) {
-                    if (tagDecision.reusedExistingGlobal) {
-                        return@forEachIndexed
-                    }
-                    if (tagDecision.recordInGlobalOutbounds) {
-                        globalOutbounds[proxyEntity.id] = tagOut
-                    }
-                }
-
-                if (proxyEntity.needExternal()) { // externel outbound
-                    val localPort = mkPort()
-                    externalChainMap[localPort] = proxyEntity
-                    currentOutbound = Outbound_SocksOptions().apply {
-                        type = "socks"
-                        server = LOCALHOST
-                        server_port = localPort
-                    }
-                } else {
-                    // internal outbound
-
-                    currentOutbound = when (bean) {
-                        is ConfigBean -> CustomSingBoxOption(bean.config)
-
-                        is ShadowTLSBean -> // before StandardV2RayBean
-                            buildSingBoxOutboundShadowTLSBean(bean)
-
-                        is StandardV2RayBean -> // http/trojan/vmess/vless
-                            buildSingBoxOutboundStandardV2RayBean(bean)
-
-                        is HysteriaBean ->
-                            buildSingBoxOutboundHysteriaBean(bean)
-
-                        is TuicBean ->
-                            buildSingBoxOutboundTuicBean(bean)
-
-                        is JuicityBean ->
-                            buildSingBoxOutboundJuicityBean(bean)
-
-                        is MASQUEBean ->
-                            buildSingBoxOutboundMasqueBean(bean)
-
-                        is MieruBean ->
-                            buildSingBoxOutboundMieruBean(bean)
-
-                        is SOCKSBean ->
-                            buildSingBoxOutboundSocksBean(bean)
-
-                        is ShadowsocksBean ->
-                            buildSingBoxOutboundShadowsocksBean(bean)
-
-                        is WireGuardBean -> // sing-box 1.13+: WireGuard is an endpoint
-                            buildSingBoxEndpointWireGuardBean(bean)
-
-                        is SSHBean ->
-                            buildSingBoxOutboundSSHBean(bean)
-
-                        is AnyTLSBean ->
-                            buildSingBoxOutboundAnyTLSBean(bean)
-
-                        is moe.matsuri.nb4a.proxy.snell.SnellBean ->
-                            moe.matsuri.nb4a.proxy.snell.buildSingBoxOutboundSnellBean(bean)
-
-                        else -> throw IllegalStateException("can't reach")
-                    }
-
-                    val earlyCustomType = ((currentOutbound as? CustomSingBoxOption)
-                        ?.getBasicMap()?.get("type") as? String)?.lowercase()
-                    // internal mux (skip vless_xhttp since it delegates to Mihomo and ignores sing-box smux)
-                    if (!muxApplied && shouldAttachMultiplex(currentOutbound, earlyCustomType)) {
-                        val muxObj = proxyEntity.singMux()
-                        if (muxObj != null && muxObj.enabled) {
-                            muxApplied = true
-                            currentOutbound._hack_config_map["multiplex"] = muxObj.asMap()
+                    val entryHost = entryHosts.firstOrNull().orEmpty()
+                    val entryDomainHosts = entryHosts.filter { !SingBoxDnsServerParser.isIpLiteral(it) }
+                    val entryIsDomain = entryDomainHosts.isNotEmpty()
+                    if (entryIsDomain && groupNodeDnsList.isEmpty()) {
+                        entryDomainHosts.forEach(groupNodeDnsPlan::registerDefaultDomain)
+                        if (entityGroup?.requiresNodeDnsAdoption() == true) {
+                            // 逻辑修正（2026-11-21）：不再硬性中止构建。自动采纳开启但订阅源从不提供
+                            // dns.proxy-server-nameserver 时（如纯节点订阅），回退 default_domain_resolver=dns-direct
+                            // 拨号，由 GroupSettings 的状态行和刷新提示引导手填。
+                            Logs.w("Group '${entityGroup.displayName()}' has auto-adopt node DNS enabled but no resolver; falling back to the default resolver for ${bean.displayName()}")
                         }
                     }
-                }
 
-                val customBasicMap = (currentOutbound as? CustomSingBoxOption)?.getBasicMap()
-                val customType = (customBasicMap?.get("type") as? String)?.lowercase()
-                val isNonDialerCustom = customType != null && customType in nonDialerCustomTypes
-                val hasExplicitCustomDomainResolver = customBasicMap?.containsKey("domain_resolver") == true
-
-                // internal & external
-                currentOutbound.apply {
-                    // udp over tcp (type-safe check, zero reflection)
-                    if ((bean as? io.nekohasekai.sagernet.fmt.UdpOverTcpConfigurable)?.sUoT == true) {
-                        _hack_config_map["udp_over_tcp"] = true
+                    // first profile set as global
+                    if (index == profileList.lastIndex) {
+                        needGlobal = true
+                        if (groupNodeDnsList.isEmpty()) {
+                            stagedBypassDNSBeans += proxyEntity.requireBean()
+                        }
                     }
 
-                    // Omit domain_strategy on non-dialer custom outbounds (selector/urltest/block/direct/dns)
-                    // and when blank to avoid sing-box 1.14 unknown/deprecated field rejections.
-                    if (!isNonDialerCustom && !forTest && defaultServerDomainStrategy.isNotEmpty()) {
-                        _hack_config_map["domain_strategy"] = defaultServerDomainStrategy
+                    val effectiveGlobalOutbounds = if (stagedGlobalOutbounds.isEmpty()) {
+                        globalOutbounds
+                    } else {
+                        LinkedHashMap(globalOutbounds).apply { putAll(stagedGlobalOutbounds) }
+                    }
+                    val tagDecision = resolveChainHopOutboundTag(
+                        chainId = chainId,
+                        index = index,
+                        lastIndex = profileList.lastIndex,
+                        hopEntityId = proxyEntity.id,
+                        hopDisplayName = bean.displayName(),
+                        rootEntityDisplayName = entity.displayName(),
+                        buildSelector = buildSelector,
+                        globalOutbounds = effectiveGlobalOutbounds,
+                        selectorCandidateTags = tagMap.values,
+                        allocator = selectorTagAllocator,
+                    )
+                    tagOut = tagDecision.tagOut
+
+                    // chain rules
+                    if (index > 0) {
+                        // chain route/proxy rules
+                        if (pastEntity!!.needExternal()) {
+                            stagedRouteRules.add(Rule_DefaultOptions().apply {
+                                inbound = listOf(pastInboundTag)
+                                outbound = tagOut
+                            })
+                        } else {
+                            pastOutbound._hack_config_map["detour"] = tagOut
+                        }
+                    } else {
+                        // index == 0 means last profile in chain / not chain
+                        chainTagOut = tagOut
                     }
 
-                    // Use the same group resolver for native, bridged, and test dialers.
-                    // A pinned export address no longer needs the resolver or its private URL.
-                    if (groupNodeDnsList.isNotEmpty() && !proxyEntity.needExternal() &&
-                        !isNonDialerCustom && !hasExplicitCustomDomainResolver && (!forExport || entryIsDomain)
-                    ) {
-                        val boundTag = try {
-                            val primaryTag = groupNodeDnsPlan.bind(
+                    // now tagOut is determined
+                    if (needGlobal) {
+                        if (tagDecision.reusedExistingGlobal) {
+                            return@forEachIndexed
+                        }
+                        if (tagDecision.recordInGlobalOutbounds) {
+                            stagedGlobalOutbounds[proxyEntity.id] = tagOut
+                        }
+                    }
+
+                    if (proxyEntity.needExternal()) { // externel outbound
+                        val localPort = mkPort()
+                        externalChainMap[localPort] = proxyEntity
+                        currentOutbound = Outbound_SocksOptions().apply {
+                            type = "socks"
+                            server = LOCALHOST
+                            server_port = localPort
+                        }
+                    } else {
+                        // internal outbound
+
+                        currentOutbound = when (bean) {
+                            is ConfigBean -> CustomSingBoxOption(bean.config)
+
+                            is ShadowTLSBean -> // before StandardV2RayBean
+                                buildSingBoxOutboundShadowTLSBean(bean)
+
+                            is StandardV2RayBean -> // http/trojan/vmess/vless
+                                buildSingBoxOutboundStandardV2RayBean(bean)
+
+                            is HysteriaBean ->
+                                buildSingBoxOutboundHysteriaBean(bean)
+
+                            is TuicBean ->
+                                buildSingBoxOutboundTuicBean(bean)
+
+                            is JuicityBean ->
+                                buildSingBoxOutboundJuicityBean(bean)
+
+                            is MASQUEBean ->
+                                buildSingBoxOutboundMasqueBean(bean)
+
+                            is MieruBean ->
+                                buildSingBoxOutboundMieruBean(bean)
+
+                            is SOCKSBean ->
+                                buildSingBoxOutboundSocksBean(bean)
+
+                            is ShadowsocksBean ->
+                                buildSingBoxOutboundShadowsocksBean(bean)
+
+                            is WireGuardBean -> // sing-box 1.13+: WireGuard is an endpoint
+                                buildSingBoxEndpointWireGuardBean(bean)
+
+                            is SSHBean ->
+                                buildSingBoxOutboundSSHBean(bean)
+
+                            is AnyTLSBean ->
+                                buildSingBoxOutboundAnyTLSBean(bean)
+
+                            is moe.matsuri.nb4a.proxy.snell.SnellBean ->
+                                moe.matsuri.nb4a.proxy.snell.buildSingBoxOutboundSnellBean(bean)
+
+                            else -> throw IllegalStateException("can't reach")
+                        }
+
+                        val earlyCustomType = ((currentOutbound as? CustomSingBoxOption)
+                            ?.getBasicMap()?.get("type") as? String)?.lowercase()
+                        // internal mux (skip vless_xhttp since it delegates to Mihomo and ignores sing-box smux)
+                        if (!muxApplied && shouldAttachMultiplex(currentOutbound, earlyCustomType)) {
+                            val muxObj = proxyEntity.singMux()
+                            if (muxObj != null && muxObj.enabled) {
+                                muxApplied = true
+                                currentOutbound._hack_config_map["multiplex"] = muxObj.asMap()
+                            }
+                        }
+                    }
+
+                    val customBasicMap = (currentOutbound as? CustomSingBoxOption)?.getBasicMap()
+                    val customType = (customBasicMap?.get("type") as? String)?.lowercase()
+                    val isNonDialerCustom = customType != null && customType in nonDialerCustomTypes
+                    val hasExplicitCustomDomainResolver = customBasicMap?.containsKey("domain_resolver") == true
+
+                    // internal & external
+                    currentOutbound.apply {
+                        // udp over tcp (type-safe check, zero reflection)
+                        if ((bean as? io.nekohasekai.sagernet.fmt.UdpOverTcpConfigurable)?.sUoT == true) {
+                            _hack_config_map["udp_over_tcp"] = true
+                        }
+
+                        // Omit domain_strategy on non-dialer custom outbounds (selector/urltest/block/direct/dns)
+                        // and when blank to avoid sing-box 1.14 unknown/deprecated field rejections.
+                        if (!isNonDialerCustom && !forTest && defaultServerDomainStrategy.isNotEmpty()) {
+                            _hack_config_map["domain_strategy"] = defaultServerDomainStrategy
+                        }
+
+                        // Use the same group resolver for native, bridged, and test dialers.
+                        // A pinned export address no longer needs the resolver or its private URL.
+                        if (groupNodeDnsList.isNotEmpty() && !proxyEntity.needExternal() &&
+                            !isNonDialerCustom && !hasExplicitCustomDomainResolver && (!forExport || entryIsDomain)
+                        ) {
+                            val boundTag = try {
+                                val primaryTag = groupNodeDnsPlan.bind(
+                                    proxyEntity.groupId,
+                                    groupNodeDnsList,
+                                    entryDomainHosts.firstOrNull() ?: entryHost,
+                                    forExport = forExport,
+                                )
+                                entryDomainHosts.drop(1).forEach { extraHost ->
+                                    groupNodeDnsPlan.bind(
+                                        proxyEntity.groupId,
+                                        groupNodeDnsList,
+                                        extraHost,
+                                        forExport = forExport,
+                                    )
+                                }
+                                primaryTag
+                            } catch (_: IllegalArgumentException) {
+                                throw IllegalArgumentException(app.getString(R.string.group_node_dns_invalid))
+                            }
+                            _hack_config_map["domain_resolver"] = boundTag
+                        }
+
+                        _hack_config_map["tag"] = tagOut
+
+                        _hack_custom_config = bean.customOutboundJson
+                    }
+
+                    // External proxy need a dokodemo-door inbound to forward the traffic
+                    // For external proxy software, their traffic must goes to v2ray-core to use protected fd.
+                    bean.finalAddress = bean.serverAddress
+                    bean.finalPort = bean.serverPort!!
+                    val externalGroupResolverTag = if (proxyEntity.needExternal() && groupNodeDnsList.isNotEmpty() && (!forExport || entryIsDomain)) {
+                        try {
+                            // Bind external plugin's entry domain into the group DNS plan so both
+                            // mapped direct outbounds and unmapped TUN lookups use the group resolver.
+                            groupNodeDnsPlan.bind(
                                 proxyEntity.groupId,
                                 groupNodeDnsList,
                                 entryDomainHosts.firstOrNull() ?: entryHost,
                                 forExport = forExport,
                             )
-                            entryDomainHosts.drop(1).forEach { extraHost ->
-                                groupNodeDnsPlan.bind(
-                                    proxyEntity.groupId,
-                                    groupNodeDnsList,
-                                    extraHost,
-                                    forExport = forExport,
-                                )
-                            }
-                            primaryTag
                         } catch (_: IllegalArgumentException) {
                             throw IllegalArgumentException(app.getString(R.string.group_node_dns_invalid))
                         }
-                        _hack_config_map["domain_resolver"] = boundTag
+                    } else {
+                        null
                     }
-
-                    _hack_config_map["tag"] = tagOut
-
-                    _hack_custom_config = bean.customOutboundJson
-                }
-
-                // External proxy need a dokodemo-door inbound to forward the traffic
-                // For external proxy software, their traffic must goes to v2ray-core to use protected fd.
-                bean.finalAddress = bean.serverAddress
-                bean.finalPort = bean.serverPort!!
-                val externalGroupResolverTag = if (proxyEntity.needExternal() && groupNodeDnsList.isNotEmpty() && (!forExport || entryIsDomain)) {
-                    try {
-                        // Bind external plugin's entry domain into the group DNS plan so both
-                        // mapped direct outbounds and unmapped TUN lookups use the group resolver.
-                        groupNodeDnsPlan.bind(
-                            proxyEntity.groupId,
-                            groupNodeDnsList,
-                            entryDomainHosts.firstOrNull() ?: entryHost,
-                            forExport = forExport,
-                        )
-                    } catch (_: IllegalArgumentException) {
-                        throw IllegalArgumentException(app.getString(R.string.group_node_dns_invalid))
-                    }
-                } else {
-                    null
-                }
-                if (bean.canMapping() && proxyEntity.needExternal()) {
-                    // With ss protect, don't use mapping
-                    var needExternal = true
-                    if (index == profileList.lastIndex) {
-                        val pluginId = when (bean) {
-                            is HysteriaBean -> if (bean.protocolVersion == 1) "hysteria-plugin" else "hysteria2-plugin"
-                            else -> ""
-                        }
-                        if (Plugins.isUsingMatsuriExe(pluginId)) {
-                            needExternal = false
-                        } else if (Plugins.getPluginExternal(pluginId) != null) {
-                            throw Exception("You are using an unsupported $pluginId, please download the correct plugin.")
-                        }
-                    }
-                    if (needExternal) {
-                        val mappingPort = mkPort()
-                        bean.finalAddress = LOCALHOST
-                        bean.finalPort = mappingPort
-
-                        inbounds.add(Inbound_DirectOptions().apply {
-                            type = "direct"
-                            listen = LOCALHOST
-                            listen_port = mappingPort
-                            tag = "$chainTag-mapping-${proxyEntity.id}"
-
-                            override_address = bean.serverAddress
-                            override_port = bean.serverPort
-
-                            pastInboundTag = tag
-
-                            // no chain rule and not outbound, so need to set to direct
-                            if (index == profileList.lastIndex) {
-                                val mappingOutbound = if (externalGroupResolverTag != null) {
-                                    groupDirectOutbounds.getOrPut(proxyEntity.groupId) {
-                                        val directTag = "direct-group-${proxyEntity.groupId}"
-                                        selectorTagAllocator.reserve(directTag)
-                                        outbounds.add(Outbound().apply {
-                                            this.tag = directTag
-                                            type = "direct"
-                                            _hack_config_map["domain_resolver"] = externalGroupResolverTag
-                                        })
-                                        directTag
-                                    }
-                                } else {
-                                    TAG_DIRECT
-                                }
-                                route.rules.add(Rule_DefaultOptions().apply {
-                                    inbound = listOf(tag)
-                                    outbound = mappingOutbound
-                                })
+                    if (bean.canMapping() && proxyEntity.needExternal()) {
+                        // With ss protect, don't use mapping
+                        var needExternal = true
+                        if (index == profileList.lastIndex) {
+                            val pluginId = when (bean) {
+                                is HysteriaBean -> if (bean.protocolVersion == 1) "hysteria-plugin" else "hysteria2-plugin"
+                                else -> ""
                             }
-                        })
-                    }
-                }
+                            if (Plugins.isUsingMatsuriExe(pluginId)) {
+                                needExternal = false
+                            } else if (Plugins.getPluginExternal(pluginId) != null) {
+                                throw Exception("You are using an unsupported $pluginId, please download the correct plugin.")
+                            }
+                        }
+                        if (needExternal) {
+                            val mappingPort = mkPort()
+                            bean.finalAddress = LOCALHOST
+                            bean.finalPort = mappingPort
 
-                val isWireGuardCustom = currentOutbound is CustomSingBoxOption && customType == "wireguard"
-                if (currentOutbound is Endpoint || isWireGuardCustom) {
-                    if (endpoints == null) endpoints = mutableListOf()
-                    endpoints.add(currentOutbound)
-                } else {
-                    outbounds.add(currentOutbound)
+                            stagedInbounds.add(Inbound_DirectOptions().apply {
+                                type = "direct"
+                                listen = LOCALHOST
+                                listen_port = mappingPort
+                                tag = "$chainTag-mapping-$index-${proxyEntity.id}"
+
+                                override_address = bean.serverAddress
+                                override_port = bean.serverPort
+
+                                pastInboundTag = tag
+
+                                // no chain rule and not outbound, so need to set to direct
+                                if (index == profileList.lastIndex) {
+                                    val mappingOutbound = if (externalGroupResolverTag != null) {
+                                        groupDirectOutbounds[proxyEntity.groupId]
+                                            ?: stagedGroupDirectOutbounds.getOrPut(proxyEntity.groupId) {
+                                                val directTag = selectorTagAllocator.allocate("direct-group-${proxyEntity.groupId}")
+                                                val directOutbound = Outbound().apply {
+                                                    this.tag = directTag
+                                                    type = "direct"
+                                                    _hack_config_map["domain_resolver"] = externalGroupResolverTag
+                                                }
+                                                directTag to directOutbound
+                                            }.first
+                                    } else {
+                                        TAG_DIRECT
+                                    }
+                                    stagedRouteRules.add(Rule_DefaultOptions().apply {
+                                        inbound = listOf(tag)
+                                        outbound = mappingOutbound
+                                    })
+                                }
+                            })
+                        }
+                    }
+
+                    val isCustomEndpoint = currentOutbound is CustomSingBoxOption && isEndpointCustomType(customType)
+                    if (currentOutbound is Endpoint || isCustomEndpoint) {
+                        stagedEndpoints.add(currentOutbound)
+                    } else {
+                        stagedOutbounds.add(currentOutbound)
+                    }
+                    pastOutbound = currentOutbound
+                    pastEntity = proxyEntity
                 }
-                chainOutbounds.add(currentOutbound)
-                pastOutbound = currentOutbound
-                pastEntity = proxyEntity
+            } catch (t: Throwable) {
+                selectorTagAllocator.restore(allocatorSnapshot)
+                groupNodeDnsPlan.restore(dnsPlanSnapshot)
+                throw t
             }
 
+            // Commit staged chain artifacts atomically only after the entire chain succeeded.
+            resolvedChainHops[entity.id] = profileList.toList()
+            referencedProfileIds.addAll(stagedReferencedProfileIds)
+            bypassDNSBeans.addAll(stagedBypassDNSBeans)
+            globalOutbounds.putAll(stagedGlobalOutbounds)
+            stagedGroupDirectOutbounds.forEach { (gid, pair) ->
+                if (!groupDirectOutbounds.containsKey(gid)) {
+                    groupDirectOutbounds[gid] = pair.first
+                    outbounds.add(pair.second)
+                }
+            }
+            inbounds.addAll(stagedInbounds)
+            route.rules.addAll(stagedRouteRules)
+            outbounds.addAll(stagedOutbounds)
+            if (stagedEndpoints.isNotEmpty()) {
+                if (endpoints == null) endpoints = mutableListOf()
+                endpoints.addAll(stagedEndpoints)
+            }
+            externalIndexMap.add(IndexEntity(externalChainMap))
             trafficMap[chainTagOut] = chainTrafficSet.toList()
             return chainTagOut
         }
@@ -661,7 +709,17 @@ fun buildConfig(
         }
         // build outbounds from route item (reuse existing tag if already built in selector group)
         populateExtraProxyTags(extraProxies.keys, tagMap) { key ->
-            buildChain(key, extraProxies.getValue(key))
+            val target = extraProxies.getValue(key)
+            if (target.type == TYPE_CONFIG && (target.requireBean() as? ConfigBean)?.type == 0) {
+                Logs.w("Skipping full-config profile '${target.displayName()}' (#$key) as routing rule outbound target")
+                null
+            } else {
+                runCatching { buildChain(key, target) }
+                    .onFailure { err ->
+                        Logs.w("Skipping broken routing rule outbound '${target.displayName()}' (#$key): ${err.message}")
+                    }
+                    .getOrNull()
+            }
         }
 
         // apply user rules
@@ -685,6 +743,16 @@ fun buildConfig(
             } else {
                 emptyList()
             }
+            val parsedPortFilter = parseRulePortFilter(rule.port)
+            if (!parsedPortFilter.valid) {
+                Logs.w("Skipping routing rule '${rule.displayName()}': invalid port filter '${rule.port}'")
+                continue
+            }
+            val parsedSourcePortFilter = parseRulePortFilter(rule.sourcePort)
+            if (!parsedSourcePortFilter.valid) {
+                Logs.w("Skipping routing rule '${rule.displayName()}': invalid sourcePort filter '${rule.sourcePort}'")
+                continue
+            }
             val ruleSets = mutableListOf<RuleSet>()
 
             val ruleObj = Rule_DefaultOptions().apply {
@@ -702,27 +770,17 @@ fun buildConfig(
 
                 if (rule_set != null) generateRuleSet(rule_set, ruleSets)
 
-                if (rule.port.isNotBlank()) {
-                    port = mutableListOf<Int>()
-                    port_range = mutableListOf<String>()
-                    rule.port.listByLineOrComma().map {
-                        if (it.contains(":")) {
-                            port_range.add(it)
-                        } else {
-                            it.toIntOrNull()?.apply { port.add(this) }
-                        }
-                    }
+                if (parsedPortFilter.ports != null) {
+                    port = parsedPortFilter.ports.toMutableList()
                 }
-                if (rule.sourcePort.isNotBlank()) {
-                    source_port = mutableListOf<Int>()
-                    source_port_range = mutableListOf<String>()
-                    rule.sourcePort.listByLineOrComma().map {
-                        if (it.contains(":")) {
-                            source_port_range.add(it)
-                        } else {
-                            it.toIntOrNull()?.apply { source_port.add(this) }
-                        }
-                    }
+                if (parsedPortFilter.portRanges != null) {
+                    port_range = parsedPortFilter.portRanges.toMutableList()
+                }
+                if (parsedSourcePortFilter.ports != null) {
+                    source_port = parsedSourcePortFilter.ports.toMutableList()
+                }
+                if (parsedSourcePortFilter.portRanges != null) {
+                    source_port_range = parsedSourcePortFilter.portRanges.toMutableList()
                 }
                 if (rule.network.isNotBlank()) {
                     network = listOf(rule.network)
@@ -910,14 +968,7 @@ fun buildConfig(
         } else {
             // built-in DNS rules (insert after sniff so protocol=["dns"] can match sniffed DNS)
             val hijackInsertIndex = if (needSniff) 1 else 0
-            route.rules.add(hijackInsertIndex, Rule_DefaultOptions().apply {
-                protocol = listOf("dns")
-                action = "hijack-dns"
-            })
-            route.rules.add(hijackInsertIndex, Rule_DefaultOptions().apply {
-                port = listOf(53)
-                action = "hijack-dns"
-            })
+            route.rules.addAll(hijackInsertIndex, buildHijackDnsRouteRules())
             if (DataStore.bypassLanInCore) {
                 route.rules.add(Rule_DefaultOptions().apply {
                     outbound = TAG_BYPASS
@@ -1027,13 +1078,89 @@ internal fun buildSniffRouteRule(
     }
 }
 
+internal fun buildHijackDnsRouteRules(): List<Rule_DefaultOptions> = listOf(
+    Rule_DefaultOptions().apply {
+        inbound = listOf("tun-in", TAG_MIXED)
+        port = listOf(53)
+        action = "hijack-dns"
+    },
+    Rule_DefaultOptions().apply {
+        inbound = listOf("tun-in", TAG_MIXED)
+        protocol = listOf("dns")
+        action = "hijack-dns"
+    },
+)
+
+internal data class ParsedPortFilter(
+    val ports: List<Int>?,
+    val portRanges: List<String>?,
+    val valid: Boolean,
+)
+
+internal fun parseRulePortFilter(raw: String): ParsedPortFilter {
+    if (raw.isBlank()) {
+        return ParsedPortFilter(ports = null, portRanges = null, valid = true)
+    }
+    val ports = ArrayList<Int>()
+    val ranges = ArrayList<String>()
+    for (entry in raw.listByLineOrComma()) {
+        val token = entry.trim()
+        if (token.isEmpty()) continue
+        val sep = when {
+            ':' in token -> ':'
+            '-' in token -> '-'
+            else -> null
+        }
+        if (sep != null) {
+            val parts = token.split(sep)
+            if (parts.size == 2) {
+                val left = parts[0].trim()
+                val right = parts[1].trim()
+                val start = left.toIntOrNull()
+                val end = right.toIntOrNull()
+                when {
+                    start != null && end != null && start in 1..65535 && end in 1..65535 && start <= end -> {
+                        ranges.add("$start:$end")
+                    }
+                    sep == ':' && left.isEmpty() && end != null && end in 1..65535 -> {
+                        ranges.add(":$end")
+                    }
+                    sep == ':' && right.isEmpty() && start != null && start in 1..65535 -> {
+                        ranges.add("$start:")
+                    }
+                }
+            }
+        } else {
+            val p = token.toIntOrNull()
+            if (p != null && p in 1..65535) {
+                ports.add(p)
+            }
+        }
+    }
+    if (ports.isEmpty() && ranges.isEmpty()) {
+        return ParsedPortFilter(ports = null, portRanges = null, valid = false)
+    }
+    return ParsedPortFilter(
+        ports = ports.takeIf { it.isNotEmpty() },
+        portRanges = ranges.takeIf { it.isNotEmpty() },
+        valid = true,
+    )
+}
+
+internal fun isEndpointCustomType(type: String?): Boolean =
+    type?.lowercase() in setOf("wireguard", "tailscale")
+
 internal fun extractCustomOutboundTags(vararg configJsons: String?): Set<String> {
     val tags = LinkedHashSet<String>()
+    val sectionKeys = listOf(
+        "outbounds", "+outbounds", "outbounds+",
+        "endpoints", "+endpoints", "endpoints+",
+    )
     for (raw in configJsons) {
         if (raw.isNullOrBlank()) continue
         runCatching {
             val map = gson.fromJson(raw, Map::class.java) ?: return@runCatching
-            for (section in listOf("outbounds", "endpoints")) {
+            for (section in sectionKeys) {
                 val entries = map[section] as? List<*> ?: continue
                 for (entry in entries) {
                     val tag = ((entry as? Map<*, *>)?.get("tag") as? String)?.trim()
@@ -1053,6 +1180,13 @@ internal class SelectorTagAllocator(extraReservedTags: Iterable<String> = emptyL
             val trimmed = tag.trim()
             if (trimmed.isNotEmpty()) add(trimmed)
         }
+    }
+
+    fun snapshot(): Set<String> = HashSet(usedTags)
+
+    fun restore(snapshot: Set<String>) {
+        usedTags.clear()
+        usedTags.addAll(snapshot)
     }
 
     fun reserve(tag: String) {
@@ -1081,11 +1215,14 @@ internal fun shouldAttachMultiplex(
 internal fun populateExtraProxyTags(
     extraProxyIds: Iterable<Long>,
     tagMap: MutableMap<Long, String>,
-    build: (Long) -> String,
+    build: (Long) -> String?,
 ) {
     for (key in extraProxyIds) {
         if (!tagMap.containsKey(key)) {
-            tagMap[key] = build(key)
+            val built = build(key)
+            if (!built.isNullOrBlank()) {
+                tagMap[key] = built
+            }
         }
     }
 }
@@ -1173,14 +1310,11 @@ internal fun resolveChainHopOutboundTag(
         )
     }
     val tagOut = when {
-        buildSelector && index == 0 -> allocator.allocate(
-            if (conflictWithTopLevelSelectorCandidate) rootEntityDisplayName else hopDisplayName
-        )
-        chainId == 0L && index == 0 -> TAG_PROXY
-        needGlobal -> "g-$hopEntityId"
-        else -> "c-$chainId-$hopEntityId"
+        buildSelector && index == 0 -> allocator.allocate(rootEntityDisplayName)
+        chainId == 0L && index == 0 -> TAG_PROXY.also { allocator.reserve(it) }
+        needGlobal -> allocator.allocate("g-$hopEntityId")
+        else -> allocator.allocate("c-$chainId-$index-$hopEntityId")
     }
-    allocator.reserve(tagOut)
     return ChainHopTagDecision(
         tagOut = tagOut,
         reusedExistingGlobal = false,
@@ -1242,6 +1376,11 @@ internal fun resolveChainHops(
             throw IllegalStateException(msg)
         }
         val bean = entity.requireBean()
+        if (bean is ConfigBean && bean.type == 0) {
+            throw IllegalStateException(
+                "Full sing-box config '${bean.displayName()}' cannot be used in a proxy chain or rule target"
+            )
+        }
         if (bean is ChainBean) {
             val proxyIds = bean.proxies.orEmpty()
             if (proxyIds.isEmpty()) {

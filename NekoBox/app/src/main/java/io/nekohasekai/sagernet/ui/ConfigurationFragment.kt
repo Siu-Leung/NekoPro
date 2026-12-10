@@ -193,12 +193,15 @@ class ConfigurationFragment @JvmOverloads constructor(
         private const val EXIT_PROBE_TIMEOUT_MS = 10_000
         private const val AUTO_PROBE_FAILURE_COOLDOWN_MS = 5 * 60_000L
         private const val MAX_AUTO_PROBE_FAILURE_CACHE_SIZE = 512
+        private const val STATE_PENDING_EXPORT_PROFILE_ID = "state_pending_export_profile_id"
         private val autoProbeFailureAt = java.util.concurrent.ConcurrentHashMap<Long, Long>()
     }
 
     private var ipInfoJob: Job? = null
     private var ipInfoDialog: AlertDialog? = null
     private var lastHideNodeAddress: Boolean? = null
+    private var pendingExportProfileId: Long? = null
+    private val headerRefreshGen = java.util.concurrent.atomic.AtomicLong(0L)
 
     @Volatile
     internal var probingProxyId: Long? = null
@@ -215,9 +218,29 @@ class ConfigurationFragment @JvmOverloads constructor(
 
     val alwaysShowAddress by lazy { DataStore.alwaysShowAddress }
 
+    private fun activeGroupFragments(): List<GroupFragment> {
+        val managed = if (isAdded) {
+            childFragmentManager.fragments.filterIsInstance<GroupFragment>()
+        } else {
+            emptyList()
+        }
+        if (managed.isNotEmpty()) return managed
+        return if (::adapter.isInitialized) adapter.groupFragments.values.toList() else emptyList()
+    }
+
+    private fun findGroupFragment(groupId: Long): GroupFragment? {
+        if (isAdded) {
+            (childFragmentManager.findFragmentByTag("f$groupId") as? GroupFragment)?.let { return it }
+            childFragmentManager.fragments.filterIsInstance<GroupFragment>()
+                .firstOrNull { it.isGroupInitialized() && it.proxyGroup.id == groupId }
+                ?.let { return it }
+        }
+        return if (::adapter.isInitialized) adapter.groupFragments[groupId] else null
+    }
+
     fun getCurrentGroupFragment(): GroupFragment? {
         return try {
-            childFragmentManager.findFragmentByTag("f" + DataStore.selectedGroup) as GroupFragment?
+            findGroupFragment(DataStore.selectedGroup)
         } catch (e: Exception) {
             Logs.e(e)
             null
@@ -248,9 +271,15 @@ class ConfigurationFragment @JvmOverloads constructor(
 
     override fun onQueryTextSubmit(query: String): Boolean = false
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        pendingExportProfileId?.let { outState.putLong(STATE_PENDING_EXPORT_PROFILE_ID, it) }
+    }
+
     @SuppressLint("DetachAndAttachSameFragment")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingExportProfileId = savedInstanceState?.getLong(STATE_PENDING_EXPORT_PROFILE_ID)?.takeIf { it > 0L }
 
         // WHY: Pre-rc3 builds could have legacy unverified exitIp strings in SQLite; scrub once
         // so every persisted exitIp/exitProvider is guaranteed to come from strict proxy probing.
@@ -419,6 +448,7 @@ class ConfigurationFragment @JvmOverloads constructor(
         val selectedId = DataStore.selectedProxy
         val hideAddress = DataStore.hideNodeAddress
         val isProbingSelected = selectedId > 0L && probingProxyId == selectedId
+        val refreshGen = headerRefreshGen.incrementAndGet()
         runOnDefaultDispatcher {
             val entity = if (selectedId > 0L) SagerDatabase.proxyDao.getById(selectedId) else null
             val displayTitle = if (entity != null) {
@@ -451,7 +481,7 @@ class ConfigurationFragment @JvmOverloads constructor(
                     ?: ctx.getString(R.string.surge_ip_tap_to_probe)
             }
             onMainDispatcher {
-                if (isAdded && surgeActiveProfile === titleView) {
+                if (isAdded && surgeActiveProfile === titleView && headerRefreshGen.get() == refreshGen) {
                     titleView.text = displayTitle
                     ipSummaryView.text = headerIpText ?: ""
                     ipSummaryView.isVisible = !headerIpText.isNullOrBlank()
@@ -513,9 +543,9 @@ class ConfigurationFragment @JvmOverloads constructor(
     override fun onResume() {
         super.onResume()
         val currentHidden = DataStore.hideNodeAddress
-        if (lastHideNodeAddress != currentHidden && ::adapter.isInitialized) {
+        if (lastHideNodeAddress != currentHidden) {
             lastHideNodeAddress = currentHidden
-            adapter.groupFragments.values.forEach { it.adapter?.notifyDataSetChanged() }
+            activeGroupFragments().forEach { it.adapter?.notifyDataSetChanged() }
         }
         updatePrivacyMaskMenuItem()
         refreshSurgeStatusHeader()
@@ -558,9 +588,7 @@ class ConfigurationFragment @JvmOverloads constructor(
         DataStore.hideNodeAddress = nextHidden
         lastHideNodeAddress = nextHidden
         updatePrivacyMaskMenuItem()
-        if (::adapter.isInitialized) {
-            adapter.groupFragments.values.forEach { it.adapter?.notifyDataSetChanged() }
-        }
+        activeGroupFragments().forEach { it.adapter?.notifyDataSetChanged() }
         refreshSurgeStatusHeader()
         snackbar(
             if (nextHidden) R.string.privacy_mask_enabled_toast
@@ -866,8 +894,8 @@ class ConfigurationFragment @JvmOverloads constructor(
                     }.onFailure { Logs.w(it) }
                     SagerDatabase.proxyDao.clearTrafficByGroup(groupId)
                     onMainDispatcher {
-                        if (!isAdded || !::adapter.isInitialized) return@onMainDispatcher
-                        adapter.groupFragments.values.forEach { fragment ->
+                        if (!isAdded) return@onMainDispatcher
+                        activeGroupFragments().forEach { fragment ->
                             fragment.adapter?.apply {
                                 var changed = false
                                 configurationList.values.forEach { profile ->
@@ -889,8 +917,8 @@ class ConfigurationFragment @JvmOverloads constructor(
                     val groupId = DataStore.currentGroupId()
                     SagerDatabase.proxyDao.clearTestResults(groupId)
                     onMainDispatcher {
-                        if (!isAdded || !::adapter.isInitialized) return@onMainDispatcher
-                        adapter.groupFragments.values.forEach { fragment ->
+                        if (!isAdded) return@onMainDispatcher
+                        activeGroupFragments().forEach { fragment ->
                             fragment.adapter?.apply {
                                 configurationList.values.forEach { profile ->
                                     if (profile.groupId == groupId) {
@@ -911,7 +939,8 @@ class ConfigurationFragment @JvmOverloads constructor(
 
             R.id.action_connection_test_delete_unavailable -> {
                 runOnDefaultDispatcher {
-                    val profiles = SagerDatabase.proxyDao.getByGroup(DataStore.currentGroupId())
+                    val targetGroupId = DataStore.currentGroupId()
+                    val profiles = SagerDatabase.proxyDao.getByGroup(targetGroupId)
                     val serviceCanStop = DataStore.serviceState.canStop
                     val selectedId = DataStore.selectedProxy
                     val currentId = DataStore.currentProfile
@@ -938,24 +967,21 @@ class ConfigurationFragment @JvmOverloads constructor(
                                     val deletable = toClear.filterNot { p ->
                                         isProtectedActiveProfile(p.id, liveCanStop, liveSelectedId, liveCurrentId)
                                     }
-                                    if (::adapter.isInitialized) {
-                                        for (profile in deletable) {
-                                            autoProbeFailureAt.remove(profile.id)
-                                            adapter.groupFragments[DataStore.selectedGroup]?.adapter?.apply {
-                                                val index = configurationIdList.indexOf(profile.id)
-                                                if (index >= 0) {
-                                                    configurationIdList.removeAt(index)
-                                                    configurationList.remove(profile.id)
-                                                    notifyItemRemoved(index)
-                                                }
+                                    val groupAdapter = findGroupFragment(targetGroupId)?.adapter
+                                    for (profile in deletable) {
+                                        autoProbeFailureAt.remove(profile.id)
+                                        groupAdapter?.apply {
+                                            val index = configurationIdList.indexOf(profile.id)
+                                            if (index >= 0) {
+                                                configurationIdList.removeAt(index)
+                                                configurationList.remove(profile.id)
+                                                notifyItemRemoved(index)
                                             }
                                         }
                                     }
                                     runOnDefaultDispatcher {
-                                        for (profile in deletable) {
-                                            ProfileManager.deleteProfile2(
-                                                profile.groupId, profile.id
-                                            )
+                                        deletable.groupBy { it.groupId }.forEach { (gid, list) ->
+                                            ProfileManager.deleteProfiles(gid, list.map { it.id })
                                         }
                                     }
                                 }
@@ -968,15 +994,20 @@ class ConfigurationFragment @JvmOverloads constructor(
 
             R.id.action_remove_duplicate -> {
                 runOnDefaultDispatcher {
-                    val profiles = SagerDatabase.proxyDao.getByGroup(DataStore.currentGroupId())
-                    val toClear = mutableListOf<ProxyEntity>()
-                    val uniqueProxies = LinkedHashSet<Protocols.Deduplication>()
-                    for (pf in profiles) {
-                        val proxy = Protocols.Deduplication(pf.requireBean(), pf.displayType())
-                        if (!uniqueProxies.add(proxy)) {
-                            toClear += pf
+                    val targetGroupId = DataStore.currentGroupId()
+                    val profiles = SagerDatabase.proxyDao.getByGroup(targetGroupId)
+                    val protectedIds = buildSet {
+                        if (DataStore.selectedProxy > 0L) add(DataStore.selectedProxy)
+                        if (DataStore.serviceState.canStop && DataStore.currentProfile > 0L) {
+                            add(DataStore.currentProfile)
                         }
                     }
+                    val toClear = selectDuplicateProfilesToDelete(
+                        profiles = profiles,
+                        keyOf = { Protocols.Deduplication(it.requireBean(), it.displayType()) },
+                        idOf = { it.id },
+                        protectedIds = protectedIds,
+                    )
                     if (toClear.isNotEmpty()) {
                         onMainDispatcher {
                             val ctx = context ?: return@onMainDispatcher
@@ -999,23 +1030,28 @@ class ConfigurationFragment @JvmOverloads constructor(
                                             }.joinToString("\n")
                                 )
                                 .setPositiveButton(R.string.yes) { _, _ ->
-                                    if (::adapter.isInitialized) {
-                                        for (profile in toClear) {
-                                            adapter.groupFragments[DataStore.selectedGroup]?.adapter?.apply {
-                                                val index = configurationIdList.indexOf(profile.id)
-                                                if (index >= 0) {
-                                                    configurationIdList.removeAt(index)
-                                                    configurationList.remove(profile.id)
-                                                    notifyItemRemoved(index)
-                                                }
+                                    val liveProtectedIds = buildSet {
+                                        if (DataStore.selectedProxy > 0L) add(DataStore.selectedProxy)
+                                        if (DataStore.serviceState.canStop && DataStore.currentProfile > 0L) {
+                                            add(DataStore.currentProfile)
+                                        }
+                                    }
+                                    val deletable = toClear.filterNot { it.id in liveProtectedIds }
+                                    val groupAdapter = findGroupFragment(targetGroupId)?.adapter
+                                    for (profile in deletable) {
+                                        autoProbeFailureAt.remove(profile.id)
+                                        groupAdapter?.apply {
+                                            val index = configurationIdList.indexOf(profile.id)
+                                            if (index >= 0) {
+                                                configurationIdList.removeAt(index)
+                                                configurationList.remove(profile.id)
+                                                notifyItemRemoved(index)
                                             }
                                         }
                                     }
                                     runOnDefaultDispatcher {
-                                        for (profile in toClear) {
-                                            ProfileManager.deleteProfile2(
-                                                profile.groupId, profile.id
-                                            )
+                                        deletable.groupBy { it.groupId }.forEach { (gid, list) ->
+                                            ProfileManager.deleteProfiles(gid, list.map { it.id })
                                         }
                                     }
                                 }
@@ -1220,8 +1256,7 @@ class ConfigurationFragment @JvmOverloads constructor(
     private fun ensureTopologyDisplayEnabled() = Unit
 
     private fun applyTopologyOutcomeOnMain(id: Long, outcome: IpCardProbeOutcome?) {
-        if (!::adapter.isInitialized) return
-        adapter.groupFragments.values.forEach { fragment ->
+        activeGroupFragments().forEach { fragment ->
             if (outcome != null) {
                 fragment.adapter?.updateTopologyResult(
                     profileId = id,
@@ -1870,7 +1905,7 @@ class ConfigurationFragment @JvmOverloads constructor(
                     ) {
                         runOnMainDispatcher {
                             if (!DataStore.isTestTokenActive(testToken)) return@runOnMainDispatcher
-                            adapter.groupFragments.values.forEach { fragment ->
+                            activeGroupFragments().forEach { fragment ->
                                 fragment.adapter?.updateSpeedTestResult(sample.profileId, outcome, measuredLatencyMs)
                             }
                         }
@@ -1879,7 +1914,7 @@ class ConfigurationFragment @JvmOverloads constructor(
                         SagerDatabase.proxyDao.updateSpeedTestFailure(sample.profileId, sanitizedSampleError)
                         runOnMainDispatcher {
                             if (!DataStore.isTestTokenActive(testToken)) return@runOnMainDispatcher
-                            adapter.groupFragments.values.forEach { fragment ->
+                            activeGroupFragments().forEach { fragment ->
                                 fragment.adapter?.configurationList?.get(sample.profileId)?.let { p ->
                                     p.speedTestMode = SpeedTestOutcome.MODE_FAILED
                                     p.speedTestDownloadBitsPerSecond = 0L
@@ -2722,6 +2757,8 @@ class ConfigurationFragment @JvmOverloads constructor(
         lateinit var proxyGroup: ProxyGroup
         var selected = false
 
+        fun isGroupInitialized(): Boolean = ::proxyGroup.isInitialized
+
         override fun onCreateView(
             inflater: LayoutInflater,
             container: ViewGroup?,
@@ -2930,7 +2967,13 @@ class ConfigurationFragment @JvmOverloads constructor(
                     override fun getDragDirs(
                         recyclerView: RecyclerView,
                         viewHolder: RecyclerView.ViewHolder,
-                    ) = if (isEnabled) super.getDragDirs(recyclerView, viewHolder) else 0
+                    ): Int {
+                        val canDrag = isEnabled &&
+                            ::proxyGroup.isInitialized &&
+                            proxyGroup.order == GroupOrder.ORIGIN &&
+                            adapter?.isFilterActive != true
+                        return if (canDrag) super.getDragDirs(recyclerView, viewHolder) else 0
+                    }
 
                     override fun onSwiped(viewHolder: RecyclerView.ViewHolder, direction: Int) {
                     }
@@ -2939,9 +2982,18 @@ class ConfigurationFragment @JvmOverloads constructor(
                         recyclerView: RecyclerView,
                         viewHolder: RecyclerView.ViewHolder, target: RecyclerView.ViewHolder,
                     ): Boolean {
-                        adapter?.move(
-                            viewHolder.bindingAdapterPosition, target.bindingAdapterPosition
-                        )
+                        if (!::proxyGroup.isInitialized ||
+                            proxyGroup.order != GroupOrder.ORIGIN ||
+                            adapter?.isFilterActive == true
+                        ) {
+                            return false
+                        }
+                        val from = viewHolder.bindingAdapterPosition
+                        val to = target.bindingAdapterPosition
+                        if (from == RecyclerView.NO_POSITION || to == RecyclerView.NO_POSITION) {
+                            return false
+                        }
+                        adapter?.move(from, to)
                         return true
                     }
 
@@ -3079,13 +3131,18 @@ class ConfigurationFragment @JvmOverloads constructor(
                 return configurationIdList.size
             }
 
-            private val updated = HashSet<ProxyEntity>()
+            private val updatedOrders = LinkedHashMap<Long, Long>()
+            @Volatile
+            var isFilterActive: Boolean = false
+                private set
 
             fun filter(name: String) {
                 if (name.isEmpty()) {
+                    isFilterActive = false
                     reloadProfiles()
                     return
                 }
+                isFilterActive = true
                 configurationIdList.clear()
                 val lower = name.lowercase()
                 val hideAddress = DataStore.hideNodeAddress
@@ -3104,15 +3161,19 @@ class ConfigurationFragment @JvmOverloads constructor(
             }
 
             fun move(from: Int, to: Int) {
-                val moved = synchronized(updated) {
-                    reorderWithUserOrder(
+                if (isFilterActive || !::proxyGroup.isInitialized || proxyGroup.order != GroupOrder.ORIGIN) {
+                    return
+                }
+                val moved = synchronized(updatedOrders) {
+                    reorderWithUserOrderById(
                         items = configurationIdList,
                         fromIndex = from,
                         toIndex = to,
                         resolveEntity = ::getItem,
+                        getId = { it.id },
                         getOrder = { it.userOrder },
                         setOrder = { entity, order -> entity.userOrder = order },
-                        updated = updated,
+                        updatedOrders = updatedOrders,
                     )
                 }
                 if (moved) {
@@ -3121,14 +3182,19 @@ class ConfigurationFragment @JvmOverloads constructor(
             }
 
             fun commitMove() = runOnDefaultDispatcher {
-                val toSave = synchronized(updated) {
-                    updated.toList().also { updated.clear() }
+                val toSave = synchronized(updatedOrders) {
+                    if (updatedOrders.isEmpty()) return@runOnDefaultDispatcher
+                    LinkedHashMap(updatedOrders).also { updatedOrders.clear() }
                 }
-                toSave.forEach { SagerDatabase.proxyDao.updateProxy(it) }
+                SagerDatabase.instance.runInTransaction {
+                    toSave.forEach { (proxyId, order) ->
+                        SagerDatabase.proxyDao.updateUserOrder(proxyId, order)
+                    }
+                }
             }
 
             fun remove(pos: Int) {
-                if (pos < 0) return
+                if (pos !in configurationIdList.indices) return
                 configurationIdList.removeAt(pos)
                 notifyItemRemoved(pos)
             }
@@ -3137,8 +3203,9 @@ class ConfigurationFragment @JvmOverloads constructor(
                 for ((index, item) in actions) {
                     configurationListView.post {
                         configurationList[item.id] = item
-                        configurationIdList.add(index, item.id)
-                        notifyItemInserted(index)
+                        val safeIndex = index.coerceIn(0, configurationIdList.size)
+                        configurationIdList.add(safeIndex, item.id)
+                        notifyItemInserted(safeIndex)
                     }
                 }
             }
@@ -3146,8 +3213,8 @@ class ConfigurationFragment @JvmOverloads constructor(
             override fun commit(actions: List<Pair<Int, ProxyEntity>>) {
                 val profiles = actions.map { it.second }
                 runOnDefaultDispatcher {
-                    for (entity in profiles) {
-                        ProfileManager.deleteProfile(entity.groupId, entity.id)
+                    profiles.groupBy { it.groupId }.forEach { (gid, groupProfiles) ->
+                        ProfileManager.deleteProfiles(gid, groupProfiles.map { it.id })
                     }
                 }
             }
@@ -3275,6 +3342,7 @@ class ConfigurationFragment @JvmOverloads constructor(
                 }
 
                 configurationListView.post {
+                    isFilterActive = false
                     configurationList.clear()
                     configurationList.putAll(newProfileMap)
                     configurationIdList.clear()
@@ -3550,30 +3618,32 @@ class ConfigurationFragment @JvmOverloads constructor(
                         }
                     }
 
-                    fun showShare(anchor: View) {
+                    fun showShare(anchor: View, targetProfile: ProxyEntity) {
                         val ctx = context ?: return
                         val popup = PopupMenu(ctx, anchor)
                         popup.menuInflater.inflate(R.menu.profile_share_menu, popup.menu)
 
                         when {
-                            !proxyEntity.haveStandardLink() -> {
+                            !targetProfile.haveStandardLink() -> {
                                 popup.menu.findItem(R.id.action_group_qr).subMenu?.removeItem(R.id.action_standard_qr)
                                 popup.menu.findItem(R.id.action_group_clipboard).subMenu?.removeItem(
                                     R.id.action_standard_clipboard
                                 )
                             }
 
-                            !proxyEntity.haveLink() -> {
+                            !targetProfile.haveLink() -> {
                                 popup.menu.removeItem(R.id.action_group_qr)
                                 popup.menu.removeItem(R.id.action_group_clipboard)
                             }
                         }
 
-                        if (proxyEntity.nekoBean != null) {
+                        if (targetProfile.nekoBean != null) {
                             popup.menu.removeItem(R.id.action_group_configuration)
                         }
 
-                        popup.setOnMenuItemClickListener(this@ConfigurationHolder)
+                        popup.setOnMenuItemClickListener { menuItem ->
+                            handleShareMenuItemClick(menuItem, targetProfile)
+                        }
                         popup.show()
                     }
 
@@ -3588,7 +3658,7 @@ class ConfigurationFragment @JvmOverloads constructor(
 
                             shareLayout.setOnClickListener {
                                 if (isAdded && entity.id == boundEntityId) {
-                                    showShare(it)
+                                    showShare(it, proxyEntity)
                                 }
                             }
                         }
@@ -3599,10 +3669,10 @@ class ConfigurationFragment @JvmOverloads constructor(
 
             /** Resolve only via the saved group DNS; never reuse card IPs or call an attribution API. */
             private fun <T> exportWithResolvedIp(
+                profile: ProxyEntity,
                 render: (ProxyEntity, String?) -> T,
                 publish: (T) -> Unit,
             ) {
-                val profile = entity
                 viewLifecycleOwner.lifecycleScope.launch {
                     try {
                         val (result, unresolved) = withContext(Dispatchers.IO) {
@@ -3653,33 +3723,38 @@ class ConfigurationFragment @JvmOverloads constructor(
             }
 
             override fun onMenuItemClick(item: MenuItem): Boolean {
+                return handleShareMenuItemClick(item, entity)
+            }
+
+            private fun handleShareMenuItemClick(item: MenuItem, targetProfile: ProxyEntity): Boolean {
+                val targetProfileId = targetProfile.id
                 try {
                     when (item.itemId) {
                         R.id.action_standard_qr, R.id.action_universal_qr -> {
                             val name = AddressRedactor.beanTitle(
-                                entity.requireBean(),
+                                targetProfile.requireBean(),
                                 DataStore.hideNodeAddress,
                             )
                             val universal = item.itemId == R.id.action_universal_qr
-                            exportWithResolvedIp({ profile, ip -> profile.exportLink(universal, ip) }) {
+                            exportWithResolvedIp(targetProfile, { profile, ip -> profile.exportLink(universal, ip) }) {
                                 showCode(it, name)
                             }
                         }
                         R.id.action_standard_clipboard, R.id.action_universal_clipboard -> {
                             val universal = item.itemId == R.id.action_universal_clipboard
-                            exportWithResolvedIp({ profile, ip -> profile.exportLink(universal, ip) }, ::export)
+                            exportWithResolvedIp(targetProfile, { profile, ip -> profile.exportLink(universal, ip) }, ::export)
                         }
-                        R.id.action_config_export_clipboard -> exportWithResolvedIp(ProxyEntity::exportConfig) { config ->
+                        R.id.action_config_export_clipboard -> exportWithResolvedIp(targetProfile, ProxyEntity::exportConfig) { config ->
                             confirmConfigExportIfPrivateDns(config.first) {
                                 export(config.first)
                             }
                         }
-                        R.id.action_config_export_file -> exportWithResolvedIp(ProxyEntity::exportConfig) { config ->
+                        R.id.action_config_export_file -> exportWithResolvedIp(targetProfile, ProxyEntity::exportConfig) { config ->
                             confirmConfigExportIfPrivateDns(config.first) {
-                                DataStore.serverConfig = config.first
-                                (parentFragment as? ConfigurationFragment)?.let { parent ->
-                                    startFilesForResult(parent.exportConfig, config.second)
-                                }
+                                (parentFragment as? ConfigurationFragment)?.launchExportProfileConfig(
+                                    profileId = targetProfileId,
+                                    fileName = config.second,
+                                )
                             }
                         }
                     }
@@ -3694,29 +3769,41 @@ class ConfigurationFragment @JvmOverloads constructor(
 
     }
 
+    internal fun launchExportProfileConfig(profileId: Long, fileName: String) {
+        pendingExportProfileId = profileId
+        startFilesForResult(exportConfig, fileName)
+    }
+
     private val exportConfig =
         registerForActivityResult(ActivityResultContracts.CreateDocument()) { data ->
-            if (data != null) {
-                val resolver = context?.contentResolver ?: return@registerForActivityResult
-                runOnDefaultDispatcher {
-                    try {
-                        val stream = resolver.openOutputStream(data)
-                            ?: throw java.io.IOException("Failed to open output stream")
-                        stream.bufferedWriter().use {
-                            it.write(DataStore.serverConfig)
-                        }
-                        onMainDispatcher {
-                            if (!isAdded) return@onMainDispatcher
-                            snackbar(getString(R.string.action_export_msg)).show()
-                        }
-                    } catch (e: Exception) {
-                        Logs.w(e)
-                        onMainDispatcher {
-                            if (!isAdded) return@onMainDispatcher
-                            snackbar(Protocols.sanitizeErrorMessage(e.readableMessage)).show()
-                        }
+            val profileId = pendingExportProfileId
+            pendingExportProfileId = null
+            if (data == null || profileId == null || profileId <= 0L) return@registerForActivityResult
+            val resolver = context?.contentResolver ?: return@registerForActivityResult
+            runOnDefaultDispatcher {
+                try {
+                    val profile = SagerDatabase.proxyDao.getById(profileId)
+                        ?: throw IllegalStateException("The selected profile no longer exists")
+                    val groupDns = SagerDatabase.groupDao.getById(profile.groupId)
+                        ?.effectiveNodeDnsList().orEmpty()
+                    val snapshot = io.nekohasekai.sagernet.ipinfo.NodeShareExport(groupDns)
+                    val (configText, _) = profile.exportConfig(snapshot.entryAddress(profile))
+                    check(configText.isNotBlank()) { "Exported configuration is empty" }
+                    val stream = resolver.openOutputStream(data)
+                        ?: throw java.io.IOException("Failed to open output stream")
+                    stream.bufferedWriter(Charsets.UTF_8).use {
+                        it.write(configText)
                     }
-
+                    onMainDispatcher {
+                        if (!isAdded) return@onMainDispatcher
+                        snackbar(getString(R.string.action_export_msg)).show()
+                    }
+                } catch (e: Exception) {
+                    Logs.w(e)
+                    onMainDispatcher {
+                        if (!isAdded) return@onMainDispatcher
+                        snackbar(Protocols.sanitizeErrorMessage(e.readableMessage)).show()
+                    }
                 }
             }
         }
@@ -3761,8 +3848,8 @@ class ConfigurationFragment @JvmOverloads constructor(
             GroupManager.postReload(group.id)
         } else if (appliedOutcomes.isNotEmpty()) {
             onMainDispatcher {
-                if (!isAdded || !::adapter.isInitialized) return@onMainDispatcher
-                adapter.groupFragments.values.forEach { fragment ->
+                if (!isAdded) return@onMainDispatcher
+                activeGroupFragments().forEach { fragment ->
                     val listAdapter = fragment.adapter ?: return@forEach
                     for ((profileId, statusVal, pingAndError) in appliedOutcomes) {
                         val item = listAdapter.configurationList[profileId] ?: continue
@@ -3777,6 +3864,29 @@ class ConfigurationFragment @JvmOverloads constructor(
         }
     }
 
+}
+
+internal fun <T> selectDuplicateProfilesToDelete(
+    profiles: List<T>,
+    keyOf: (T) -> Any,
+    idOf: (T) -> Long,
+    protectedIds: Set<Long>,
+): List<T> {
+    val keptByKey = LinkedHashMap<Any, T>()
+    val toDelete = ArrayList<T>()
+    for (profile in profiles) {
+        val key = keyOf(profile)
+        val existing = keptByKey[key]
+        if (existing == null) {
+            keptByKey[key] = profile
+        } else if (idOf(profile) in protectedIds && idOf(existing) !in protectedIds) {
+            keptByKey[key] = profile
+            toDelete.add(existing)
+        } else if (idOf(profile) !in protectedIds) {
+            toDelete.add(profile)
+        }
+    }
+    return toDelete
 }
 
 internal fun isProtectedActiveProfile(

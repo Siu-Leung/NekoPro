@@ -91,24 +91,34 @@ func (r *Resolver) LookupIP(ctx context.Context, host string) (ips []netip.Addr,
 	}()
 
 	ips, err = r.lookupIP(ctx, host, D.TypeA)
-	var waitIPv6 *time.Timer
-	if r != nil && r.ipv6Timeout > 0 {
-		waitIPv6 = time.NewTimer(r.ipv6Timeout)
-	} else {
-		waitIPv6 = time.NewTimer(100 * time.Millisecond)
-	}
-	defer waitIPv6.Stop()
-	select {
-	case ipv6s, open := <-ch:
-		if !open && err != nil {
-			return nil, resolver.ErrIPNotFound
+	if len(ips) > 0 {
+		var waitIPv6 *time.Timer
+		if r != nil && r.ipv6Timeout > 0 {
+			waitIPv6 = time.NewTimer(r.ipv6Timeout)
+		} else {
+			waitIPv6 = time.NewTimer(100 * time.Millisecond)
 		}
-		ips = append(ips, ipv6s...)
-	case <-waitIPv6.C:
-		// wait ipv6 result
+		defer waitIPv6.Stop()
+		select {
+		case ipv6s, open := <-ch:
+			if open {
+				ips = append(ips, ipv6s...)
+			}
+		case <-waitIPv6.C:
+			// wait ipv6 result
+		}
+		return ips, nil
 	}
 
-	return ips, nil
+	select {
+	case ipv6s, open := <-ch:
+		if !open || len(ipv6s) == 0 {
+			return nil, resolver.ErrIPNotFound
+		}
+		return ipv6s, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // LookupIPv4 request with TypeA
@@ -159,7 +169,7 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 	}
 	continueFetch := false
 	defer func() {
-		if continueFetch || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		if (continueFetch || errors.Is(err, context.DeadlineExceeded)) && !errors.Is(ctx.Err(), context.Canceled) && !errors.Is(err, context.Canceled) {
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
 				defer cancel()
@@ -701,6 +711,7 @@ func defaultParseNameServer(servers []string) ([]NameServer, error) {
 		}
 
 		var addr, dnsNetType string
+		preferH3 := false
 		switch u.Scheme {
 		case "udp":
 			addr, err = defaultHostWithPort(u.Host, "53")
@@ -719,7 +730,28 @@ func defaultParseNameServer(servers []string) ([]NameServer, error) {
 			addr, err = defaultHostWithPort(u.Host, defPort)
 			dnsNetType = "https"
 			if err == nil {
-				clearURL := url.URL{Scheme: u.Scheme, Host: addr, Path: u.Path, RawPath: u.RawPath, RawQuery: u.RawQuery, User: u.User}
+				path := u.Path
+				rawPath := u.RawPath
+				if path == "" {
+					path = "/dns-query"
+					rawPath = ""
+				}
+				clearURL := url.URL{Scheme: u.Scheme, Host: addr, Path: path, RawPath: rawPath, RawQuery: u.RawQuery, User: u.User}
+				addr = clearURL.String()
+			}
+		case "h3":
+			addr, err = defaultHostWithPort(u.Host, "443")
+			dnsNetType = "https"
+			preferH3 = true
+			params["h3"] = "true"
+			if err == nil {
+				path := u.Path
+				rawPath := u.RawPath
+				if path == "" {
+					path = "/dns-query"
+					rawPath = ""
+				}
+				clearURL := url.URL{Scheme: "https", Host: addr, Path: path, RawPath: rawPath, RawQuery: u.RawQuery, User: u.User}
 				addr = clearURL.String()
 			}
 		case "quic":
@@ -739,6 +771,7 @@ func defaultParseNameServer(servers []string) ([]NameServer, error) {
 			Addr:      addr,
 			ProxyName: proxyName,
 			Params:    params,
+			PreferH3:  preferH3,
 		}
 		duplicate := false
 		for _, existing := range nameservers {

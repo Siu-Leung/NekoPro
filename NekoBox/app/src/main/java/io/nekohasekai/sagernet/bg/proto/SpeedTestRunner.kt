@@ -14,6 +14,7 @@ import libcore.Libcore
 import libcore.SpeedTestResult
 import libcore.SpeedTestSession
 import moe.matsuri.nb4a.net.LocalResolverImpl
+import java.io.IOException
 import kotlin.coroutines.coroutineContext
 
 data class SpeedTestSnapshot(
@@ -123,6 +124,9 @@ class AndroidSpeedTestSession(
     @Volatile
     private var isCancelled = false
 
+    @Volatile
+    private var pluginError: IOException? = null
+
     override fun buildConfig() {
         config = buildConfig(profile, true)
     }
@@ -133,12 +137,16 @@ class AndroidSpeedTestSession(
         if (isCancelled) throw CancellationException("SpeedTest cancelled before init")
         processes = GuardedProcessPool { error ->
             Logs.w("SpeedTest plugin failed for ${profile.displayName()}: ${error.readableMessage}")
-            cancel()
+            pluginError = error
+            val activeSession = synchronized(sessionLock) { nativeSession }
+            activeSession?.cancel()
         }
         init()
+        pluginError?.let { throw it }
         if (isCancelled) throw CancellationException("SpeedTest cancelled before plugin launch")
         launchExternal()
         if (processes.processCount > 0) delay(500)
+        pluginError?.let { throw it }
         if (isCancelled) throw CancellationException("SpeedTest cancelled before native session")
         if (BuildConfig.DEBUG) Logs.d("SpeedTestSession starting for ${profile.displayName()}")
 
@@ -155,7 +163,7 @@ class AndroidSpeedTestSession(
         )
         // Atomically bind nativeSession only if cancel() has not already fired.
         val shouldAbort = synchronized(sessionLock) {
-            if (isCancelled) {
+            if (isCancelled || pluginError != null) {
                 true
             } else {
                 nativeSession = session
@@ -164,20 +172,24 @@ class AndroidSpeedTestSession(
         }
         if (shouldAbort) {
             runCatching { session.close() }.onFailure { Logs.w(it) }
+            pluginError?.let { throw it }
             throw CancellationException("SpeedTest cancelled during native session creation")
         }
         try {
             session.start()
             while (true) {
                 coroutineContext.ensureActive()
+                pluginError?.let { throw it }
                 if (isCancelled) throw CancellationException("SpeedTest cancelled during sampling")
                 val snapshot = session.result.toSnapshot()
+                pluginError?.let { throw it }
                 onSample(snapshot)
                 if (snapshot.done) return snapshot
                 delay(SAMPLE_INTERVAL_MS)
             }
         } catch (e: CancellationException) {
             session.cancel()
+            pluginError?.let { if (!isCancelled) throw it }
             throw e
         }
     }

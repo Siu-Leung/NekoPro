@@ -239,12 +239,10 @@ class VpnService : BaseVpnService(),
     override fun onRevoke() = stopRunner()
 
     override fun onDestroy() {
-        data.notification?.destroy()
-        data.notification = null
-        libcore.Libcore.stopProtectServer()
-        DataStore.vpnService = null
-        data.close()
-        data.binder.close()
+        onDestroyCleanup()
+        if (DataStore.vpnService === this) {
+            DataStore.vpnService = null
+        }
         super.onDestroy()
     }
 }

@@ -222,7 +222,7 @@ func (b *BoxInstance) FetchHttpsJson(targetUrl string, userAgent string, maxByte
 func (b *BoxInstance) LookupDomainWithTag(domain string, transportTag string, timeoutMs int32) (resolved string, err error) {
 	defer device.DeferPanicToError("box.LookupDomainWithTag", func(panicErr error) { err = panicErr })
 
-	if b == nil || b.dnsRouter == nil || b.dnsTransportManager == nil {
+	if b == nil {
 		return "", errors.New("box DNS router is not initialized")
 	}
 	cleanDomain := strings.TrimSuffix(strings.TrimSpace(domain), ".")
@@ -234,6 +234,16 @@ func (b *BoxInstance) LookupDomainWithTag(domain string, transportTag string, ti
 			return literal.Unmap().String(), nil
 		}
 		return "", errors.New("unusable literal address")
+	}
+
+	_, instCtx, release, err := b.acquireActiveBox()
+	if err != nil {
+		return "", err
+	}
+	defer release()
+
+	if b.dnsRouter == nil || b.dnsTransportManager == nil {
+		return "", errors.New("box DNS router is not initialized")
 	}
 
 	var transport adapter.DNSTransport
@@ -248,7 +258,11 @@ func (b *BoxInstance) LookupDomainWithTag(domain string, transportTag string, ti
 	}
 
 	timeout := normalizeProbeTimeout(timeoutMs, defaultDNSLookupTimer)
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	parentCtx := context.Background()
+	if instCtx != nil {
+		parentCtx = instCtx
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
 	addrs, err := b.dnsRouter.Lookup(ctx, cleanDomain, adapter.DNSQueryOptions{

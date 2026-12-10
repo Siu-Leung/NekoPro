@@ -70,11 +70,24 @@ func (w *boxPlatformInterfaceWrapper) AutoDetectInterfaceControl(fd int) error {
 		return nil
 	}
 	// bg process call VPNService
+	if intfBox == nil {
+		return errors.New("platform interface is nil")
+	}
 	return intfBox.AutoDetectInterfaceControl(int32(fd))
 }
 
 func isAbsentProtectSocketError(err error) bool {
 	return errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ECONNREFUSED)
+}
+
+func dupFDCloexec(fd int) (int, error) {
+	for {
+		dupFd, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 0)
+		if err == unix.EINTR {
+			continue
+		}
+		return dupFd, err
+	}
 }
 
 func (w *boxPlatformInterfaceWrapper) UsePlatformInterface() bool {
@@ -88,21 +101,24 @@ func (w *boxPlatformInterfaceWrapper) OpenInterface(options *tun.Options, platfo
 	if len(options.IncludeAndroidUser) > 0 {
 		return nil, E.New("android: unsupported android_user option")
 	}
+	if intfBox == nil {
+		return nil, errors.New("platform interface is nil")
+	}
 	a, _ := json.Marshal(options)
 	b, _ := json.Marshal(platformOptions)
 	tunFd, err := intfBox.OpenTun(string(a), string(b))
 	if err != nil {
 		return nil, fmt.Errorf("intfBox.OpenTun: %v", err)
 	}
-	dupFd, err := syscall.Dup(int(tunFd))
-	syscall.Close(int(tunFd))
+	dupFd, err := dupFDCloexec(int(tunFd))
+	_ = syscall.Close(int(tunFd))
 	if err != nil {
-		return nil, fmt.Errorf("syscall.Dup: %v", err)
+		return nil, fmt.Errorf("dup tun fd: %v", err)
 	}
-	options.FileDescriptor = int(dupFd)
+	options.FileDescriptor = dupFd
 	tunDev, err := tun.New(*options)
 	if err != nil {
-		syscall.Close(dupFd)
+		_ = syscall.Close(dupFd)
 		return nil, err
 	}
 	return tunDev, nil
@@ -144,6 +160,9 @@ func (w *boxPlatformInterfaceWrapper) RequestPermissionForWIFIState() error {
 }
 
 func (w *boxPlatformInterfaceWrapper) ReadWIFIState(ctx context.Context) adapter.WIFIState {
+	if intfBox == nil {
+		return adapter.WIFIState{}
+	}
 	state := strings.Split(intfBox.WIFIState(), ",")
 	if len(state) < 2 {
 		return adapter.WIFIState{}
@@ -174,16 +193,23 @@ func (w *boxPlatformInterfaceWrapper) FindConnectionOwner(request *adapter.FindC
 			return nil, E.New("procfs: not found")
 		}
 	} else {
+		if intfBox == nil {
+			return nil, errors.New("platform interface is nil")
+		}
 		var err error
 		uid, err = intfBox.FindConnectionOwner(request.IpProtocol, request.SourceAddress, request.SourcePort, request.DestinationAddress, request.DestinationPort)
 		if err != nil {
 			return nil, err
 		}
 	}
-	packageName, _ := intfBox.PackageNameByUid(uid)
+	var packageNames []string
+	if intfBox != nil {
+		packageName, _ := intfBox.PackageNameByUid(uid)
+		packageNames = []string{packageName}
+	}
 	return &adapter.ConnectionOwner{
 		UserId:              uid,
-		AndroidPackageNames: []string{packageName},
+		AndroidPackageNames: packageNames,
 	}, nil
 }
 

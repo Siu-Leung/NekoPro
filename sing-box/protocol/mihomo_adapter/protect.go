@@ -198,8 +198,8 @@ func InstallProtectHook(ctx context.Context) (release func()) {
 	if hookInstalled {
 		return
 	}
-	previousHook := dialer.DefaultSocketHook
-	dialer.DefaultSocketHook = func(network, address string, conn syscall.RawConn) error {
+	previousHook := dialer.GetDefaultSocketHook()
+	dialer.SetDefaultSocketHook(func(network, address string, conn syscall.RawConn) error {
 		if previousHook != nil {
 			if err := previousHook(network, address, conn); err != nil {
 				return err
@@ -209,7 +209,7 @@ func InstallProtectHook(ctx context.Context) (release func()) {
 			return h.fn(network, address, conn)
 		}
 		return nil
-	}
+	})
 	hookInstalled = true
 	return
 }
@@ -334,9 +334,15 @@ func NewOutboundResolver(ctx context.Context, dialOptions option.DialerOptions, 
 		if dnsRouter == nil || transports == nil {
 			return nil, errors.New("missing DNS router or transport manager for domain_resolver: " + dialOptions.DomainResolver.Server)
 		}
+		if tr, ok := transports.Transport(dialOptions.DomainResolver.Server); ok && tr.Type() == boxConstant.DNSTypeFakeIP {
+			return nil, errors.New("fakeip DNS transport cannot be used as outbound domain_resolver: " + dialOptions.DomainResolver.Server)
+		}
 		queryOptions, err := boxDialer.NewDNSQueryOptions(ctx, dialOptions.DomainResolver, false)
 		if err != nil {
 			return nil, err
+		}
+		if queryOptions.Transport != nil && queryOptions.Transport.Type() == boxConstant.DNSTypeFakeIP {
+			return nil, errors.New("fakeip DNS transport cannot be used as outbound domain_resolver: " + dialOptions.DomainResolver.Server)
 		}
 		queryOptions.Strategy = strategy
 		queryOptions.LookupStrategy = strategy
@@ -349,10 +355,14 @@ func NewOutboundResolver(ctx context.Context, dialOptions option.DialerOptions, 
 	}
 	if resolveDialer, ok := outboundDialer.(boxDialer.ResolveDialer); ok {
 		if dnsRouter := service.FromContext[adapter.DNSRouter](ctx); dnsRouter != nil {
+			queryOptions := resolveDialer.QueryOptions()
+			if queryOptions.Transport != nil && queryOptions.Transport.Type() == boxConstant.DNSTypeFakeIP {
+				return nil, errors.New("fakeip DNS transport cannot be used as outbound domain_resolver")
+			}
 			return &outboundSingBoxResolver{
 				router:       dnsRouter,
 				transports:   service.FromContext[adapter.DNSTransportManager](ctx),
-				queryOptions: resolveDialer.QueryOptions(),
+				queryOptions: queryOptions,
 			}, nil
 		}
 	}
@@ -375,24 +385,27 @@ func NewOutboundResolver(ctx context.Context, dialOptions option.DialerOptions, 
 		if err != nil {
 			return nil, err
 		}
+		if queryOptions.Transport != nil && queryOptions.Transport.Type() == boxConstant.DNSTypeFakeIP {
+			return nil, errors.New("fakeip DNS transport cannot be used as outbound domain_resolver")
+		}
 	} else {
 		var fallbackResolver option.DomainResolveOptions
 		if dialOptions.DomainResolver != nil {
 			fallbackResolver = *dialOptions.DomainResolver
 		}
-		if _, ok := transports.Transport("dns-direct"); ok {
+		if tr, ok := transports.Transport("dns-direct"); ok && tr.Type() != boxConstant.DNSTypeFakeIP {
 			fallbackResolver.Server = "dns-direct"
 			queryOptions, err = boxDialer.NewDNSQueryOptions(ctx, &fallbackResolver, false)
 			if err != nil {
 				return nil, err
 			}
-		} else if _, ok := transports.Transport("dns-local"); ok {
+		} else if tr, ok := transports.Transport("dns-local"); ok && tr.Type() != boxConstant.DNSTypeFakeIP {
 			fallbackResolver.Server = "dns-local"
 			queryOptions, err = boxDialer.NewDNSQueryOptions(ctx, &fallbackResolver, false)
 			if err != nil {
 				return nil, err
 			}
-		} else if def := transports.Default(); def != nil {
+		} else if def := transports.Default(); def != nil && def.Type() != boxConstant.DNSTypeFakeIP {
 			queryOptions = adapter.DNSQueryOptions{Transport: def}
 		} else {
 			return nil, nil
@@ -582,10 +595,13 @@ func (r *outboundSingBoxResolver) resolveOptions(strategyOverride boxConstant.Do
 	opts := r.queryOptions
 	if r.serverTag != "" {
 		transport, loaded := r.transports.Transport(r.serverTag)
-		if !loaded {
+		if !loaded || transport.Type() == boxConstant.DNSTypeFakeIP {
 			return adapter.DNSQueryOptions{}, resolver.ErrIPNotFound
 		}
 		opts.Transport = transport
+	}
+	if opts.Transport != nil && opts.Transport.Type() == boxConstant.DNSTypeFakeIP {
+		return adapter.DNSQueryOptions{}, resolver.ErrIPNotFound
 	}
 	if strategyOverride != boxConstant.DomainStrategyAsIS {
 		opts.Strategy = strategyOverride
@@ -712,12 +728,24 @@ func (r *singBoxResolver) defaultTransport(h *dnsRouterHolder) (adapter.DNSTrans
 	}
 	for _, tag := range r.transports {
 		if tr, ok := h.transportManager.Transport(tag); ok {
+			if tr.Type() == boxConstant.DNSTypeFakeIP {
+				continue
+			}
+			if r.strict && !h.test && tr.Type() == boxConstant.DNSTypeLocal {
+				continue
+			}
 			return tr, true
 		}
 	}
 	def := h.transportManager.Default()
+	if def != nil && def.Type() == boxConstant.DNSTypeFakeIP {
+		return nil, false
+	}
 	if r.strict {
 		if def == nil {
+			return nil, false
+		}
+		if !h.test && def.Type() == boxConstant.DNSTypeLocal {
 			return nil, false
 		}
 		switch def.Tag() {

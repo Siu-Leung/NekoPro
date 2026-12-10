@@ -228,9 +228,16 @@ func (s *RemoteRuleSet) updateOnce() {
 	}
 }
 
+var (
+	remoteRuleSetFetchTimeout       = 2 * time.Minute
+	maxRemoteRuleSetSize      int64 = 64 << 20
+)
+
 func (s *RemoteRuleSet) fetch(ctx context.Context, isStart bool) error {
 	s.logger.Debug("updating rule-set ", s.tag, " from URL: ", s.url)
-	request, err := http.NewRequest("GET", s.url, nil)
+	fetchCtx, cancel := context.WithTimeout(ctx, remoteRuleSetFetchTimeout)
+	defer cancel()
+	request, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, s.url, nil)
 	if err != nil {
 		return err
 	}
@@ -240,7 +247,7 @@ func (s *RemoteRuleSet) fetch(ctx context.Context, isStart bool) error {
 	if !isStart {
 		defer s.httpClient.CloseIdleConnections()
 	}
-	response, err := s.httpClient.Do(request.WithContext(ctx))
+	response, err := s.httpClient.Do(request)
 	if err != nil {
 		return err
 	}
@@ -266,9 +273,15 @@ func (s *RemoteRuleSet) fetch(ctx context.Context, isStart bool) error {
 	default:
 		return E.New("unexpected status: ", response.Status)
 	}
-	content, err := io.ReadAll(response.Body)
+	if response.ContentLength > maxRemoteRuleSetSize {
+		return E.New("rule-set ", s.tag, " exceeds maximum size of ", maxRemoteRuleSetSize, " bytes")
+	}
+	content, err := io.ReadAll(io.LimitReader(response.Body, maxRemoteRuleSetSize+1))
 	if err != nil {
 		return err
+	}
+	if int64(len(content)) > maxRemoteRuleSetSize {
+		return E.New("rule-set ", s.tag, " exceeds maximum size of ", maxRemoteRuleSetSize, " bytes")
 	}
 	err = s.loadBytes(content)
 	if err != nil {

@@ -65,6 +65,9 @@ class TuicSettingsActivity : ProfileSettingsActivity<TuicBean>() {
             true
         }
 
+        findPreference<EditTextPreference>(Key.SERVER_USERNAME)!!.apply {
+            summaryProvider = PasswordSummaryProvider
+        }
         findPreference<EditTextPreference>(Key.SERVER_PASSWORD)!!.apply {
             summaryProvider = PasswordSummaryProvider
         }

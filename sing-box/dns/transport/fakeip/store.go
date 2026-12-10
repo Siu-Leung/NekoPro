@@ -207,13 +207,15 @@ func (s *Store) Create(domain string, isIPv6 bool) (netip.Addr, error) {
 		pool.reservedEnd = reservedEnd
 		pool.reservedCount = pool.reservedStep
 	}
-	pool.reservedCount--
-	pool.current = pool.next(pool.current)
-	err := s.storage.FakeIPStore(pool.current, domain)
+	nextAddr := pool.next(pool.current)
+	err := s.storage.FakeIPStore(nextAddr, domain)
 	if err != nil {
 		s.logger.Warn("save FakeIP cache: ", err)
+		return netip.Addr{}, E.Cause(err, "save FakeIP cache")
 	}
-	return pool.current, nil
+	pool.reservedCount--
+	pool.current = nextAddr
+	return nextAddr, nil
 }
 
 func (s *Store) Lookup(address netip.Addr) (string, bool) {

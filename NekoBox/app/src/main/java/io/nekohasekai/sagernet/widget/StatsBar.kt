@@ -20,9 +20,11 @@ import io.nekohasekai.sagernet.ui.TestFailure
 import io.nekohasekai.sagernet.ui.diagnosticProtocol
 import io.nekohasekai.sagernet.ui.showTestDiagnostics
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 private const val KIBIBYTE = 1024.0
 private const val MEBIBYTE = 1024.0 * 1024.0
@@ -66,6 +68,8 @@ class StatsBar @JvmOverloads constructor(
 
     @Volatile
     private var isSpeedTestActive = false
+    private var stateChangeJob: Job? = null
+    private val testGen = AtomicLong(0L)
 
     override fun getBehavior(): YourBehavior {
         if (!this::behavior.isInitialized) behavior = YourBehavior { allowShow }
@@ -137,9 +141,15 @@ class StatsBar @JvmOverloads constructor(
         hideOnScroll = false
         val activity = context as MainActivity
         updateStatusDotColor(state)
-        fun postWhenStarted(what: () -> Unit) = activity.lifecycleScope.launch(Dispatchers.Main) {
-            delay(100L)
-            activity.whenStarted { what() }
+        stateChangeJob?.cancel()
+        if (state != BaseService.State.Connected) {
+            testGen.incrementAndGet()
+        }
+        fun postWhenStarted(what: () -> Unit) {
+            stateChangeJob = activity.lifecycleScope.launch(Dispatchers.Main) {
+                delay(100L)
+                activity.whenStarted { what() }
+            }
         }
         if (state == BaseService.State.Connected || isSpeedTestActive) {
             postWhenStarted {
@@ -206,6 +216,8 @@ class StatsBar @JvmOverloads constructor(
         uploadBitsPerSecond: Long,
     ) {
         ensureViewsBound()
+        stateChangeJob?.cancel()
+        testGen.incrementAndGet()
         isSpeedTestActive = true
         hideOnScroll = false
         updateStatusDotColor(DataStore.serviceState)
@@ -241,6 +253,7 @@ class StatsBar @JvmOverloads constructor(
         if (isSpeedTestActive) return
         val activity = context as MainActivity
         val profileId = DataStore.selectedProxy
+        val currentTestGen = testGen.incrementAndGet()
         isEnabled = false
         setStatus(app.getText(R.string.connection_test_testing))
         runOnDefaultDispatcher {
@@ -248,6 +261,17 @@ class StatsBar @JvmOverloads constructor(
                 val elapsed = activity.urlTest()
                 onMainDispatcher {
                     isEnabled = true
+                    if (!shouldApplyConnectionTestResult(
+                            expectedGen = currentTestGen,
+                            currentGen = testGen.get(),
+                            isSpeedTestActive = isSpeedTestActive,
+                            isConnected = DataStore.serviceState.connected,
+                            testedProfileId = profileId,
+                            currentSelectedProfileId = DataStore.selectedProxy,
+                        )
+                    ) {
+                        return@onMainDispatcher
+                    }
                     setStatus(
                         app.getString(
                             if (DataStore.connectionTestURL.startsWith("https://")) {
@@ -265,6 +289,17 @@ class StatsBar @JvmOverloads constructor(
                 val protocol = runCatching { SagerDatabase.proxyDao.getById(profileId)?.diagnosticProtocol() }.getOrNull()
                 onMainDispatcher {
                     isEnabled = true
+                    if (!shouldApplyConnectionTestResult(
+                            expectedGen = currentTestGen,
+                            currentGen = testGen.get(),
+                            isSpeedTestActive = isSpeedTestActive,
+                            isConnected = DataStore.serviceState.connected,
+                            testedProfileId = profileId,
+                            currentSelectedProfileId = DataStore.selectedProxy,
+                        )
+                    ) {
+                        return@onMainDispatcher
+                    }
                     setStatus(app.getText(R.string.vpn_connected))
                     if (!activity.isFinishing && !activity.isDestroyed) {
                         activity.snackbar(app.getString(R.string.connection_test_error, app.getString(reason.label)))
@@ -279,3 +314,15 @@ class StatsBar @JvmOverloads constructor(
         }
     }
 }
+
+internal fun shouldApplyConnectionTestResult(
+    expectedGen: Long,
+    currentGen: Long,
+    isSpeedTestActive: Boolean,
+    isConnected: Boolean,
+    testedProfileId: Long,
+    currentSelectedProfileId: Long,
+): Boolean = expectedGen == currentGen &&
+    !isSpeedTestActive &&
+    isConnected &&
+    currentSelectedProfileId == testedProfileId

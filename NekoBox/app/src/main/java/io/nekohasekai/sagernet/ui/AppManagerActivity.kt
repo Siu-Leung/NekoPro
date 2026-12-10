@@ -105,12 +105,12 @@ class AppManagerActivity : ThemedActivity() {
         FastScrollRecyclerView.SectionedAdapter {
         var filteredApps = apps
 
-        suspend fun reload() {
+        suspend fun reload(proxiedSnapshot: SparseBooleanArray): List<ProxiedApp> {
             PackageCache.reload()
-            apps = cachedApps.mapNotNull { (packageName, packageInfo) ->
+            return cachedApps.mapNotNull { (packageName, packageInfo) ->
                 coroutineContext[Job]!!.ensureActive()
                 packageInfo.applicationInfo?.let { ProxiedApp(packageManager, it, packageName) }
-            }.sortedWith(compareBy({ !isProxiedApp(it) }, { it.name.toString() }))
+            }.sortedWith(compareBy({ !proxiedSnapshot[it.uid] }, { it.name.toString() }))
         }
 
         override fun onBindViewHolder(holder: AppViewHolder, position: Int) =
@@ -132,12 +132,14 @@ class AppManagerActivity : ThemedActivity() {
 
         private val filterImpl = object : Filter() {
             override fun performFiltering(constraint: CharSequence) = FilterResults().apply {
-                var filteredApps = if (constraint.isEmpty()) apps else apps.filter {
+                val snapshotApps = apps
+                val includeSysApps = sysApps
+                var filteredApps = if (constraint.isEmpty()) snapshotApps else snapshotApps.filter {
                     it.name.contains(constraint, true) || it.packageName.contains(
                         constraint, true
                     ) || it.uid.toString().contains(constraint)
                 }
-                if (!sysApps) filteredApps = filteredApps.filter { !it.sys }
+                if (!includeSysApps) filteredApps = filteredApps.filter { !it.sys }
                 count = filteredApps.size
                 values = filteredApps
             }
@@ -152,7 +154,7 @@ class AppManagerActivity : ThemedActivity() {
         override fun getFilter(): Filter = filterImpl
 
         override fun getSectionName(position: Int): String {
-            return filteredApps[position].name.firstOrNull()?.toString() ?: ""
+            return filteredApps.getOrNull(position)?.name?.firstOrNull()?.toString() ?: ""
         }
 
     }
@@ -162,6 +164,7 @@ class AppManagerActivity : ThemedActivity() {
     private lateinit var binding: LayoutAppsBinding
     private val proxiedUids = SparseBooleanArray()
     private var loader: Job? = null
+    @Volatile
     private var apps = emptyList<ProxiedApp>()
     private val appsAdapter = AppsAdapter()
 
@@ -183,7 +186,9 @@ class AppManagerActivity : ThemedActivity() {
         loader = lifecycleScope.launchWhenCreated {
             loading.crossFadeFrom(binding.list)
             val adapter = binding.list.adapter as AppsAdapter
-            withContext(Dispatchers.IO) { adapter.reload() }
+            val proxiedSnapshot = proxiedUids.clone()
+            val loadedApps = withContext(Dispatchers.IO) { adapter.reload(proxiedSnapshot) }
+            apps = loadedApps
             adapter.filter.filter(binding.search.text?.toString() ?: "")
             if (apps.isEmpty()) {
                 binding.list.visibility = View.GONE
@@ -254,6 +259,7 @@ class AppManagerActivity : ThemedActivity() {
         loadApps()
     }
 
+    @Volatile
     private var sysApps = true
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
@@ -264,19 +270,25 @@ class AppManagerActivity : ThemedActivity() {
     override fun onOptionsItemSelected(item: MenuItem): Boolean {
         when (item.itemId) {
             R.id.action_invert_selections -> {
+                val snapshotApps = apps
+                val proxiedUidsOld = proxiedUids.clone()
                 runOnDefaultDispatcher {
-                    val proxiedUidsOld = proxiedUids.clone()
-                    for (app in apps) {
-                        if (proxiedUidsOld.contains(app.uid)) {
-                            proxiedUids.delete(app.uid)
-                        } else {
-                            proxiedUids[app.uid] = true
+                    val nextUids = SparseBooleanArray()
+                    for (app in snapshotApps) {
+                        if (!proxiedUidsOld.contains(app.uid)) {
+                            nextUids[app.uid] = true
                         }
                     }
-                    DataStore.individual = apps.filter { isProxiedApp(it) }
+                    DataStore.individual = snapshotApps.filter { nextUids[it.uid] }
                         .joinToString("\n") { it.packageName }
-                    apps = apps.sortedWith(compareBy({ !isProxiedApp(it) }, { it.name.toString() }))
+                    val sortedApps = snapshotApps.sortedWith(compareBy({ !nextUids[it.uid] }, { it.name.toString() }))
                     onMainDispatcher {
+                        if (isFinishing || isDestroyed) return@onMainDispatcher
+                        proxiedUids.clear()
+                        for (i in 0 until nextUids.size()) {
+                            proxiedUids[nextUids.keyAt(i)] = nextUids.valueAt(i)
+                        }
+                        apps = sortedApps
                         appsAdapter.filter.filter(binding.search.text?.toString() ?: "")
                     }
                 }
@@ -285,14 +297,18 @@ class AppManagerActivity : ThemedActivity() {
             }
 
             R.id.action_clear_selections -> {
+                val snapshotApps = apps
                 runOnDefaultDispatcher {
-                    proxiedUids.clear()
                     DataStore.individual = ""
-                    apps = apps.sortedWith(compareBy({ !isProxiedApp(it) }, { it.name.toString() }))
+                    val sortedApps = snapshotApps.sortedBy { it.name.toString() }
                     onMainDispatcher {
+                        if (isFinishing || isDestroyed) return@onMainDispatcher
+                        proxiedUids.clear()
+                        apps = sortedApps
                         appsAdapter.filter.filter(binding.search.text?.toString() ?: "")
                     }
                 }
+                return true
             }
 
             R.id.action_export_clipboard -> {

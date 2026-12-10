@@ -1,6 +1,5 @@
 package io.nekohasekai.sagernet.fmt.v2ray
 
-import android.text.TextUtils
 import com.google.gson.Gson
 import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.fmt.http.HttpBean
@@ -8,6 +7,7 @@ import io.nekohasekai.sagernet.fmt.trojan.TrojanBean
 import io.nekohasekai.sagernet.ktx.*
 import moe.matsuri.nb4a.SingBoxOptions.*
 import moe.matsuri.nb4a.utils.NGUtil
+import moe.matsuri.nb4a.utils.Util
 import moe.matsuri.nb4a.utils.listByLineOrComma
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -32,7 +32,7 @@ data class VmessQRCode(
 )
 
 fun StandardV2RayBean.isTLS(): Boolean {
-    return security == "tls"
+    return security?.trim().equals("tls", ignoreCase = true)
 }
 
 fun StandardV2RayBean.setTLS(boolean: Boolean) {
@@ -223,22 +223,27 @@ fun StandardV2RayBean.parseDuckSoft(url: HttpUrl) {
     if (type == "h2" || url.queryParameter("headerType") == "http") type = "http"
     if (type == "splithttp") type = "xhttp"
 
-    security = url.queryParameter("security")
-    if (security.isNullOrBlank()) {
-        security = if (this is TrojanBean) "tls" else "none"
+    val rawSecurity = url.queryParameter("security")?.trim()?.lowercase()
+    security = when {
+        rawSecurity.isNullOrBlank() -> if (this is TrojanBean) "tls" else "none"
+        rawSecurity == "reality" -> "tls"
+        else -> rawSecurity
     }
 
     when (security) {
-        "tls", "reality" -> {
-            security = "tls"
+        "tls" -> {
+            val hasUnsupportedCertPin = !url.queryParameter("pcs").isNullOrBlank() ||
+                !url.queryParameter("pinSHA256").isNullOrBlank()
             (url.queryParameter("allowInsecure") ?: url.queryParameter("insecure"))?.let {
-                allowInsecure = it == "1" || it.equals("true", ignoreCase = true)
+                allowInsecure = !hasUnsupportedCertPin && (it == "1" || it.equals("true", ignoreCase = true))
             }
             (url.queryParameter("sni") ?: url.queryParameter("peer") ?: url.queryParameter("servername"))?.let {
                 sni = it
             }
             url.queryParameter("host")?.let {
-                if (sni.isNullOrBlank()) sni = it
+                if (sni.isNullOrBlank()) {
+                    sni = it.listByLineOrComma().firstOrNull().orEmpty()
+                }
             }
             url.queryParameter("alpn")?.let {
                 alpn = it
@@ -408,10 +413,10 @@ fun parseV2RayN(link: String): VMessBean {
     val vmessQRCode = Gson().fromJson(result, VmessQRCode::class.java)
 
     // Although VmessQRCode fields are non null, looks like Gson may still create null fields
-    if (TextUtils.isEmpty(vmessQRCode.add)
-        || TextUtils.isEmpty(vmessQRCode.port)
-        || TextUtils.isEmpty(vmessQRCode.id)
-        || TextUtils.isEmpty(vmessQRCode.net)
+    if (vmessQRCode.add.isNullOrEmpty()
+        || vmessQRCode.port.isNullOrEmpty()
+        || vmessQRCode.id.isNullOrEmpty()
+        || vmessQRCode.net.isNullOrEmpty()
     ) {
         throw Exception("invalid VmessQRCode")
     }
@@ -434,11 +439,13 @@ fun parseV2RayN(link: String): VMessBean {
             }
         }
     }
-    when (vmessQRCode.tls) {
+    when (vmessQRCode.tls?.trim()?.lowercase()) {
         "tls", "reality" -> {
             bean.security = "tls"
             bean.sni = vmessQRCode.sni
-            if (bean.sni.isNullOrBlank()) bean.sni = bean.host
+            if (bean.sni.isNullOrBlank()) {
+                bean.sni = bean.host?.listByLineOrComma()?.firstOrNull().orEmpty()
+            }
             bean.alpn = vmessQRCode.alpn
             bean.utlsFingerprint = vmessQRCode.fp
         }
@@ -516,7 +523,7 @@ fun VMessBean.toV2rayN(): String {
         alpn = bean.alpn!!.replace("\n", ",")
         fp = bean.utlsFingerprint!!
     }.let {
-        NGUtil.encode(Gson().toJson(it))
+        Util.b64EncodeOneLine(Gson().toJson(it).toByteArray(Charsets.UTF_8))
     }
 }
 
@@ -656,12 +663,35 @@ fun buildSingBoxOutboundStreamSettings(bean: StandardV2RayBean): V2RayTransportO
                     headers["Host"] = bean.host!!
                 }
 
-                if (bean.path!!.contains("?ed=")) {
-                    path = bean.path!!.substringBefore("?ed=")
-                    max_early_data = bean.path!!.substringAfter("?ed=").toIntOrNull() ?: 2048
-                    early_data_header_name = "Sec-WebSocket-Protocol"
+                val rawPath = bean.path.orEmpty()
+                val qIdx = rawPath.indexOf('?')
+                if (qIdx >= 0) {
+                    val basePath = rawPath.substring(0, qIdx).ifBlank { "/" }
+                    val queryParts = rawPath.substring(qIdx + 1).split('&').filter { it.isNotEmpty() }
+                    val remainingParams = ArrayList<String>(queryParts.size)
+                    var parsedEd: Int? = null
+                    for (part in queryParts) {
+                        val eq = part.indexOf('=')
+                        val key = if (eq >= 0) part.substring(0, eq) else part
+                        val value = if (eq >= 0) part.substring(eq + 1) else ""
+                        val candidateEd = if (key == "ed" && parsedEd == null) {
+                            value.toIntOrNull()?.takeIf { it > 0 }
+                        } else {
+                            null
+                        }
+                        if (candidateEd != null) {
+                            parsedEd = candidateEd
+                        } else {
+                            remainingParams.add(part)
+                        }
+                    }
+                    path = if (remainingParams.isEmpty()) basePath else "$basePath?${remainingParams.joinToString("&")}"
+                    if (parsedEd != null) {
+                        max_early_data = parsedEd
+                        early_data_header_name = "Sec-WebSocket-Protocol"
+                    }
                 } else {
-                    path = bean.path!!.takeIf { it.isNotBlank() } ?: "/"
+                    path = rawPath.takeIf { it.isNotBlank() } ?: "/"
                 }
 
                 if (bean.wsMaxEarlyData!! > 0) {
@@ -730,10 +760,11 @@ fun buildSingBoxOutboundTLS(
     bean: StandardV2RayBean,
     globalAllowInsecure: Boolean = DataStore.globalAllowInsecure,
 ): OutboundTLSOptions? {
-    if (bean.security != "tls") return null
+    if (!bean.isTLS()) return null
     return OutboundTLSOptions().apply {
         enabled = true
-        insecure = bean.allowInsecure!! || globalAllowInsecure
+        val droppedCertPin = isCertSha256Fingerprint(bean.utlsFingerprint) && bean.certificates.isNullOrBlank()
+        insecure = (!droppedCertPin && bean.allowInsecure == true) || globalAllowInsecure
         if (bean.sni!!.isNotBlank()) server_name = bean.sni!!
         alpn = resolveSingBoxAlpn(bean)
         if (bean.certificates!!.isNotBlank()) certificate = bean.certificates!!
@@ -807,7 +838,7 @@ fun buildSingBoxOutboundStandardV2RayBean(
                             1 -> packet_encoding = "packetaddr"
                             2 -> packet_encoding = "xudp"
                         }
-                        tls = bean.security == "tls"
+                        tls = bean.isTLS()
                         server_name = bean.sni
                         val rawFp = bean.utlsFingerprint?.trim().orEmpty()
                         if (!bean.realityPubKey.isNullOrBlank()) {
@@ -872,6 +903,9 @@ fun buildSingBoxOutboundStandardV2RayBean(
                     transport = buildSingBoxOutboundStreamSettings(bean)
                 }
             }
+            if (bean.type.equals("xhttp", ignoreCase = true) || bean.type.equals("splithttp", ignoreCase = true)) {
+                throw IllegalArgumentException("xhttp transport is only supported for VLESS")
+            }
             return Outbound_VMessOptions().apply {
                 type = "vmess"
                 server = bean.serverAddress
@@ -890,6 +924,9 @@ fun buildSingBoxOutboundStandardV2RayBean(
         }
 
         is TrojanBean -> {
+            if (bean.type.equals("xhttp", ignoreCase = true) || bean.type.equals("splithttp", ignoreCase = true)) {
+                throw IllegalArgumentException("xhttp transport is only supported for VLESS")
+            }
             return Outbound_TrojanOptions().apply {
                 type = "trojan"
                 server = bean.serverAddress

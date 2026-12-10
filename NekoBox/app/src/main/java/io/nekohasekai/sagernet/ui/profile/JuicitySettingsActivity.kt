@@ -47,6 +47,9 @@ class JuicitySettingsActivity : ProfileSettingsActivity<JuicityBean>() {
         findPreference<EditTextPreference>(Key.SERVER_PORT)!!.apply {
             setOnBindEditTextListener(EditTextPreferenceModifiers.Port)
         }
+        findPreference<EditTextPreference>(Key.SERVER_USER_ID)!!.apply {
+            summaryProvider = PasswordSummaryProvider
+        }
         findPreference<EditTextPreference>(Key.SERVER_PASSWORD)!!.apply {
             summaryProvider = PasswordSummaryProvider
         }

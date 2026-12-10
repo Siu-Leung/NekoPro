@@ -1,12 +1,16 @@
 package io.nekohasekai.sagernet.bg
 
 import android.graphics.drawable.Icon
+import android.os.RemoteException
 import android.service.quicksettings.Tile
 import androidx.annotation.RequiresApi
 import io.nekohasekai.sagernet.R
 import io.nekohasekai.sagernet.SagerNet
 import io.nekohasekai.sagernet.aidl.ISagerNetService
 import io.nekohasekai.sagernet.database.SagerDatabase
+import io.nekohasekai.sagernet.ktx.Logs
+import io.nekohasekai.sagernet.ktx.runOnIoDispatcher
+import io.nekohasekai.sagernet.ktx.runOnMainDispatcher
 import android.service.quicksettings.TileService as BaseTileService
 
 @RequiresApi(24)
@@ -23,7 +27,20 @@ class TileService : BaseTileService(), SagerConnection.Callback {
         updateTile(state, profileName)
 
     override fun onServiceConnected(service: ISagerNetService) {
-        updateTile(BaseService.State.values()[service.state], service.profileName)
+        val stateOrdinal = try {
+            service.state
+        } catch (e: RemoteException) {
+            Logs.w(e)
+            return
+        }
+        val profileTitle = try {
+            service.profileName
+        } catch (e: RemoteException) {
+            Logs.w(e)
+            null
+        }
+        val state = BaseService.State.values().getOrNull(stateOrdinal) ?: BaseService.State.Idle
+        updateTile(state, profileTitle)
         if (tapPending) {
             tapPending = false
             onClick()
@@ -31,12 +48,16 @@ class TileService : BaseTileService(), SagerConnection.Callback {
     }
 
     override fun cbSelectorUpdate(id: Long) {
-        val profile = SagerDatabase.proxyDao.getById(id) ?: return
-        val title = io.nekohasekai.sagernet.ipinfo.AddressRedactor.beanTitle(
-            profile.requireBean(),
-            io.nekohasekai.sagernet.database.DataStore.hideNodeAddress,
-        )
-        updateTile(BaseService.State.Connected, title)
+        runOnIoDispatcher {
+            val profile = SagerDatabase.proxyDao.getById(id) ?: return@runOnIoDispatcher
+            val title = io.nekohasekai.sagernet.ipinfo.AddressRedactor.beanTitle(
+                profile.requireBean(),
+                io.nekohasekai.sagernet.database.DataStore.hideNodeAddress,
+            )
+            runOnMainDispatcher {
+                updateTile(BaseService.State.Connected, title)
+            }
+        }
     }
 
     override fun onStartListening() {
@@ -91,12 +112,21 @@ class TileService : BaseTileService(), SagerConnection.Callback {
 
     private fun toggle() {
         val service = connection.service
-        if (service == null) tapPending =
-            true else BaseService.State.values()[service.state].let { state ->
-            when {
-                state.canStop -> SagerNet.stopService()
-                state == BaseService.State.Stopped -> SagerNet.startService()
-            }
+        if (service == null) {
+            tapPending = true
+            return
+        }
+        val stateOrdinal = try {
+            service.state
+        } catch (e: RemoteException) {
+            Logs.w(e)
+            tapPending = true
+            return
+        }
+        val state = BaseService.State.values().getOrNull(stateOrdinal) ?: return
+        when {
+            state.canStop -> SagerNet.stopService()
+            state == BaseService.State.Stopped -> SagerNet.startService()
         }
     }
 }

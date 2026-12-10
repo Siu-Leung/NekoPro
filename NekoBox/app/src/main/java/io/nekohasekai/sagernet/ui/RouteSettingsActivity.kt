@@ -38,8 +38,10 @@ import io.nekohasekai.sagernet.utils.PackageCache
 import io.nekohasekai.sagernet.widget.AppListPreference
 import io.nekohasekai.sagernet.widget.ListListener
 import io.nekohasekai.sagernet.widget.OutboundPreference
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.parcelize.Parcelize
 import moe.matsuri.nb4a.ui.EditConfigPreference
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Suppress("UNCHECKED_CAST")
 class RouteSettingsActivity(
@@ -138,14 +140,13 @@ class RouteSettingsActivity(
         ActivityResultContracts.StartActivityForResult()
     ) { (resultCode, data) ->
         if (resultCode == Activity.RESULT_OK) runOnDefaultDispatcher {
-            val profile = ProfileManager.getProfile(
-                data!!.getLongExtra(
-                    ProfileSelectActivity.EXTRA_PROFILE_ID, 0
-                )
-            ) ?: return@runOnDefaultDispatcher
+            val profileId = data?.getLongExtra(ProfileSelectActivity.EXTRA_PROFILE_ID, 0L) ?: 0L
+            val profile = ProfileManager.getProfile(profileId) ?: return@runOnDefaultDispatcher
             DataStore.routeOutboundRule = profile.id
             onMainDispatcher {
-                outbound.value = "3"
+                if (!isFinishing && !isDestroyed && ::outbound.isInitialized) {
+                    outbound.value = "3"
+                }
             }
         }
     }
@@ -153,7 +154,9 @@ class RouteSettingsActivity(
     val selectAppList = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { (_, _) ->
-        apps.postUpdate()
+        if (::apps.isInitialized) {
+            apps.postUpdate()
+        }
     }
 
     lateinit var outbound: OutboundPreference
@@ -235,6 +238,8 @@ class RouteSettingsActivity(
     }
 
     private var editorSessionToken: String = ""
+    private val isSaving = AtomicBoolean(false)
+    private val initDone = CompletableDeferred<Unit>()
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
@@ -266,28 +271,32 @@ class RouteSettingsActivity(
             editorSessionToken = java.util.UUID.randomUUID().toString()
             DataStore.editingId = editingId
             runOnDefaultDispatcher {
-                if (editingId == 0L) {
-                    val draft = ConnectionRuleDraft.fromTarget(
-                        intent.getStringExtra(EXTRA_TARGET_HOST),
-                        intent.getStringExtra(EXTRA_TARGET_IP),
-                        intent.getIntExtra(EXTRA_TARGET_PORT, 0),
-                    )
-                    if (draft == null) {
-                        init(intent.getStringExtra(EXTRA_PACKAGE_NAME))
-                    } else {
-                        draft.toRuleEntity().init()
-                    }
-                } else {
-                    val ruleEntity = SagerDatabase.rulesDao.getById(editingId)
-                    if (ruleEntity == null) {
-                        onMainDispatcher {
-                            finish()
+                try {
+                    if (editingId == 0L) {
+                        val draft = ConnectionRuleDraft.fromTarget(
+                            intent.getStringExtra(EXTRA_TARGET_HOST),
+                            intent.getStringExtra(EXTRA_TARGET_IP),
+                            intent.getIntExtra(EXTRA_TARGET_PORT, 0),
+                        )
+                        if (draft == null) {
+                            init(intent.getStringExtra(EXTRA_PACKAGE_NAME))
+                        } else {
+                            draft.toRuleEntity().init()
                         }
-                        return@runOnDefaultDispatcher
+                    } else {
+                        val ruleEntity = SagerDatabase.rulesDao.getById(editingId)
+                        if (ruleEntity == null) {
+                            onMainDispatcher {
+                                finish()
+                            }
+                            return@runOnDefaultDispatcher
+                        }
+                        ruleEntity.init()
                     }
-                    ruleEntity.init()
+                    DataStore.profileCacheStore.putString(CACHE_SESSION_TOKEN_KEY, editorSessionToken)
+                } finally {
+                    initDone.complete(Unit)
                 }
-                DataStore.profileCacheStore.putString(CACHE_SESSION_TOKEN_KEY, editorSessionToken)
 
                 onMainDispatcher {
                     if (isFinishing || isDestroyed || supportFragmentManager.isStateSaved) {
@@ -306,48 +315,69 @@ class RouteSettingsActivity(
             editorSessionToken = savedToken
             DataStore.editingId = editingId
             DataStore.dirty = savedInstanceState!!.getBoolean(STATE_DIRTY, DataStore.dirty)
+            initDone.complete(Unit)
             DataStore.profileCacheStore.registerChangeListener(this)
+            if (supportFragmentManager.findFragmentById(R.id.settings) == null &&
+                !supportFragmentManager.isStateSaved
+            ) {
+                supportFragmentManager.beginTransaction()
+                    .replace(R.id.settings, MyPreferenceFragmentCompat())
+                    .commit()
+            }
         }
 
     }
 
     suspend fun saveAndExit() {
+        if (!isSaving.compareAndSet(false, true)) return
+        var finished = false
+        try {
+            initDone.await()
 
-        if (DataStore.editingId == 0L && !hasRuleContent()) {
-            onMainDispatcher {
-                if (!isFinishing && !isDestroyed) {
-                    MaterialAlertDialogBuilder(this@RouteSettingsActivity).setTitle(R.string.empty_route)
-                        .setMessage(R.string.empty_route_notice)
-                        .setPositiveButton(android.R.string.ok, null)
-                        .show()
+            if (DataStore.editingId == 0L && !hasRuleContent()) {
+                onMainDispatcher {
+                    if (!isFinishing && !isDestroyed) {
+                        MaterialAlertDialogBuilder(this@RouteSettingsActivity).setTitle(R.string.empty_route)
+                            .setMessage(R.string.empty_route_notice)
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show()
+                    }
                 }
+                return
             }
-            return
-        }
 
-        if (!needSave()) {
-            finish()
-            return
-        }
-
-        val editingId = DataStore.editingId
-        if (editingId == 0L) {
-            ProfileManager.createRule(RuleEntity().apply { serialize() })
-        } else {
-            val entity = SagerDatabase.rulesDao.getById(DataStore.editingId)
-            if (entity == null) {
+            if (!needSave()) {
+                finished = true
                 onMainDispatcher {
                     finish()
                 }
                 return
             }
-            ProfileManager.updateRule(entity.apply { serialize() })
-        }
-        onMainDispatcher {
-            setResult(RESULT_OK, Intent())
-            finish()
-        }
 
+            val editingId = DataStore.editingId
+            if (editingId == 0L) {
+                ProfileManager.createRule(RuleEntity().apply { serialize() })
+            } else {
+                val entity = SagerDatabase.rulesDao.getById(DataStore.editingId)
+                if (entity == null) {
+                    finished = true
+                    onMainDispatcher {
+                        finish()
+                    }
+                    return
+                }
+                ProfileManager.updateRule(entity.apply { serialize() })
+            }
+            finished = true
+            onMainDispatcher {
+                setResult(RESULT_OK, Intent())
+                finish()
+            }
+        } finally {
+            if (!finished) {
+                isSaving.set(false)
+            }
+        }
     }
 
     private fun childFragment(): MyPreferenceFragmentCompat? =

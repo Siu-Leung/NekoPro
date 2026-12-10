@@ -152,6 +152,17 @@ func (c *PacketUpWriter) Close() error {
 	}
 	c.cancel()
 	httputils.CloseTransport(c.transport)
+
+	c.writeMu.Lock()
+	if c.timer != nil {
+		c.timer.Stop()
+		c.timer = nil
+	}
+	if c.flushErr == nil {
+		c.flushErr = net.ErrClosed
+	}
+	c.writeCond.Broadcast()
+	c.writeMu.Unlock()
 	return nil
 }
 
@@ -278,19 +289,22 @@ func NewClient(cfg *Config, makeTransport TransportMaker, makeDownloadTransport 
 	if cfg.ReuseConfig != nil {
 		client.uploadManager, err = NewReuseManager(cfg.ReuseConfig, makeTransport)
 		if err != nil {
+			cancel()
 			return nil, err
 		}
 		client.makeTransport = client.uploadManager.GetTransport
-		if cfg.DownloadConfig != nil {
-			if makeDownloadTransport == nil {
-				return nil, fmt.Errorf("xhttp: download manager requires download transport maker")
-			}
-			client.downloadManager, err = NewReuseManager(cfg.DownloadConfig.ReuseConfig, makeDownloadTransport)
-			if err != nil {
-				return nil, err
-			}
-			client.makeDownloadTransport = client.downloadManager.GetTransport
+	}
+	if cfg.DownloadConfig != nil && cfg.DownloadConfig.ReuseConfig != nil {
+		if makeDownloadTransport == nil {
+			_ = client.Close()
+			return nil, fmt.Errorf("xhttp: download manager requires download transport maker")
 		}
+		client.downloadManager, err = NewReuseManager(cfg.DownloadConfig.ReuseConfig, makeDownloadTransport)
+		if err != nil {
+			_ = client.Close()
+			return nil, err
+		}
+		client.makeDownloadTransport = client.downloadManager.GetTransport
 	}
 	return client, nil
 }
@@ -333,9 +347,16 @@ type onlyRoundTripper struct {
 
 func (c *Client) getTransport() (uploadTransport http.RoundTripper, downloadTransport http.RoundTripper, err error) {
 	uploadTransport = c.makeTransport()
+	if uploadTransport == nil {
+		return nil, nil, net.ErrClosed
+	}
 	downloadTransport = onlyRoundTripper{uploadTransport}
 	if c.makeDownloadTransport != nil {
 		downloadTransport = c.makeDownloadTransport()
+		if downloadTransport == nil {
+			httputils.CloseTransport(uploadTransport)
+			return nil, nil, net.ErrClosed
+		}
 	}
 	return
 }
@@ -634,12 +655,14 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
 		httputils.CloseTransport(uploadTransport)
 		httputils.CloseTransport(downloadTransport)
 		reqCancel()
+		writerCancel()
 		return nil, err
 	}
 	if err = downloadCfg.FillDownloadRequest(downloadReq, sessionID); err != nil {
 		httputils.CloseTransport(uploadTransport)
 		httputils.CloseTransport(downloadTransport)
 		reqCancel()
+		writerCancel()
 		return nil, err
 	}
 	downloadReq.Host = downloadCfg.Host
@@ -665,6 +688,7 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
 		httputils.CloseTransport(uploadTransport)
 		httputils.CloseTransport(downloadTransport)
 		reqCancel()
+		writerCancel()
 		var buf [0]byte
 		_, err = wrc.Read(buf[:])
 		return nil, err

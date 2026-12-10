@@ -75,14 +75,21 @@ func (c *Client) discover(conn net.PacketConn, addr *net.UDPAddr) (_ NATType, _ 
 	if resp == nil {
 		return NATBlocked, nil, nil, fakeFullCone
 	}
+	if resp.packet == nil || resp.packet.types != typeBindingResponse {
+		return NATError, nil, errors.New("Server error: unexpected response type."), fakeFullCone
+	}
 	// identical used to check if it is open Internet or not.
 	identical := resp.identical
 	// changedAddr is used to perform second time test1 and test3.
 	changedAddr := resp.changedAddr
 	// mappedAddr is used as the return value, its IP is used for tests
 	mappedAddr := resp.mappedAddr
+	if mappedAddr == nil {
+		return NATError, nil, errors.New("Server error: no mapped address."), fakeFullCone
+	}
 	// Make sure IP and port are not changed.
-	if resp.serverAddr.IP() != addr.IP.String() ||
+	if resp.serverAddr == nil ||
+		resp.serverAddr.IP() != addr.IP.String() ||
 		resp.serverAddr.Port() != uint16(addr.Port) {
 		fakeFullCone = true
 	}
@@ -105,10 +112,15 @@ func (c *Client) discover(conn net.PacketConn, addr *net.UDPAddr) (_ NATType, _ 
 	}
 	c.logger.Debugln("Received:", resp)
 	// Make sure IP and port are changed.
-	if resp != nil &&
-		(resp.serverAddr.IP() == addr.IP.String() ||
-			resp.serverAddr.Port() == uint16(addr.Port)) {
-		fakeFullCone = true
+	if resp != nil {
+		if resp.packet == nil || resp.packet.types != typeBindingResponse {
+			return NATError, mappedAddr, errors.New("Server error: unexpected response type."), fakeFullCone
+		}
+		if resp.serverAddr == nil ||
+			resp.serverAddr.IP() == addr.IP.String() ||
+			resp.serverAddr.Port() == uint16(addr.Port) {
+			fakeFullCone = true
+		}
 	}
 	if identical {
 		if resp == nil {
@@ -126,6 +138,7 @@ func (c *Client) discover(conn net.PacketConn, addr *net.UDPAddr) (_ NATType, _ 
 	caddr, err := net.ResolveUDPAddr("udp", changedAddr.String())
 	if err != nil {
 		c.logger.Debugf("ResolveUDPAddr error: %v", err)
+		return NATError, mappedAddr, err, fakeFullCone
 	}
 	resp, err = c.test1(conn, caddr)
 	if err != nil {
@@ -137,8 +150,15 @@ func (c *Client) discover(conn net.PacketConn, addr *net.UDPAddr) (_ NATType, _ 
 		// step. So this will never happen.
 		return NATUnknown, mappedAddr, nil, fakeFullCone
 	}
+	if resp.packet == nil || resp.packet.types != typeBindingResponse {
+		return NATError, mappedAddr, errors.New("Server error: unexpected response type."), fakeFullCone
+	}
+	if resp.mappedAddr == nil {
+		return NATError, mappedAddr, errors.New("Server error: no mapped address."), fakeFullCone
+	}
 	// Make sure IP/port is not changed.
-	if resp.serverAddr.IP() != caddr.IP.String() ||
+	if resp.serverAddr == nil ||
+		resp.serverAddr.IP() != caddr.IP.String() ||
 		resp.serverAddr.Port() != uint16(caddr.Port) {
 		fakeFullCone = true
 	}
@@ -155,8 +175,12 @@ func (c *Client) discover(conn net.PacketConn, addr *net.UDPAddr) (_ NATType, _ 
 		if resp == nil {
 			return NATPortRestricted, mappedAddr, nil, fakeFullCone
 		}
+		if resp.packet == nil || resp.packet.types != typeBindingResponse {
+			return NATError, mappedAddr, errors.New("Server error: unexpected response type."), fakeFullCone
+		}
 		// Make sure IP is not changed, and port is changed.
-		if resp.serverAddr.IP() != caddr.IP.String() ||
+		if resp.serverAddr == nil ||
+			resp.serverAddr.IP() != caddr.IP.String() ||
 			resp.serverAddr.Port() == uint16(caddr.Port) {
 			fakeFullCone = true
 		}
@@ -174,6 +198,12 @@ func (c *Client) behaviorTest(conn net.PacketConn, addr *net.UDPAddr) (*NATBehav
 	resp1, err := c.test(conn, addr)
 	if err != nil {
 		return nil, err
+	}
+	if resp1 == nil || resp1.packet == nil || resp1.packet.types != typeBindingResponse {
+		return nil, errors.New("Server error: unexpected response.")
+	}
+	if resp1.mappedAddr == nil {
+		return nil, errors.New("Server error: no mapped address.")
 	}
 	// identical used to check if it is open Internet or not.
 	if resp1.identical {
@@ -193,10 +223,20 @@ func (c *Client) behaviorTest(conn net.PacketConn, addr *net.UDPAddr) (*NATBehav
 	// Perform test to see if mapping to the same IP and port when
 	// send to another IP.
 	c.logger.Debugln("Do Test2")
-	tmpAddr := &net.UDPAddr{IP: net.ParseIP(otherAddr.IP()), Port: addr.Port}
+	otherIP := net.ParseIP(otherAddr.IP())
+	if otherIP == nil {
+		return nil, errors.New("Server error: invalid other address.")
+	}
+	tmpAddr := &net.UDPAddr{IP: otherIP, Port: addr.Port}
 	resp2, err := c.test(conn, tmpAddr)
 	if err != nil {
 		return nil, err
+	}
+	if resp2 == nil || resp2.packet == nil || resp2.packet.types != typeBindingResponse {
+		return nil, errors.New("Server error: unexpected response.")
+	}
+	if resp2.mappedAddr == nil {
+		return nil, errors.New("Server error: no mapped address.")
 	}
 	if resp2.mappedAddr.IP() == resp1.mappedAddr.IP() &&
 		resp2.mappedAddr.Port() == resp1.mappedAddr.Port() {
@@ -212,6 +252,12 @@ func (c *Client) behaviorTest(conn net.PacketConn, addr *net.UDPAddr) (*NATBehav
 		resp3, err := c.test(conn, tmpAddr)
 		if err != nil {
 			return nil, err
+		}
+		if resp3 == nil || resp3.packet == nil || resp3.packet.types != typeBindingResponse {
+			return nil, errors.New("Server error: unexpected response.")
+		}
+		if resp3.mappedAddr == nil {
+			return nil, errors.New("Server error: no mapped address.")
 		}
 		if resp3.mappedAddr.IP() == resp2.mappedAddr.IP() &&
 			resp3.mappedAddr.Port() == resp2.mappedAddr.Port() {
@@ -230,6 +276,9 @@ func (c *Client) behaviorTest(conn net.PacketConn, addr *net.UDPAddr) (*NATBehav
 		return natBehavior, err
 	}
 	if resp4 != nil {
+		if resp4.packet == nil || resp4.packet.types != typeBindingResponse {
+			return natBehavior, errors.New("Server error: unexpected response.")
+		}
 		natBehavior.FilteringType = BehaviorTypeEndpoint
 	}
 
@@ -243,6 +292,9 @@ func (c *Client) behaviorTest(conn net.PacketConn, addr *net.UDPAddr) (*NATBehav
 			return natBehavior, err
 		}
 		if resp5 != nil {
+			if resp5.packet == nil || resp5.packet.types != typeBindingResponse {
+				return natBehavior, errors.New("Server error: unexpected response.")
+			}
 			natBehavior.FilteringType = BehaviorTypeAddr
 		} else {
 			natBehavior.FilteringType = BehaviorTypeAddrAndPort

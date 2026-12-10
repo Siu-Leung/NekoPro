@@ -11,7 +11,21 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 private val MASQUE_SCHEME_REGEX = Regex("^masque://", RegexOption.IGNORE_CASE)
 
 fun parseMasque(url: String): MASQUEBean {
-    val link = MASQUE_SCHEME_REGEX.replaceFirst(url.trim(), "https://").toHttpUrlOrNull()
+    val trimmed = url.trim()
+    require(MASQUE_SCHEME_REGEX.containsMatchIn(trimmed)) {
+        "invalid masque link ${url.redactLink()}"
+    }
+    val afterScheme = trimmed.substringAfter("://")
+    val queryOrFragIdx = afterScheme.indexOfAny(charArrayOf('?', '#'))
+    val authoritySection = if (queryOrFragIdx >= 0) afterScheme.substring(0, queryOrFragIdx) else afterScheme
+    val restSection = if (queryOrFragIdx >= 0) afterScheme.substring(queryOrFragIdx) else ""
+    val atIdx = authoritySection.lastIndexOf('@')
+    val safeAuthority = if (atIdx > 0) {
+        authoritySection.substring(0, atIdx).replace("/", "%2F") + authoritySection.substring(atIdx)
+    } else {
+        authoritySection
+    }
+    val link = "https://$safeAuthority$restSection".toHttpUrlOrNull()
         ?: error("invalid masque link ${url.redactLink()}")
     return MASQUEBean().apply {
         serverAddress = link.host.trim().removeSurrounding("[", "]")
@@ -22,13 +36,13 @@ fun parseMasque(url: String): MASQUEBean {
             ?: link.queryParameter("private-key")
             ?: link.queryParameter("key")
             ?: link.username.takeIf { it.isNotBlank() }
-        privateKey = priv ?: ""
+        privateKey = priv?.trim()?.replace(' ', '+') ?: ""
 
         val pub = link.queryParameter("public_key")
             ?: link.queryParameter("public-key")
             ?: link.queryParameter("pbk")
             ?: link.queryParameter("peer_public_key")
-        publicKey = pub ?: ""
+        publicKey = pub?.trim()?.replace(' ', '+') ?: ""
 
         localAddress = link.queryParameter("local_address")
             ?: link.queryParameter("ip")

@@ -3,7 +3,12 @@ package syscallw
 import "syscall"
 
 func Flock(fd int, how int) (err error) {
-	return syscall.Flock(fd, how)
+	for {
+		err = syscall.Flock(fd, how)
+		if err != syscall.EINTR {
+			return err
+		}
+	}
 }
 
 func Dup3(oldfd int, newfd int, flags int) (err error) {

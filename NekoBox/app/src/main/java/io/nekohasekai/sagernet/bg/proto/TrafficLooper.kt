@@ -21,6 +21,7 @@ internal data class SettledProfileTraffic(
     val rx: Long,
     val groupId: Long = 0L,
     val clearGeneration: Long = 0L,
+    val settlementSeq: Long = 0L,
 )
 
 internal data class TrafficTickSample(
@@ -63,12 +64,42 @@ internal class SelectorTrafficTracker(
     var clearGeneration: Long = 0L
         private set
     private val groupClearGenerations = HashMap<Long, Long>()
+    private val baseSecondaryTags = HashMap<Long, List<String>>()
+    private var nextSettlementSeq: Long = 0L
+    private val latestSettlementSeq = HashMap<Long, Long>()
+    private val persistedSettlementSeq = HashMap<Long, Long>()
 
     fun clearGenerationForGroup(groupId: Long): Long =
         groupClearGenerations[groupId] ?: 0L
 
     fun isStaleSettlement(groupId: Long, capturedGroupGeneration: Long): Boolean =
         clearGenerationForGroup(groupId) != capturedGroupGeneration
+
+    fun isStaleSettlement(
+        profileId: Long,
+        groupId: Long,
+        capturedGroupGeneration: Long,
+        settlementSeq: Long,
+    ): Boolean {
+        if (isStaleSettlement(groupId, capturedGroupGeneration)) return true
+        val latest = latestSettlementSeq[profileId] ?: 0L
+        if (settlementSeq < latest) return true
+        val persisted = persistedSettlementSeq[profileId] ?: 0L
+        return settlementSeq <= persisted
+    }
+
+    fun markSettlementPersisted(profileId: Long, settlementSeq: Long) {
+        val prev = persistedSettlementSeq[profileId] ?: 0L
+        if (settlementSeq > prev) {
+            persistedSettlementSeq[profileId] = settlementSeq
+        }
+    }
+
+    private fun allocateSettlementSeq(profileId: Long): Long {
+        val seq = ++nextSettlementSeq
+        latestSettlementSeq[profileId] = seq
+        return seq
+    }
 
     val isInitialized: Boolean
         get() = trafficUpdater != null
@@ -84,11 +115,23 @@ internal class SelectorTrafficTracker(
         itemBypass.lastUpdate = startRealtime
         idMap.clear()
         tagMap.clear()
+        baseSecondaryTags.clear()
         idMap[-1L] = itemBypass
 
         val isSelector = selectorGroupId >= 0L
         trafficMap.forEach { (tag, ents) ->
             for (ent in ents) {
+                val existing = idMap[ent.id]
+                if (existing != null) {
+                    if (tag.isNotEmpty() && tag != existing.tag && tag !in existing.secondaryTags) {
+                        val updatedSecondary = existing.secondaryTags + tag
+                        existing.secondaryTags = updatedSecondary
+                        baseSecondaryTags[ent.id] = updatedSecondary
+                    }
+                    tagMap[tag] = existing
+                    Logs.d("traffic count aggregate $tag to ${ent.id}")
+                    continue
+                }
                 val item = TrafficUpdater.TrafficLooperData(
                     tag = tag,
                     rx = ent.rx,
@@ -117,12 +160,18 @@ internal class SelectorTrafficTracker(
         val initialData = idMap[id] ?: return
         selectorNowFakeTag = initialData.tag
         selectorNowId = id
+        val extras = baseSecondaryTags[id].orEmpty()
         initialData.apply {
             tag = TAG_PROXY
-            secondaryTags = if (selectorNowFakeTag.isNotEmpty() && selectorNowFakeTag != TAG_PROXY) {
-                listOf(selectorNowFakeTag)
-            } else {
-                emptyList()
+            secondaryTags = buildList {
+                if (selectorNowFakeTag.isNotEmpty() && selectorNowFakeTag != TAG_PROXY) {
+                    add(selectorNowFakeTag)
+                }
+                for (extra in extras) {
+                    if (extra.isNotEmpty() && extra != TAG_PROXY && extra !in this) {
+                        add(extra)
+                    }
+                }
             }
             lastUpdate = clockMs()
             ignore = false
@@ -148,7 +197,7 @@ internal class SelectorTrafficTracker(
             trafficUpdater?.updateAll()
             oldData.apply {
                 tag = oldFakeTag
-                secondaryTags = emptyList()
+                secondaryTags = baseSecondaryTags[oldId].orEmpty()
                 ignore = true
                 txRate = 0L
                 rxRate = 0L
@@ -170,6 +219,7 @@ internal class SelectorTrafficTracker(
                             rx = oldData.rx,
                             groupId = entGroupId,
                             clearGeneration = clearGenerationForGroup(entGroupId),
+                            settlementSeq = allocateSettlementSeq(oldId),
                         )
                     )
                 }
@@ -178,15 +228,21 @@ internal class SelectorTrafficTracker(
 
         selectorNowFakeTag = newData.tag
         selectorNowId = id
+        val newExtras = baseSecondaryTags[id].orEmpty()
         newData.apply {
             tag = TAG_PROXY
             // WHY: In sing-box 1.14, TCP/UDP `RoutedConnection` counts against the outer Selector
             // tag (`proxy`), whereas L3 `RoutedFlow` counts against the resolved leaf outbound tag
             // (`chain[last]`). Summing both non-overlapping counters guarantees exact speed in Selector mode.
-            secondaryTags = if (selectorNowFakeTag.isNotEmpty() && selectorNowFakeTag != TAG_PROXY) {
-                listOf(selectorNowFakeTag)
-            } else {
-                emptyList()
+            secondaryTags = buildList {
+                if (selectorNowFakeTag.isNotEmpty() && selectorNowFakeTag != TAG_PROXY) {
+                    add(selectorNowFakeTag)
+                }
+                for (extra in newExtras) {
+                    if (extra.isNotEmpty() && extra != TAG_PROXY && extra !in this) {
+                        add(extra)
+                    }
+                }
             }
             lastUpdate = clockMs()
             ignore = false
@@ -200,7 +256,8 @@ internal class SelectorTrafficTracker(
         var mainRxRate = 0L
         var mainTx = 0L
         var mainRx = 0L
-        tagMap.forEach { (_, it) ->
+        idMap.forEach { (id, it) ->
+            if (id < 0L) return@forEach
             if (!it.ignore) {
                 mainTxRate += it.txRate
                 mainRxRate += it.rxRate
@@ -231,6 +288,13 @@ internal class SelectorTrafficTracker(
         return idMap.mapValues { (_, v) -> v.tx to v.rx }
     }
 
+    fun settleAllSnapshotsWithSeq(): Map<Long, Triple<Long, Long, Long>> {
+        trafficUpdater?.updateAll()
+        return idMap.entries
+            .filter { (id, _) -> id >= 0L }
+            .associate { (id, v) -> id to Triple(v.tx, v.rx, allocateSettlementSeq(id)) }
+    }
+
     fun clearGroupTraffic(groupId: Long, trafficMap: Map<String, List<ProxyEntity>>?) {
         // Drain unread read-and-reset byte deltas accumulated in sing-box StatsService
         // up to this instant BEFORE zeroing in-memory counters so pre-clear bytes are never resurrected.
@@ -250,6 +314,8 @@ internal class SelectorTrafficTracker(
                         rxRate = 0L
                         lastUpdate = clearedAt
                     }
+                    val seq = allocateSettlementSeq(ent.id)
+                    markSettlementPersisted(ent.id, seq)
                 }
             }
         }
@@ -301,7 +367,7 @@ class TrafficLooper(
         if (!DataStore.profileTrafficStatistics) return
         val (snapshots, capturedGroupGens) = synchronized(stateLock) {
             ensureInitializedLocked()
-            val settledMap = tracker.settleAllSnapshots()
+            val settledMap = tracker.settleAllSnapshotsWithSeq()
             val groupGens = HashMap<Long, Long>()
             data.proxy?.config?.trafficMap?.values?.forEach { ents ->
                 for (ent in ents) {
@@ -314,17 +380,22 @@ class TrafficLooper(
         }
         val traffic = mutableMapOf<Long, TrafficData>()
         persistMutex.withLock {
+            val handledIds = HashSet<Long>()
             data.proxy?.config?.trafficMap?.forEach { (_, ents) ->
                 for (ent in ents) {
-                    val (txVal, rxVal) = snapshots[ent.id] ?: continue
+                    if (!handledIds.add(ent.id)) continue
+                    val (txVal, rxVal, seq) = snapshots[ent.id] ?: continue
                     val capturedGen = capturedGroupGens[ent.groupId] ?: 0L
                     val isStale = synchronized(stateLock) {
-                        tracker.isStaleSettlement(ent.groupId, capturedGen)
+                        tracker.isStaleSettlement(ent.id, ent.groupId, capturedGen, seq)
                     }
                     if (isStale) continue
                     ent.rx = rxVal
                     ent.tx = txVal
                     ProfileManager.updateTraffic(ent.id, txVal, rxVal)
+                    synchronized(stateLock) {
+                        tracker.markSettlementPersisted(ent.id, seq)
+                    }
                     traffic[ent.id] = TrafficData(
                         id = ent.id,
                         rx = rxVal,
@@ -363,10 +434,18 @@ class TrafficLooper(
                 persistMutex.withLock {
                     for (settled in settledRecords) {
                         val isStale = synchronized(stateLock) {
-                            tracker.isStaleSettlement(settled.groupId, settled.clearGeneration)
+                            tracker.isStaleSettlement(
+                                profileId = settled.profileId,
+                                groupId = settled.groupId,
+                                capturedGroupGeneration = settled.clearGeneration,
+                                settlementSeq = settled.settlementSeq,
+                            )
                         }
                         if (!isStale) {
                             ProfileManager.updateTraffic(settled.profileId, settled.tx, settled.rx)
+                            synchronized(stateLock) {
+                                tracker.markSettlementPersisted(settled.profileId, settled.settlementSeq)
+                            }
                         }
                     }
                 }

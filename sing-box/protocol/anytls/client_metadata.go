@@ -2,6 +2,7 @@ package anytls
 
 import (
 	"encoding/binary"
+	"math"
 	"net"
 	"reflect"
 	"strings"
@@ -20,25 +21,25 @@ const (
 )
 
 var (
-	clientSessionField, _   = reflect.TypeFor[anytls.Client]().FieldByName("sessionClient")
-	streamSessionField, _   = reflect.TypeFor[session.Stream]().FieldByName("sess")
-	sessionConnLockField, _ = reflect.TypeFor[session.Session]().FieldByName("connLock")
-	sessionBufferField, _   = reflect.TypeFor[session.Session]().FieldByName("buffer")
+	clientSessionField, clientSessionFound     = reflect.TypeFor[anytls.Client]().FieldByName("sessionClient")
+	streamSessionField, streamSessionFound     = reflect.TypeFor[session.Stream]().FieldByName("sess")
+	sessionConnLockField, sessionConnLockFound = reflect.TypeFor[session.Session]().FieldByName("connLock")
+	sessionBufferField, sessionBufferFound     = reflect.TypeFor[session.Session]().FieldByName("buffer")
 )
 
 // metadataHookSupported reports whether the internal layout used by
-// rewriteClientMetadata handles are still present. If the underlying
-// sing-anytls version changes its struct layout, unsafe access must be
-// disabled rather than silently reading the wrong memory.
+// rewriteClientMetadata handles are still present with matching field types.
+// If the underlying sing-anytls version changes its struct layout or types,
+// unsafe access must be disabled rather than silently reading wrong memory.
 func metadataHookSupported() bool {
-	return clientSessionField.Index != nil &&
-		streamSessionField.Index != nil &&
-		sessionConnLockField.Index != nil &&
-		sessionBufferField.Index != nil
+	return clientSessionFound && clientSessionField.Type == reflect.TypeFor[*session.Client]() &&
+		streamSessionFound && streamSessionField.Type == reflect.TypeFor[*session.Session]() &&
+		sessionConnLockFound && sessionConnLockField.Type == reflect.TypeFor[sync.Mutex]() &&
+		sessionBufferFound && sessionBufferField.Type == reflect.TypeFor[[]byte]()
 }
 
 func sessionClientOf(client *anytls.Client) *session.Client {
-	if !metadataHookSupported() {
+	if client == nil || !metadataHookSupported() {
 		return nil
 	}
 	return *(**session.Client)(unsafe.Add(unsafe.Pointer(client), clientSessionField.Offset))
@@ -48,7 +49,14 @@ func (h *Outbound) rewriteClientMetadata(conn net.Conn) {
 	if h.clientMetadata == "" || !metadataHookSupported() {
 		return
 	}
-	sess := *(**session.Session)(unsafe.Add(unsafe.Pointer(conn.(*session.Stream)), streamSessionField.Offset))
+	stream, ok := conn.(*session.Stream)
+	if !ok || stream == nil {
+		return
+	}
+	sess := *(**session.Session)(unsafe.Add(unsafe.Pointer(stream), streamSessionField.Offset))
+	if sess == nil {
+		return
+	}
 	connLock := (*sync.Mutex)(unsafe.Add(unsafe.Pointer(sess), sessionConnLockField.Offset))
 	bufferPointer := (*[]byte)(unsafe.Add(unsafe.Pointer(sess), sessionBufferField.Offset))
 	connLock.Lock()
@@ -68,6 +76,9 @@ func (h *Outbound) rewriteClientMetadata(conn net.Conn) {
 				}
 				return line
 			}), "\n"))
+			if len(data) > math.MaxUint16 {
+				return
+			}
 			newBuffer := make([]byte, 0, offset+frameHeaderSize+len(data)+len(buffer)-frameEnd)
 			newBuffer = append(newBuffer, buffer[:offset+5]...)
 			newBuffer = binary.BigEndian.AppendUint16(newBuffer, uint16(len(data)))

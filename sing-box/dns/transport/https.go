@@ -31,7 +31,45 @@ import (
 	"golang.org/x/net/http2"
 )
 
-const MimeType = "application/dns-message"
+const (
+	MimeType          = "application/dns-message"
+	MaxDNSMessageSize = 65535
+)
+
+// ReadDNSResponseMessage reads and unpacks a DoH/DoH3 wire DNS response while
+// enforcing the RFC 8484 / RFC 1035 65,535-byte maximum DNS message size.
+func ReadDNSResponseMessage(response *http.Response) (*mDNS.Msg, error) {
+	if response.ContentLength > MaxDNSMessageSize {
+		return nil, E.New("DNS response exceeds maximum size of ", MaxDNSMessageSize, " bytes")
+	}
+	var (
+		rawMessage []byte
+		err        error
+	)
+	if response.ContentLength > 0 {
+		responseBuffer := buf.NewSize(int(response.ContentLength))
+		defer responseBuffer.Release()
+		_, err = responseBuffer.ReadFullFrom(response.Body, int(response.ContentLength))
+		if err != nil {
+			return nil, err
+		}
+		rawMessage = responseBuffer.Bytes()
+	} else {
+		rawMessage, err = io.ReadAll(io.LimitReader(response.Body, MaxDNSMessageSize+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(rawMessage) > MaxDNSMessageSize {
+			return nil, E.New("DNS response exceeds maximum size of ", MaxDNSMessageSize, " bytes")
+		}
+	}
+	var responseMessage mDNS.Msg
+	err = responseMessage.Unpack(rawMessage)
+	if err != nil {
+		return nil, err
+	}
+	return &responseMessage, nil
+}
 
 var (
 	_ adapter.DNSTransport         = (*HTTPSTransport)(nil)
@@ -267,24 +305,5 @@ func (t *HTTPSTransport) exchange(ctx context.Context, message *mDNS.Msg) (*mDNS
 	if response.StatusCode != http.StatusOK {
 		return nil, E.New("unexpected status: ", response.Status)
 	}
-	var responseMessage mDNS.Msg
-	if response.ContentLength > 0 {
-		responseBuffer := buf.NewSize(int(response.ContentLength))
-		defer responseBuffer.Release()
-		_, err = responseBuffer.ReadFullFrom(response.Body, int(response.ContentLength))
-		if err != nil {
-			return nil, err
-		}
-		err = responseMessage.Unpack(responseBuffer.Bytes())
-	} else {
-		rawMessage, err = io.ReadAll(response.Body)
-		if err != nil {
-			return nil, err
-		}
-		err = responseMessage.Unpack(rawMessage)
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &responseMessage, nil
+	return ReadDNSResponseMessage(response)
 }

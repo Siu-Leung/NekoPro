@@ -2,9 +2,13 @@ package fakeip
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"testing"
+
+	"github.com/sagernet/sing/common/logger"
 )
 
 func TestStoreConcurrentCreateAllocatesUniqueReversibleAddresses(t *testing.T) {
@@ -64,4 +68,58 @@ func TestStoreResetAndCloseAreSynchronizedWithCreate(t *testing.T) {
 	go func() { defer wg.Done(); _ = store.Reset() }()
 	go func() { defer wg.Done(); _ = store.Close() }()
 	wg.Wait()
+}
+
+type failingFakeIPStorage struct {
+	*MemoryStorage
+	failStore atomic.Bool
+}
+
+func (s *failingFakeIPStorage) FakeIPStore(address netip.Addr, domain string) error {
+	if s.failStore.Load() {
+		return errors.New("simulated disk full")
+	}
+	return s.MemoryStorage.FakeIPStore(address, domain)
+}
+
+func TestStoreCreateStorageErrorDoesNotAdvancePool(t *testing.T) {
+	store, err := NewStore(context.Background(), logger.NOP(), netip.MustParsePrefix("198.18.0.0/24"), netip.Prefix{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Start(); err != nil {
+		t.Fatal(err)
+	}
+	storage := &failingFakeIPStorage{MemoryStorage: NewMemoryStorage()}
+	storage.failStore.Store(true)
+	store.storage = storage
+
+	initialCurrent := store.inet4.current
+	addr, err := store.Create("fail.example", false)
+	if err == nil {
+		t.Fatalf("expected error from Create when FakeIPStore fails, got addr=%s", addr)
+	}
+	if addr.IsValid() {
+		t.Fatalf("expected invalid addr on error, got %s", addr)
+	}
+	if store.inet4.current != initialCurrent {
+		t.Fatalf("pool.current advanced on failed FakeIPStore: got %s, want %s", store.inet4.current, initialCurrent)
+	}
+	if store.inet4.reservedCount != store.inet4.reservedStep {
+		t.Fatalf("pool.reservedCount decremented on failed FakeIPStore: got %d, want %d", store.inet4.reservedCount, store.inet4.reservedStep)
+	}
+
+	// Once storage recovers, the exact same next address is allocated and persisted.
+	storage.failStore.Store(false)
+	wantNext := store.inet4.next(initialCurrent)
+	addr, err = store.Create("ok.example", false)
+	if err != nil {
+		t.Fatalf("Create after recovery: %v", err)
+	}
+	if addr != wantNext {
+		t.Fatalf("allocated %s, want %s", addr, wantNext)
+	}
+	if dom, ok := store.Lookup(addr); !ok || dom != "ok.example" {
+		t.Fatalf("Lookup(%s) = (%q, %v), want ok.example", addr, dom, ok)
+	}
 }

@@ -35,7 +35,8 @@ func NewTLSKeyPairLoader(certificate, privateKey string) (func() (*tls.Certifica
 	cert, painTextErr := tls.X509KeyPair([]byte(certificate), []byte(privateKey))
 	if painTextErr == nil {
 		return func() (*tls.Certificate, error) {
-			return &cert, nil
+			certCopy := cert
+			return &certCopy, nil
 		}, nil
 	}
 
@@ -70,8 +71,9 @@ func NewTLSKeyPairLoader(certificate, privateKey string) (func() (*tls.Certifica
 	return func() (*tls.Certificate, error) {
 		defer runtime.KeepAlive(gcFlag)
 		updateMutex.RLock()
-		defer updateMutex.RUnlock()
-		return &cert, nil
+		certCopy := cert
+		updateMutex.RUnlock()
+		return &certCopy, nil
 	}, nil
 }
 
@@ -88,10 +90,13 @@ func LoadCertificates(certificate string) (*x509.CertPool, error) {
 		loadErr = C.Path.ErrNotSafePath(certificate)
 	} else {
 		certPEMBlock, err := os.ReadFile(certificate)
-		if pool.AppendCertsFromPEM(certPEMBlock) {
+		if err != nil {
+			loadErr = err
+		} else if pool.AppendCertsFromPEM(certPEMBlock) {
 			return pool, nil
+		} else {
+			loadErr = fmt.Errorf("invalid PEM certificate in file: %s", certificate)
 		}
-		loadErr = err
 	}
 	if loadErr != nil {
 		return nil, fmt.Errorf("parse certificate failed, maybe format error:%s, or path error: %s", painTextErr.Error(), loadErr.Error())

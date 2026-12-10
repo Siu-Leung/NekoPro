@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"os"
+	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -26,7 +27,10 @@ func RegisterOutbound(registry *outbound.Registry) {
 	outbound.Register[option.AnyTLSOutboundOptions](registry, C.TypeAnyTLS, NewOutbound)
 }
 
-var _ adapter.OutboundWithMultiplex = (*Outbound)(nil)
+var (
+	_ adapter.OutboundWithMultiplex   = (*Outbound)(nil)
+	_ adapter.InterfaceUpdateListener = (*Outbound)(nil)
+)
 
 type Outbound struct {
 	outbound.Adapter
@@ -35,9 +39,11 @@ type Outbound struct {
 	server         M.Socksaddr
 	tlsConfig      tls.Config
 	clientOptions  anytls.ClientConfig
+	clientAccess   sync.RWMutex
 	client         *anytls.Client
 	clientMetadata string
 	sessionClient  *session.Client
+	closed         bool
 	uotClient      *uot.Client
 	logger         log.ContextLogger
 }
@@ -103,10 +109,15 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if err != nil {
 		return err
 	}
-	scope.Add(client.Close)
+	h.clientAccess.Lock()
 	h.client = client
 	if h.clientMetadata != "" {
 		h.sessionClient = sessionClientOf(client)
+	}
+	h.closed = false
+	h.clientAccess.Unlock()
+	if scope != nil {
+		scope.Add(h.Close)
 	}
 	h.uotClient = &uot.Client{
 		Dialer:  anytlsDialer(h.createProxy),
@@ -115,11 +126,58 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	return nil
 }
 
-func (h *Outbound) createProxy(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
-	if h.sessionClient == nil {
-		return h.client.CreateProxy(ctx, destination)
+func (h *Outbound) Close() error {
+	h.clientAccess.Lock()
+	h.closed = true
+	client := h.client
+	h.client = nil
+	h.sessionClient = nil
+	h.clientAccess.Unlock()
+	if client != nil {
+		return client.Close()
 	}
-	conn, err := h.sessionClient.CreateStream(ctx)
+	return nil
+}
+
+func (h *Outbound) InterfaceUpdated(ctx context.Context) {
+	h.clientAccess.Lock()
+	if h.closed || h.client == nil {
+		h.clientAccess.Unlock()
+		return
+	}
+	oldClient := h.client
+	newClient, err := anytls.NewClient(h.ctx, h.clientOptions)
+	if err != nil {
+		h.client = nil
+		h.sessionClient = nil
+		h.clientAccess.Unlock()
+		h.logger.WarnContext(ctx, "recreate anytls client after interface update: ", err)
+		_ = oldClient.Close()
+		return
+	}
+	h.client = newClient
+	if h.clientMetadata != "" {
+		h.sessionClient = sessionClientOf(newClient)
+	} else {
+		h.sessionClient = nil
+	}
+	h.clientAccess.Unlock()
+	_ = oldClient.Close()
+}
+
+func (h *Outbound) createProxy(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
+	h.clientAccess.RLock()
+	client := h.client
+	sessionClient := h.sessionClient
+	closed := h.closed
+	h.clientAccess.RUnlock()
+	if closed || client == nil {
+		return nil, net.ErrClosed
+	}
+	if sessionClient == nil {
+		return client.CreateProxy(ctx, destination)
+	}
+	conn, err := sessionClient.CreateStream(ctx)
 	if err != nil {
 		return nil, err
 	}

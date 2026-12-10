@@ -3,8 +3,6 @@ package clashapi
 import (
 	"context"
 	"net/http"
-	"strconv"
-	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
@@ -90,12 +88,10 @@ func getGroupDelay(server *Server) func(w http.ResponseWriter, r *http.Request) 
 		name := r.Context().Value(CtxKeyProxyName).(string)
 		query := r.URL.Query()
 		url := query.Get("url")
-		timeout, err := strconv.ParseInt(query.Get("timeout"), 10, 32)
-		if err != nil || timeout <= 0 {
-			timeout = 5000
-		}
-		ctx, cancel := context.WithTimeout(r.Context(), time.Millisecond*time.Duration(timeout))
+		timeout := parseDelayTestTimeout(query.Get("timeout"))
+		ctx, cancel := context.WithTimeout(r.Context(), timeout)
 		defer cancel()
+		var err error
 
 		if name == "GLOBAL" {
 			outbounds := common.FilterNotNil(common.Map(server.outbound.Outbounds(), func(it adapter.Outbound) adapter.Outbound {

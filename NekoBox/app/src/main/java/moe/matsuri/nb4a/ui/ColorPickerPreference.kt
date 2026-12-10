@@ -33,25 +33,19 @@ class ColorPickerPreference
     context, attrs, defStyle
 ) {
 
-    var inited = false
-
     override fun onBindViewHolder(holder: PreferenceViewHolder) {
         super.onBindViewHolder(holder)
 
-        val widgetFrame = holder.findViewById(android.R.id.widget_frame) as LinearLayout
-
-        if (!inited) {
-            inited = true
-
-            widgetFrame.addView(
-                getNekoImageViewAtColor(
-                    context.getColorAttr(R.attr.colorPrimary),
-                    48,
-                    0
-                )
+        val widgetFrame = holder.findViewById(android.R.id.widget_frame) as? LinearLayout ?: return
+        widgetFrame.removeAllViews()
+        widgetFrame.addView(
+            getNekoImageViewAtColor(
+                context.getColorAttr(R.attr.colorPrimary),
+                48,
+                0
             )
-            widgetFrame.visibility = View.VISIBLE
-        }
+        )
+        widgetFrame.visibility = View.VISIBLE
     }
 
     fun getNekoImageViewAtColor(color: Int, sizeDp: Int, paddingDp: Int): ImageView {

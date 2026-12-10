@@ -85,3 +85,27 @@ internal fun shouldResetConnectionsForInterfaceTransition(
     return prev != next
 }
 
+internal data class NetworkIdentity(
+    val networkHandle: Long,
+    val interfaceName: String,
+    val linkAddresses: Set<String>,
+)
+
+internal fun shouldResetConnectionsForNetworkTransition(
+    previous: NetworkIdentity?,
+    current: NetworkIdentity?,
+): Boolean {
+    if (previous == null || current == null) return false
+    if (previous.interfaceName != current.interfaceName) return true
+    if (previous.networkHandle != 0L && current.networkHandle != 0L &&
+        previous.networkHandle != current.networkHandle
+    ) {
+        return true
+    }
+    if (previous.linkAddresses.isNotEmpty() && current.linkAddresses.isNotEmpty() &&
+        previous.linkAddresses != current.linkAddresses
+    ) {
+        return true
+    }
+    return false
+}

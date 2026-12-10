@@ -19,6 +19,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -187,6 +188,9 @@ func resolvePublicDialAddresses(ctx context.Context, addr string) ([]string, err
 		}
 		return []string{net.JoinHostPort(ip.Unmap().String(), port)}, nil
 	}
+	if lookupIPAddrFunc == nil {
+		return nil, fmt.Errorf("%w: no resolver available for %q", errUnsafeRedirect, host)
+	}
 	ipAddrs, err := lookupIPAddrFunc(ctx, cleanHost)
 	if err != nil {
 		return nil, err
@@ -272,6 +276,7 @@ type HTTPResponse interface {
 	GetContentString() (*StringBox, error)
 	WriteTo(path string) error
 	WriteToWithLimit(path string, maxBytes int64) error
+	Close()
 }
 
 var (
@@ -281,17 +286,20 @@ var (
 )
 
 type httpClient struct {
-	mu                 sync.Mutex
-	tls                tls.Config
-	h1h2Used           bool
-	h1h2CAGen          uint64
-	tlsChangedAfterUse bool
-	h1h2Transport      http.Transport
-	h1h2Client         http.Client
-	trySocks5          bool
-	forceSocks5        bool
-	tryH3Direct        bool
-	timeout            time.Duration
+	mu                  sync.Mutex
+	tls                 tls.Config
+	h1h2Used            bool
+	h1h2CAGen           uint64
+	tlsChangedAfterUse  bool
+	transportDirty      bool
+	dialContextOverride func(ctx context.Context, network, addr string) (net.Conn, error)
+	keepAliveOverride   bool
+	h1h2Transport       http.Transport
+	h1h2Client          http.Client
+	trySocks5           bool
+	forceSocks5         bool
+	tryH3Direct         bool
+	timeout             time.Duration
 }
 
 func NewHttpClient() HTTPClient {
@@ -375,35 +383,73 @@ func (c *httpClient) PinnedSHA256(sumHex string) {
 	}
 }
 
+func dialSocks5Target(ctx context.Context, dialer *net.Dialer, socksAddr string, target string) (net.Conn, error) {
+	socksConn, err := dialer.DialContext(ctx, "tcp", socksAddr)
+	if err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	_ = socksConn.SetDeadline(deadline)
+	_, err = socks.ClientHandshake5(socksConn, socks5.CommandConnect, metadata.ParseSocksaddr(target), "", "")
+	_ = socksConn.SetDeadline(time.Time{})
+	if err != nil {
+		_ = socksConn.Close()
+		return nil, err
+	}
+	return socksConn, nil
+}
+
+func validateSocks5RedirectTarget(addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return err
+	}
+	cleanHost := strings.ToLower(strings.TrimSuffix(strings.Trim(host, "[]"), "."))
+	if isForbiddenRedirectHost(cleanHost) {
+		return fmt.Errorf("%w: private or local target host %q", errUnsafeRedirect, host)
+	}
+	if ip, parseErr := netip.ParseAddr(cleanHost); parseErr == nil {
+		if isForbiddenRedirectAddr(ip) {
+			return fmt.Errorf("%w: non-public target IP %s", errUnsafeRedirect, ip)
+		}
+	}
+	return nil
+}
+
 func (c *httpClient) TrySocks5(port int32) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	c.h1h2Transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+	socksAddr := "127.0.0.1:" + strconv.Itoa(int(port))
+	dialFn := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		c.mu.Lock()
 		tryH3 := c.tryH3Direct
 		c.mu.Unlock()
-		for {
-			socksConn, err := dialer.DialContext(ctx, "tcp", "127.0.0.1:"+strconv.Itoa(int(port)))
-			if err != nil {
-				if tryH3 {
-					return nil, errFailConnectSocks5
-				}
-				break
+		if requiresPublicDialAddr(ctx) {
+			// WHY: Reject forbidden/private/FakeIP literal targets before touching SOCKS5,
+			// but never call local OS DNS (net.DefaultResolver) on the SOCKS5 hop so
+			// cross-origin redirects (e.g. GitHub Releases -> objects.githubusercontent.com)
+			// do not leak ISP DNS or fail behind censored networks / FakeIP.
+			if err := validateSocks5RedirectTarget(addr); err != nil {
+				return nil, err
 			}
-			_ = socksConn.SetDeadline(time.Now().Add(10 * time.Second))
-			_, err = socks.ClientHandshake5(socksConn, socks5.CommandConnect, metadata.ParseSocksaddr(addr), "", "")
-			_ = socksConn.SetDeadline(time.Time{})
-			if err != nil {
-				_ = socksConn.Close()
-				if tryH3 {
-					return nil, errFailConnectSocks5
-				}
-				break
-			}
-			return socksConn, nil
 		}
+		if socksConn, err := dialSocks5Target(ctx, dialer, socksAddr, addr); err == nil {
+			return socksConn, nil
+		} else if tryH3 {
+			return nil, errFailConnectSocks5
+		}
+		// Direct fallback still enforces OS DNS resolution + public IP validation.
 		return dialDirectGuarded(ctx, dialer, network, addr)
+	}
+	if c.h1h2Used {
+		c.dialContextOverride = dialFn
+		c.transportDirty = true
+	} else {
+		c.h1h2Transport.DialContext = dialFn
 	}
 	c.trySocks5 = true
 	c.forceSocks5 = false
@@ -415,19 +461,27 @@ func (c *httpClient) ForceSocks5(port int32) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	c.h1h2Transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		socksConn, err := dialer.DialContext(ctx, "tcp", "127.0.0.1:"+strconv.Itoa(int(port)))
-		if err != nil {
-			return nil, fmt.Errorf("%w: %v", errFailConnectSocks5, err)
+	socksAddr := "127.0.0.1:" + strconv.Itoa(int(port))
+	dialFn := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if requiresPublicDialAddr(ctx) {
+			// WHY: Block forbidden/private/FakeIP literals while passing public domain
+			// names directly to SOCKS5 (ATYP=DOMAINNAME) to avoid local OS DNS leaks and
+			// preserve proxy remote DNS + sing-box domain routing.
+			if err := validateSocks5RedirectTarget(addr); err != nil {
+				return nil, err
+			}
 		}
-		_ = socksConn.SetDeadline(time.Now().Add(10 * time.Second))
-		_, err = socks.ClientHandshake5(socksConn, socks5.CommandConnect, metadata.ParseSocksaddr(addr), "", "")
-		_ = socksConn.SetDeadline(time.Time{})
+		socksConn, err := dialSocks5Target(ctx, dialer, socksAddr, addr)
 		if err != nil {
-			_ = socksConn.Close()
 			return nil, fmt.Errorf("%w: %v", errFailConnectSocks5, err)
 		}
 		return socksConn, nil
+	}
+	if c.h1h2Used {
+		c.dialContextOverride = dialFn
+		c.transportDirty = true
+	} else {
+		c.h1h2Transport.DialContext = dialFn
 	}
 	c.trySocks5 = true
 	c.forceSocks5 = true
@@ -445,6 +499,11 @@ func (c *httpClient) TryH3Direct() {
 func (c *httpClient) KeepAlive() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.h1h2Used {
+		c.keepAliveOverride = true
+		c.transportDirty = true
+		return
+	}
 	c.h1h2Transport.ForceAttemptHTTP2 = true
 	c.h1h2Transport.DisableKeepAlives = false
 	c.h1h2Transport.IdleConnTimeout = 30 * time.Second
@@ -492,8 +551,16 @@ func (r *httpRequest) prepareH1H2Client() (*http.Client, io.Closer) {
 
 	customRoots := currentRootCAs()
 	caGen := currentCustomCAGen()
-	if r.allowInsecure || r.tlsChangedAfterUse || (r.h1h2Used && r.h1h2CAGen != caGen) {
+	if r.allowInsecure || r.tlsChangedAfterUse || r.transportDirty || (r.h1h2Used && r.h1h2CAGen != caGen) {
 		tr := r.h1h2Transport.Clone()
+		if r.dialContextOverride != nil {
+			tr.DialContext = r.dialContextOverride
+		}
+		if r.keepAliveOverride {
+			tr.ForceAttemptHTTP2 = true
+			tr.DisableKeepAlives = false
+			tr.IdleConnTimeout = 30 * time.Second
+		}
 		tr.TLSClientConfig = r.tls.Clone()
 		if tr.TLSClientConfig.RootCAs == nil {
 			tr.TLSClientConfig.RootCAs = customRoots
@@ -1028,6 +1095,13 @@ func (h *httpResponse) GetContentWithLimit(maxBytes int64) ([]byte, error) {
 	return h.content, h.contentError
 }
 
+func (h *httpResponse) Close() {
+	if h == nil {
+		return
+	}
+	h.closeResources()
+}
+
 // closeResources closes the response body and the underlying transport (if any).
 // It is safe to call multiple times.
 func (h *httpResponse) closeResources() {
@@ -1066,22 +1140,33 @@ func (h *httpResponse) WriteTo(path string) error {
 	return h.WriteToWithLimit(path, DefaultHTTPResponseMaxSize)
 }
 
-// WriteToWithLimit streams the response body to path, enforcing both maxBytes
-// and the configured streaming read deadline.
+// WriteToWithLimit streams the response body to path atomically via a temporary
+// file and rename, enforcing both maxBytes and the configured streaming read
+// deadline.
 //
 // Parameters:
 //   - path: Destination filesystem path to create/overwrite.
 //   - maxBytes: Maximum permitted payload size in bytes (negative values clamp to 0).
 //
-// Returns nil on success, ErrHTTPResponseTooLarge when truncated at maxBytes,
+// Returns nil on success, ErrHTTPResponseTooLarge when payload exceeds maxBytes,
 // errBodyReadTimeout on deadline expiry, or any underlying I/O error.
 func (h *httpResponse) WriteToWithLimit(path string, maxBytes int64) error {
 	defer h.closeResources()
-	file, err := os.Create(path)
+	parentDir := filepath.Dir(path)
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
+		return err
+	}
+	tmpFile, err := os.CreateTemp(parentDir, "."+filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	tmpPath := tmpFile.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
 	if maxBytes < 0 {
 		maxBytes = 0
 	}
@@ -1092,14 +1177,23 @@ func (h *httpResponse) WriteToWithLimit(path string, maxBytes int64) error {
 	stopDeadline, didTimeout := h.armReadDeadline(timeout)
 	defer stopDeadline()
 
-	var written int64
-	written, err = io.Copy(file, io.LimitReader(h.Body, maxBytes+1))
+	written, copyErr := io.Copy(tmpFile, io.LimitReader(h.Body, maxBytes+1))
+	closeErr := tmpFile.Close()
 	if didTimeout() {
 		return errBodyReadTimeout
 	}
-	if err == nil && written > maxBytes {
-		err = ErrHTTPResponseTooLarge
-		_ = file.Truncate(maxBytes)
+	if copyErr != nil {
+		return copyErr
 	}
-	return err
+	if closeErr != nil {
+		return closeErr
+	}
+	if written > maxBytes {
+		return ErrHTTPResponseTooLarge
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	renamed = true
+	return nil
 }

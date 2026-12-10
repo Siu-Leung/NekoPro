@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/bbolt"
@@ -55,13 +56,18 @@ type CacheFile struct {
 	optimisticTimeout  time.Duration
 	DB                 *bbolt.DB
 	dbAccess           sync.RWMutex
+	closed             bool
+	cleanupCancel      context.CancelFunc
 	saveFakeIPAccess   sync.RWMutex
+	fakeIPGen          atomic.Uint64
 	saveDomain         map[netip.Addr]string
 	saveAddress4       map[string]netip.Addr
 	saveAddress6       map[string]netip.Addr
 	saveRDRCAccess     sync.RWMutex
-	saveRDRC           map[saveCacheKey]bool
+	rdrcGen            atomic.Uint64
+	saveRDRC           map[saveCacheKey]uint64
 	saveDNSCacheAccess sync.RWMutex
+	dnsCacheGen        atomic.Uint64
 	saveDNSCache       map[saveCacheKey]saveDNSCacheEntry
 }
 
@@ -75,6 +81,7 @@ type saveDNSCacheEntry struct {
 	rawMessage []byte
 	expireAt   time.Time
 	sequence   uint64
+	generation uint64
 	saving     bool
 }
 
@@ -113,7 +120,7 @@ func New(ctx context.Context, logger logger.Logger, options option.CacheFileOpti
 		saveDomain:   make(map[netip.Addr]string),
 		saveAddress4: make(map[string]netip.Addr),
 		saveAddress6: make(map[string]netip.Addr),
-		saveRDRC:     make(map[saveCacheKey]bool),
+		saveRDRC:     make(map[saveCacheKey]uint64),
 		saveDNSCache: make(map[saveCacheKey]saveDNSCacheEntry),
 	}
 }
@@ -145,20 +152,79 @@ func (c *CacheFile) Start(stage adapter.StartStage, scope *adapter.Scope) error 
 		if err != nil {
 			return err
 		}
-		scope.Add(func() error {
-			db := c.database()
-			if db == nil {
-				return nil
-			}
-			return db.Close()
-		})
+		if scope != nil {
+			scope.Add(c.Close)
+		}
 	case adapter.StartStateStart:
-		c.startCacheCleanup()
+		parentCtx := c.ctx
+		if scope != nil {
+			parentCtx = scope.Context()
+		}
+		c.startCacheCleanup(parentCtx)
 	}
 	return nil
 }
 
-func (c *CacheFile) startCacheCleanup() {
+func (c *CacheFile) Close() error {
+	c.dbAccess.Lock()
+	if c.closed {
+		c.dbAccess.Unlock()
+		return nil
+	}
+	c.closed = true
+	cancel := c.cleanupCancel
+	c.cleanupCancel = nil
+	db := c.DB
+	c.DB = nil
+	c.invalidatePendingCaches()
+	c.dbAccess.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if db == nil {
+		return nil
+	}
+	return db.Close()
+}
+
+func (c *CacheFile) invalidatePendingCaches() {
+	c.saveDNSCacheAccess.Lock()
+	c.dnsCacheGen.Add(1)
+	clear(c.saveDNSCache)
+	c.saveDNSCacheAccess.Unlock()
+
+	c.saveRDRCAccess.Lock()
+	c.rdrcGen.Add(1)
+	clear(c.saveRDRC)
+	c.saveRDRCAccess.Unlock()
+
+	c.saveFakeIPAccess.Lock()
+	c.fakeIPGen.Add(1)
+	clear(c.saveDomain)
+	clear(c.saveAddress4)
+	clear(c.saveAddress6)
+	c.saveFakeIPAccess.Unlock()
+}
+
+func (c *CacheFile) startCacheCleanup(parentCtx context.Context) {
+	if !c.storeDNS && !c.storeRDRC {
+		return
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	c.dbAccess.Lock()
+	if c.closed {
+		c.dbAccess.Unlock()
+		return
+	}
+	if c.cleanupCancel != nil {
+		c.cleanupCancel()
+	}
+	cleanupCtx, cancel := context.WithCancel(parentCtx)
+	c.cleanupCancel = cancel
+	c.dbAccess.Unlock()
+
 	if c.storeDNS {
 		c.clearRDRC()
 		c.cleanupDNSCache()
@@ -166,14 +232,14 @@ func (c *CacheFile) startCacheCleanup() {
 		if interval <= 0 {
 			interval = time.Hour
 		}
-		go c.loopCacheCleanup(interval, c.cleanupDNSCache)
+		go c.loopCacheCleanup(cleanupCtx, interval, c.cleanupDNSCache)
 	} else if c.storeRDRC {
 		c.cleanupRDRC()
 		interval := c.rdrcTimeout / 2
 		if interval <= 0 {
 			interval = time.Hour
 		}
-		go c.loopCacheCleanup(interval, c.cleanupRDRC)
+		go c.loopCacheCleanup(cleanupCtx, interval, c.cleanupRDRC)
 	}
 }
 
@@ -259,7 +325,10 @@ func (c *CacheFile) start() error {
 		db.Close()
 		return err
 	}
+	c.dbAccess.Lock()
 	c.DB = db
+	c.closed = false
+	c.dbAccess.Unlock()
 	return nil
 }
 
@@ -278,37 +347,53 @@ func checkDatabase(db *bbolt.DB) error {
 func (c *CacheFile) database() *bbolt.DB {
 	c.dbAccess.RLock()
 	defer c.dbAccess.RUnlock()
+	if c.closed {
+		return nil
+	}
 	return c.DB
 }
 
 func (c *CacheFile) view(fn func(tx *bbolt.Tx) error) (err error) {
-	db := c.database()
-	if db == nil {
+	c.dbAccess.RLock()
+	db := c.DB
+	if c.closed || db == nil {
+		c.dbAccess.RUnlock()
 		return bboltErrors.ErrDatabaseNotOpen
 	}
-	defer func() {
-		r := recover()
-		if r != nil {
-			c.resetDB(db, r)
-			err = E.New("database corrupted: ", r)
-		}
+	var panicReason any
+	func() {
+		defer c.dbAccess.RUnlock()
+		defer func() {
+			panicReason = recover()
+		}()
+		err = db.View(fn)
 	}()
-	return db.View(fn)
+	if panicReason != nil {
+		c.resetDB(db, panicReason)
+		return E.New("database corrupted: ", panicReason)
+	}
+	return err
 }
 
 func (c *CacheFile) batch(fn func(tx *bbolt.Tx) error) (err error) {
-	db := c.database()
-	if db == nil {
+	c.dbAccess.RLock()
+	db := c.DB
+	if c.closed || db == nil {
+		c.dbAccess.RUnlock()
 		return bboltErrors.ErrDatabaseNotOpen
 	}
-	defer func() {
-		r := recover()
-		if r != nil {
-			c.resetDB(db, r)
-			err = E.New("database corrupted: ", r)
-		}
+	var panicReason any
+	func() {
+		defer c.dbAccess.RUnlock()
+		defer func() {
+			panicReason = recover()
+		}()
+		err = db.Batch(fn)
 	}()
-	err = db.Batch(fn)
+	if panicReason != nil {
+		c.resetDB(db, panicReason)
+		return E.New("database corrupted: ", panicReason)
+	}
 	var panicErr bbolt.PanickedError
 	if errors.As(err, &panicErr) {
 		c.resetDB(db, panicErr.Reason)
@@ -318,27 +403,35 @@ func (c *CacheFile) batch(fn func(tx *bbolt.Tx) error) (err error) {
 }
 
 func (c *CacheFile) update(fn func(tx *bbolt.Tx) error) (err error) {
-	db := c.database()
-	if db == nil {
+	c.dbAccess.RLock()
+	db := c.DB
+	if c.closed || db == nil {
+		c.dbAccess.RUnlock()
 		return bboltErrors.ErrDatabaseNotOpen
 	}
-	defer func() {
-		r := recover()
-		if r != nil {
-			c.resetDB(db, r)
-			err = E.New("database corrupted: ", r)
-		}
+	var panicReason any
+	func() {
+		defer c.dbAccess.RUnlock()
+		defer func() {
+			panicReason = recover()
+		}()
+		err = db.Update(fn)
 	}()
-	return db.Update(fn)
+	if panicReason != nil {
+		c.resetDB(db, panicReason)
+		return E.New("database corrupted: ", panicReason)
+	}
+	return err
 }
 
 func (c *CacheFile) resetDB(failedDB *bbolt.DB, reason any) {
 	c.dbAccess.Lock()
 	defer c.dbAccess.Unlock()
-	if c.DB != failedDB {
+	if c.closed || c.DB != failedDB {
 		return
 	}
 	c.logger.Error("database corrupted: ", reason, ": resetting")
+	c.invalidatePendingCaches()
 	failedDB.Close()
 	err := filemanager.Remove(c.ctx, c.path)
 	if err != nil {

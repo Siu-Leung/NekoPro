@@ -7,11 +7,11 @@ import (
 	"net/http"
 	"runtime"
 	"runtime/debug"
+	"runtime/metrics"
 	"time"
 
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/ws"
-	"github.com/sagernet/ws/wsutil"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -40,9 +40,29 @@ type Memory struct {
 }
 
 func inuseMemory() uint64 {
-	var memStats runtime.MemStats
-	runtime.ReadMemStats(&memStats)
-	return memStats.StackInuse + memStats.HeapInuse + memStats.HeapIdle - memStats.HeapReleased
+	// WHY: runtime.ReadMemStats triggers a Stop-The-World pause on every call.
+	// runtime/metrics reads the equivalent heap/stack counters without STW.
+	samples := [4]metrics.Sample{
+		{Name: "/memory/classes/heap/stacks:bytes"},
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/memory/classes/heap/unused:bytes"},
+		{Name: "/memory/classes/heap/free:bytes"},
+	}
+	metrics.Read(samples[:])
+	var total uint64
+	for _, sample := range samples {
+		if sample.Value.Kind() != metrics.KindUint64 {
+			var memStats runtime.MemStats
+			runtime.ReadMemStats(&memStats)
+			used := memStats.StackInuse + memStats.HeapInuse
+			if memStats.HeapIdle > memStats.HeapReleased {
+				used += memStats.HeapIdle - memStats.HeapReleased
+			}
+			return used
+		}
+		total += sample.Value.Uint64()
+	}
+	return total
 }
 
 func memory(ctx context.Context) func(w http.ResponseWriter, r *http.Request) {
@@ -103,7 +123,7 @@ func memory(ctx context.Context) func(w http.ResponseWriter, r *http.Request) {
 					flusher.Flush()
 				}
 			} else {
-				err = wsutil.WriteServerText(conn, buf.Bytes())
+				err = writeWebSocketServerText(conn, buf.Bytes())
 			}
 			if err != nil {
 				break

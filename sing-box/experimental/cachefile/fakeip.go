@@ -88,15 +88,15 @@ func (c *CacheFile) deleteFakeIPRange(tx *bbolt.Tx, current netip.Addr, reserved
 			break
 		}
 		if len(key) == len(from) && !bytes.Equal(key, from) {
-			addresses = append(addresses, key)
-			domains = append(domains, value)
+			addresses = append(addresses, bytes.Clone(key))
+			domains = append(domains, bytes.Clone(value))
 		}
 	}
 	if wrapped {
 		for key, value := cursor.First(); key != nil && bytes.Compare(key, to) <= 0; key, value = cursor.Next() {
 			if len(key) == len(from) {
-				addresses = append(addresses, key)
-				domains = append(domains, value)
+				addresses = append(addresses, bytes.Clone(key))
+				domains = append(domains, bytes.Clone(value))
 			}
 		}
 	}
@@ -116,12 +116,22 @@ func (c *CacheFile) deleteFakeIPRange(tx *bbolt.Tx, current netip.Addr, reserved
 }
 
 func (c *CacheFile) FakeIPStore(address netip.Addr, domain string) error {
+	return c.fakeIPStoreWithGeneration(address, domain, nil)
+}
+
+func (c *CacheFile) fakeIPStoreWithGeneration(address netip.Addr, domain string, expectedGeneration *uint64) error {
+	if expectedGeneration != nil && c.fakeIPGen.Load() != *expectedGeneration {
+		return nil
+	}
 	return c.batch(func(tx *bbolt.Tx) error {
+		if expectedGeneration != nil && c.fakeIPGen.Load() != *expectedGeneration {
+			return nil
+		}
 		bucket, err := c.createBucket(tx, bucketFakeIP)
 		if err != nil {
 			return err
 		}
-		oldDomain := bucket.Get(address.AsSlice())
+		oldDomain := bytes.Clone(bucket.Get(address.AsSlice()))
 		err = bucket.Put(address.AsSlice(), []byte(domain))
 		if err != nil {
 			return err
@@ -146,6 +156,7 @@ func (c *CacheFile) FakeIPStore(address netip.Addr, domain string) error {
 
 func (c *CacheFile) FakeIPStoreAsync(address netip.Addr, domain string, logger logger.Logger) {
 	c.saveFakeIPAccess.Lock()
+	gen := c.fakeIPGen.Load()
 	if oldDomain, loaded := c.saveDomain[address]; loaded {
 		if address.Is4() {
 			delete(c.saveAddress4, oldDomain)
@@ -161,16 +172,24 @@ func (c *CacheFile) FakeIPStoreAsync(address netip.Addr, domain string, logger l
 	}
 	c.saveFakeIPAccess.Unlock()
 	go func() {
-		err := c.FakeIPStore(address, domain)
+		err := c.fakeIPStoreWithGeneration(address, domain, &gen)
 		if err != nil {
 			logger.Warn("save FakeIP cache: ", err)
 		}
 		c.saveFakeIPAccess.Lock()
-		delete(c.saveDomain, address)
-		if address.Is4() {
-			delete(c.saveAddress4, domain)
-		} else {
-			delete(c.saveAddress6, domain)
+		if c.fakeIPGen.Load() == gen {
+			if currentDomain, ok := c.saveDomain[address]; ok && currentDomain == domain {
+				delete(c.saveDomain, address)
+			}
+			if address.Is4() {
+				if currentAddr, ok := c.saveAddress4[domain]; ok && currentAddr == address {
+					delete(c.saveAddress4, domain)
+				}
+			} else {
+				if currentAddr, ok := c.saveAddress6[domain]; ok && currentAddr == address {
+					delete(c.saveAddress6, domain)
+				}
+			}
 		}
 		c.saveFakeIPAccess.Unlock()
 	}()
@@ -221,7 +240,7 @@ func (c *CacheFile) FakeIPLoadDomain(domain string, isIPv6 bool) (netip.Addr, bo
 		if bucket == nil {
 			return nil
 		}
-		address = M.AddrFromIP(bucket.Get([]byte(domain)))
+		address = M.AddrFromIP(bytes.Clone(bucket.Get([]byte(domain))))
 		return nil
 	})
 	return address, address.IsValid()
@@ -229,6 +248,7 @@ func (c *CacheFile) FakeIPLoadDomain(domain string, isIPv6 bool) (netip.Addr, bo
 
 func (c *CacheFile) FakeIPReset() error {
 	c.saveFakeIPAccess.Lock()
+	c.fakeIPGen.Add(1)
 	clear(c.saveDomain)
 	clear(c.saveAddress4)
 	clear(c.saveAddress6)

@@ -14,7 +14,6 @@ import (
 	F "github.com/sagernet/sing/common/format"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/ws"
-	"github.com/sagernet/ws/wsutil"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/render"
@@ -104,22 +103,39 @@ func (c connectionObject) MarshalJSON() ([]byte, error) {
 	})
 }
 
-const defaultConnectionsIntervalMs = 1000
+const (
+	defaultConnectionsIntervalMs = 1000
+	minConnectionsIntervalMs     = 200
+	maxConnectionsIntervalMs     = 3600000
+)
+
+func parseConnectionsIntervalMs(raw string) (int, error) {
+	if raw == "" {
+		return defaultConnectionsIntervalMs, nil
+	}
+	parsedInterval, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || parsedInterval <= 0 {
+		return 0, strconv.ErrSyntax
+	}
+	if parsedInterval < minConnectionsIntervalMs {
+		parsedInterval = minConnectionsIntervalMs
+	} else if parsedInterval > maxConnectionsIntervalMs {
+		parsedInterval = maxConnectionsIntervalMs
+	}
+	return int(parsedInterval), nil
+}
 
 func getConnections(ctx context.Context, trafficManager *trafficcontrol.Manager) func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
-		interval := defaultConnectionsIntervalMs
-		if intervalStr := r.URL.Query().Get("interval"); intervalStr != "" {
-			// WHY: Validate interval strictly (> 0) BEFORE ws.UpgradeHTTP hijacks the
-			// socket so ?interval=0 never panics time.NewTicker(0) and invalid inputs
-			// never write HTTP error bodies onto a raw hijacked WebSocket connection.
-			parsedInterval, err := strconv.Atoi(intervalStr)
-			if err != nil || parsedInterval <= 0 {
-				render.Status(r, http.StatusBadRequest)
-				render.JSON(w, r, ErrBadRequest)
-				return
-			}
-			interval = parsedInterval
+		// WHY: Validate and clamp interval BEFORE ws.UpgradeHTTP hijacks the
+		// socket so invalid inputs return 400 HTTP JSON, oversized values cannot
+		// overflow time.Duration*time.Millisecond into a negative ticker panic,
+		// and sub-200ms values cannot trigger a 1ms STW / CPU DoS.
+		interval, err := parseConnectionsIntervalMs(r.URL.Query().Get("interval"))
+		if err != nil {
+			render.Status(r, http.StatusBadRequest)
+			render.JSON(w, r, ErrBadRequest)
+			return
 		}
 
 		if !isWebSocketUpgrade(r) {
@@ -141,7 +157,7 @@ func getConnections(ctx context.Context, trafficManager *trafficcontrol.Manager)
 			if encodeErr != nil {
 				return encodeErr
 			}
-			return wsutil.WriteServerText(conn, buf.Bytes())
+			return writeWebSocketServerText(conn, buf.Bytes())
 		}
 
 		if err = sendSnapshot(); err != nil {

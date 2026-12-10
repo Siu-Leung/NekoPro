@@ -16,6 +16,28 @@ internal class GroupNodeDnsPlan(private val warn: (String) -> Unit = {}) {
     private val domainGroups = LinkedHashMap<String, LinkedHashSet<Long>>()
     private val defaultDomains = LinkedHashSet<String>()
 
+    internal class Snapshot(
+        val resolvers: Map<Long, Any>,
+        val domainGroups: Map<String, Set<Long>>,
+        val defaultDomains: Set<String>,
+    )
+
+    internal fun snapshot(): Snapshot = Snapshot(
+        resolvers = LinkedHashMap<Long, Any>(resolvers),
+        domainGroups = domainGroups.mapValues { (_, v) -> LinkedHashSet(v) },
+        defaultDomains = LinkedHashSet(defaultDomains),
+    )
+
+    @Suppress("UNCHECKED_CAST")
+    internal fun restore(snapshot: Snapshot) {
+        resolvers.clear()
+        snapshot.resolvers.forEach { (k, v) -> resolvers[k] = v as Resolver }
+        domainGroups.clear()
+        snapshot.domainGroups.forEach { (k, v) -> domainGroups[k] = LinkedHashSet(v) }
+        defaultDomains.clear()
+        defaultDomains.addAll(snapshot.defaultDomains)
+    }
+
     val servers: List<DNSServerOptions>
         get() = resolvers.values.flatMap { it.servers }
 

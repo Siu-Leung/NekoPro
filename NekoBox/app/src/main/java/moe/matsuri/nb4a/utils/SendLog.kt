@@ -54,7 +54,7 @@ object SendLog {
         }
 
         try {
-            val process = ProcessBuilder("logcat", "-d")
+            val process = ProcessBuilder("logcat", "-d", "-t", "5000")
                 .redirectErrorStream(true)
                 .start()
             try {
@@ -76,7 +76,8 @@ object SendLog {
 
         logFile.appendText("\n")
         val nekoLog = File(SagerNet.application.cacheDir, "neko.log")
-        if (nekoLog.exists()) {
+        val rotatedNekoLog = File(SagerNet.application.cacheDir, "neko.log.1")
+        if (nekoLog.exists() || rotatedNekoLog.exists()) {
             try {
                 val nekoText = String(getNekoLog(512 * 1024), Charsets.UTF_8)
                 logFile.appendText(sanitizeChunk(nekoText))
@@ -107,40 +108,64 @@ object SendLog {
         }
     }
 
-    // Get log bytes from neko.log
+    private fun tailFileBytes(file: File, maxBytes: Long): ByteArray {
+        if (!file.isFile) return ByteArray(0)
+        val len = file.length()
+        if (len <= 0L) return ByteArray(0)
+        return FileInputStream(file).use { stream ->
+            var skipped = false
+            if (maxBytes in 1 until len) {
+                var remaining = len - maxBytes
+                while (remaining > 0) {
+                    val n = stream.skip(remaining)
+                    if (n <= 0) break
+                    remaining -= n
+                }
+                skipped = true
+            }
+            val bytes = stream.readBytes()
+            if (!skipped || bytes.isEmpty()) return@use bytes
+            // WHY: When tailing the last `maxBytes` of a larger ring log, the slice boundary
+            // lands inside an arbitrary line (or mid-UTF8/ANSI sequence). Advance to the next
+            // newline when one exists so the log console always starts cleanly on a whole line.
+            val firstNewline = bytes.indexOf('\n'.code.toByte())
+            if (firstNewline in 0 until bytes.lastIndex) {
+                return@use bytes.copyOfRange(firstNewline + 1, bytes.size)
+            }
+            var start = 0
+            while (start < bytes.size && start < 3 && (bytes[start].toInt() and 0xC0) == 0x80) {
+                start++
+            }
+            if (start > 0) bytes.copyOfRange(start, bytes.size) else bytes
+        }
+    }
+
+    internal fun readCombinedNekoLogs(cacheDir: File, maxBytes: Long): ByteArray {
+        val current = File(cacheDir, "neko.log")
+        val rotated = File(cacheDir, "neko.log.1")
+        val currentLen = if (current.isFile) current.length() else 0L
+        if (maxBytes > 0L && currentLen >= maxBytes) {
+            return tailFileBytes(current, maxBytes)
+        }
+        val rotatedBudget = if (maxBytes > 0L) (maxBytes - currentLen).coerceAtLeast(0L) else 0L
+        val rotatedBytes = if (rotated.isFile && (maxBytes <= 0L || rotatedBudget > 0L)) {
+            tailFileBytes(rotated, rotatedBudget)
+        } else {
+            ByteArray(0)
+        }
+        val currentBytes = if (current.isFile) tailFileBytes(current, 0L) else ByteArray(0)
+        if (rotatedBytes.isEmpty()) return currentBytes
+        if (currentBytes.isEmpty()) return rotatedBytes
+        return ByteArray(rotatedBytes.size + currentBytes.size).apply {
+            System.arraycopy(rotatedBytes, 0, this, 0, rotatedBytes.size)
+            System.arraycopy(currentBytes, 0, this, rotatedBytes.size, currentBytes.size)
+        }
+    }
+
+    // Get log bytes from neko.log (merging rotated neko.log.1 when present)
     fun getNekoLog(max: Long): ByteArray {
         return try {
-            val file = File(
-                SagerNet.application.cacheDir,
-                "neko.log"
-            )
-            val len = file.length()
-            FileInputStream(file).use { stream ->
-                var skipped = false
-                if (max in 1 until len) {
-                    var remaining = len - max
-                    while (remaining > 0) {
-                        val n = stream.skip(remaining)
-                        if (n <= 0) break
-                        remaining -= n
-                    }
-                    skipped = true
-                }
-                val bytes = stream.readBytes()
-                if (!skipped || bytes.isEmpty()) return@use bytes
-                // WHY: When tailing the last `max` bytes of a larger ring log, the slice boundary
-                // lands inside an arbitrary line (or mid-UTF8/ANSI sequence). Advance to the next
-                // newline when one exists so the log console always starts cleanly on a whole line.
-                val firstNewline = bytes.indexOf('\n'.code.toByte())
-                if (firstNewline in 0 until bytes.lastIndex) {
-                    return@use bytes.copyOfRange(firstNewline + 1, bytes.size)
-                }
-                var start = 0
-                while (start < bytes.size && start < 3 && (bytes[start].toInt() and 0xC0) == 0x80) {
-                    start++
-                }
-                if (start > 0) bytes.copyOfRange(start, bytes.size) else bytes
-            }
+            readCombinedNekoLogs(SagerNet.application.cacheDir, max)
         } catch (e: Exception) {
             e.stackTraceToString().toByteArray()
         }

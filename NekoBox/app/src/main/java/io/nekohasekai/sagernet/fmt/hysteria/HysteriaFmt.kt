@@ -35,7 +35,7 @@ fun parseHysteria1(url: String): HysteriaBean {
             authPayload = it
         }
         link.queryParameter("insecure")?.also {
-            allowInsecure = it == "1" || it == "true"
+            allowInsecure = it == "1" || it.equals("true", ignoreCase = true)
         }
         link.queryParameter("upmbps")?.also {
             uploadMbps = it.toIntOrNull() ?: uploadMbps
@@ -60,6 +60,7 @@ fun parseHysteria1(url: String): HysteriaBean {
                 }
             }
         }
+        serverPort = getFirstPort(serverPorts!!)
     }
 }
 
@@ -84,21 +85,14 @@ fun parseHysteria2(url: String): HysteriaBean {
         link.queryParameter("sni")?.also {
             sni = it
         }
+        val hasUnsupportedPin = !link.queryParameter("pinSHA256").isNullOrBlank()
         link.queryParameter("insecure")?.also {
-            allowInsecure = it == "1" || it == "true"
+            allowInsecure = !hasUnsupportedPin && (it == "1" || it.equals("true", ignoreCase = true))
         }
-//        link.queryParameter("upmbps")?.also {
-//            uploadMbps = it.toIntOrNull() ?: uploadMbps
-//        }
-//        link.queryParameter("downmbps")?.also {
-//            downloadMbps = it.toIntOrNull() ?: downloadMbps
-//        }
         link.queryParameter("obfs-password")?.also {
             obfuscation = it
         }
-//        link.queryParameter("pinSHA256")?.also {
-//            // TODO your box do not support it
-//        }
+        serverPort = getFirstPort(serverPorts!!)
     }
 }
 
@@ -201,6 +195,17 @@ fun JSONObject.parseHysteria1Json(): HysteriaBean {
         streamReceiveWindow = getIntNya("recv_window_conn")
         connectionReceiveWindow = getIntNya("recv_window")
         disableMtuDiscovery = getBool("disable_mtu_discovery")
+        serverPort = getFirstPort(serverPorts.orEmpty())
+    }
+}
+
+internal fun HysteriaBean.resolveHysteria1ServerEndpoint(): String {
+    val isMapped = finalAddress == LOCALHOST && finalPort in 1..65535 &&
+        (serverAddress != LOCALHOST || finalPort != getFirstPort(serverPorts.orEmpty()))
+    return if (isMapped) {
+        "${finalAddress!!.wrapIPV6Host()}:$finalPort"
+    } else {
+        displayAddress()
     }
 }
 
@@ -209,7 +214,7 @@ fun HysteriaBean.buildHysteria1Config(port: Int, cacheFile: (() -> File)?): Stri
         throw Exception("error version: $protocolVersion")
     }
     return JSONObject().apply {
-        put("server", displayAddress())
+        put("server", resolveHysteria1ServerEndpoint())
         when (protocol) {
             HysteriaBean.PROTOCOL_FAKETCP -> {
                 put("protocol", "faketcp")
@@ -270,7 +275,8 @@ fun getFirstPort(portStr: String): Int {
         .substringBefore("-")
         .substringBefore(":")
         .trim()
-        .toIntOrNull() ?: 443
+        .toIntOrNull()
+        ?.takeIf { it in 1..65535 } ?: 443
 }
 
 fun HysteriaBean.canUseSingBox(): Boolean {
@@ -278,18 +284,31 @@ fun HysteriaBean.canUseSingBox(): Boolean {
     return true
 }
 
-fun buildSingBoxOutboundHysteriaBean(bean: HysteriaBean): SingBoxOptions.SingBoxOption {
+fun buildSingBoxOutboundHysteriaBean(
+    bean: HysteriaBean,
+    globalAllowInsecure: Boolean = DataStore.globalAllowInsecure,
+): SingBoxOptions.SingBoxOption {
+    val rawPorts = bean.serverPorts?.trim().orEmpty()
+    val singlePort = rawPorts.toIntOrNull()
+    val hopPorts = if (singlePort != null) {
+        require(singlePort in 1..65535) { "Invalid Hysteria server port: $singlePort" }
+        null
+    } else {
+        hopPortsToSingboxList(rawPorts).also {
+            require(it.isNotEmpty()) { "Invalid Hysteria server ports: '$rawPorts'" }
+        }
+    }
+    val validHopInterval = (bean.hopInterval ?: 10).takeIf { it > 0 } ?: 10
     return when (bean.protocolVersion) {
         1 -> SingBoxOptions.Outbound_HysteriaOptions().apply {
             type = "hysteria"
             server = bean.serverAddress
-            val port = bean.serverPorts!!.toIntOrNull()
-            if (port != null) {
-                server_port = port
+            if (singlePort != null) {
+                server_port = singlePort
             } else {
-                server_ports = hopPortsToSingboxList(bean.serverPorts!!)
+                server_ports = hopPorts
+                hop_interval = "${validHopInterval}s"
             }
-            hop_interval = "${bean.hopInterval}s"
             up_mbps = bean.uploadMbps
             down_mbps = bean.downloadMbps
             obfs = bean.obfuscation
@@ -314,7 +333,7 @@ fun buildSingBoxOutboundHysteriaBean(bean: HysteriaBean): SingBoxOptions.SingBox
                 if (bean.caText!!.isNotBlank()) {
                     certificate = bean.caText
                 }
-                insecure = bean.allowInsecure == true || DataStore.globalAllowInsecure
+                insecure = bean.allowInsecure == true || globalAllowInsecure
                 enabled = true
             }
         }
@@ -322,13 +341,12 @@ fun buildSingBoxOutboundHysteriaBean(bean: HysteriaBean): SingBoxOptions.SingBox
         2 -> SingBoxOptions.Outbound_Hysteria2Options().apply {
             type = "hysteria2"
             server = bean.serverAddress
-            val port = bean.serverPorts!!.toIntOrNull()
-            if (port != null) {
-                server_port = port
+            if (singlePort != null) {
+                server_port = singlePort
             } else {
-                server_ports = hopPortsToSingboxList(bean.serverPorts!!)
+                server_ports = hopPorts
+                hop_interval = "${validHopInterval}s"
             }
-            hop_interval = "${bean.hopInterval}s"
             up_mbps = bean.uploadMbps
             down_mbps = bean.downloadMbps
             if (bean.obfuscation!!.isNotBlank()) {
@@ -353,12 +371,12 @@ fun buildSingBoxOutboundHysteriaBean(bean: HysteriaBean): SingBoxOptions.SingBox
                 if (bean.caText!!.isNotBlank()) {
                     certificate = bean.caText
                 }
-                insecure = bean.allowInsecure == true || DataStore.globalAllowInsecure
+                insecure = bean.allowInsecure == true || globalAllowInsecure
                 enabled = true
             }
         }
 
-        else -> error("error_version $bean.protocolVersion")
+        else -> error("error_version ${bean.protocolVersion}")
     }
 }
 

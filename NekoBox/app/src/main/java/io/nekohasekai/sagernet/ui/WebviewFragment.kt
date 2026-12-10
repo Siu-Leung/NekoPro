@@ -70,29 +70,34 @@ private const val DUPLICATE_CONNECT_LOAD_GUARD_MS = 1500L
 private val WORKBOX_SCRIPT_REGEX = Regex("""^.*/workbox-[0-9a-zA-Z_-]+\.js$""")
 private val MULTI_SLASH_REGEX = Regex("""/+""")
 
-private const val SELF_DESTRUCT_SW_JS = """self.addEventListener('install', () => { self.skipWaiting(); });
-self.addEventListener('activate', (event) => {
-  event.waitUntil((async () => {
-    try {
-      const keys = await caches.keys();
-      await Promise.all(keys.map((k) => caches.delete(k)));
-    } catch (_) {}
-    try {
-      await self.registration.unregister();
-    } catch (_) {}
-  })());
+private const val SELF_DESTRUCT_SW_JS = """self.addEventListener('install', function() { self.skipWaiting(); });
+self.addEventListener('activate', function(event) {
+  event.waitUntil(
+    Promise.resolve().then(function() {
+      if (typeof caches === 'undefined' || !caches.keys) return;
+      return caches.keys().then(function(keys) {
+        return Promise.all(keys.map(function(k) { return caches.delete(k); }));
+      });
+    }).catch(function() {}).then(function() {
+      if (self.registration && self.registration.unregister) {
+        return self.registration.unregister();
+      }
+    }).catch(function() {})
+  );
 });
 """
 
-private const val NEUTRALIZE_REGISTER_SW_JS = """(async () => {
+private const val NEUTRALIZE_REGISTER_SW_JS = """(function() {
   try {
     if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
-      const regs = await navigator.serviceWorker.getRegistrations();
-      await Promise.all(regs.map((r) => r.unregister()));
+      navigator.serviceWorker.getRegistrations().then(function(regs) {
+        return Promise.all(regs.map(function(r) { return r.unregister(); }));
+      }).catch(function() {});
     }
     if (typeof caches !== 'undefined' && caches.keys) {
-      const keys = await caches.keys();
-      await Promise.all(keys.map((k) => caches.delete(k)));
+      caches.keys().then(function(keys) {
+        return Promise.all(keys.map(function(k) { return caches.delete(k); }));
+      }).catch(function() {});
     }
   } catch (_) {}
 })();
@@ -283,6 +288,21 @@ internal fun hasDisallowedLocalBootstrapParams(targetUrl: String): Boolean {
 }
 
 /**
+ * Returns `true` only when [effectiveUrl] targets the local loopback Clash dashboard origin,
+ * ensuring the `nekopro_clash_auth` cookie is never seeded for external third-party dashboards.
+ */
+internal fun shouldSeedLocalAuthCookie(effectiveUrl: String): Boolean =
+    isLocalDashboardUrl(effectiveUrl)
+
+/**
+ * Evaluates whether a WebView navigation to [targetUrl] must be blocked unconditionally.
+ * Enforces [hasDisallowedLocalBootstrapParams] on any local origin regardless of whether
+ * [configuredUrl] is local or external.
+ */
+internal fun shouldBlockLocalBootstrapNavigation(targetUrl: String): Boolean =
+    isSameLocalDashboardOrigin(targetUrl) && hasDisallowedLocalBootstrapParams(targetUrl)
+
+/**
  * Builds the effective WebView URL for the Clash dashboard.
  * Local dashboard URLs are routed to isolated `/panel/metacubexd/` or `/panel/yacd/` subpaths
  * (escaping any legacy `/ui/` ServiceWorker scope) with URL-encoded loopback bootstrap parameters
@@ -443,7 +463,7 @@ internal fun buildLocalSecretSyncScript(
                                     if (entry.baseURL !== canonicalUrl || entry.secret !== secret) {
                                         yacdChanged = true;
                                     }
-                                    backends.push({ ...entry, baseURL: canonicalUrl, secret: secret });
+                                    backends.push(Object.assign({}, entry, { baseURL: canonicalUrl, secret: secret }));
                                 } else {
                                     yacdChanged = true;
                                 }
@@ -575,7 +595,7 @@ internal fun buildLocalSecretSyncScript(
                         return origSend.apply(this, arguments);
                     };
                 }
-                if (typeof window.WebSocket === 'function') {
+                if (typeof window.WebSocket === 'function' && typeof Proxy === 'function' && typeof Reflect !== 'undefined') {
                     const NativeWebSocket = window.WebSocket;
                     window.WebSocket = new Proxy(NativeWebSocket, {
                         construct(Target, args, newTarget) {
@@ -844,6 +864,16 @@ class WebviewFragment : ToolbarFragment(R.layout.layout_webview), Toolbar.OnMenu
         }.onFailure { Logs.w(it) }
     }
 
+    private fun clearLocalAuthCookies() {
+        runCatching {
+            val cookieManager = CookieManager.getInstance()
+            val expiredCookie = "$CLASH_AUTH_COOKIE_NAME=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"
+            cookieManager.setCookie(LOCAL_DASHBOARD_BASE_URL, expiredCookie)
+            cookieManager.setCookie(LOCAL_DASHBOARD_ALT_BASE_URL, expiredCookie)
+            cookieManager.flush()
+        }.onFailure { Logs.w(it) }
+    }
+
     /**
      * Registers `DOCUMENT_START_SCRIPT` scoped strictly to local loopback controller origins so
      * `localStorage` and loopback `fetch`/`WebSocket` wrappers run before the SPA's ES modules
@@ -873,7 +903,7 @@ class WebviewFragment : ToolbarFragment(R.layout.layout_webview), Toolbar.OnMenu
         forceControllerReload: Boolean = false,
     ) {
         val effectiveUrl = resolveEffectiveConfiguredUrl(configuredUrl)
-        if (!isAllowedDashboardUrl(effectiveUrl)) {
+        if (!isAllowedDashboardUrl(effectiveUrl) || shouldBlockLocalBootstrapNavigation(effectiveUrl)) {
             Logs.w("Blocked disallowed dashboard URL")
             return
         }
@@ -952,7 +982,11 @@ class WebviewFragment : ToolbarFragment(R.layout.layout_webview), Toolbar.OnMenu
                     // allowed to open loopback `http://127.0.0.1:9090` and `ws://127.0.0.1:9090` streams.
                     WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 }
-                seedLocalAuthCookies(secret)
+                if (shouldSeedLocalAuthCookie(effectiveUrl)) {
+                    seedLocalAuthCookies(secret)
+                } else {
+                    clearLocalAuthCookies()
+                }
                 installDocumentStartScript(effectiveUrl, secret)
                 lastControllerLoadDispatchedAtMs = SystemClock.elapsedRealtime()
                 mWebView.loadUrl(buildDashboardUrl(effectiveUrl, secret, DataStore.dashboardPanel))
@@ -1059,11 +1093,11 @@ class WebviewFragment : ToolbarFragment(R.layout.layout_webview), Toolbar.OnMenu
                     }
                     return true
                 }
+                if (shouldBlockLocalBootstrapNavigation(targetUrl)) {
+                    Logs.w("Blocked local dashboard URL with non-local bootstrap parameters")
+                    return true
+                }
                 if (isLocalDashboardUrl(DataStore.yacdURL)) {
-                    if (isSameLocalDashboardOrigin(targetUrl) && hasDisallowedLocalBootstrapParams(targetUrl)) {
-                        Logs.w("Blocked local dashboard URL with non-local bootstrap parameters")
-                        return true
-                    }
                     if (!isSameLocalDashboardOrigin(targetUrl)) {
                         if (isForMainFrame || hasGesture) {
                             runCatching {
@@ -1072,6 +1106,8 @@ class WebviewFragment : ToolbarFragment(R.layout.layout_webview), Toolbar.OnMenu
                         }
                         return true
                     }
+                } else if (!isSameLocalDashboardOrigin(targetUrl)) {
+                    clearLocalAuthCookies()
                 }
                 return false
             }
@@ -1120,6 +1156,9 @@ class WebviewFragment : ToolbarFragment(R.layout.layout_webview), Toolbar.OnMenu
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                if (!url.isNullOrBlank() && !isLocalDashboardUrl(url)) {
+                    clearLocalAuthCookies()
+                }
                 syncSecretIntoActivePage(view, url, isPostFinishFallback = false)
             }
 
@@ -1299,7 +1338,13 @@ class WebviewFragment : ToolbarFragment(R.layout.layout_webview), Toolbar.OnMenu
                     .show()
             }
             R.id.close -> {
-                mWebView.loadUrl("about:blank")
+                loadJob?.cancel()
+                loadJob = null
+                clearLocalAuthCookies()
+                if (::mWebView.isInitialized) {
+                    mWebView.stopLoading()
+                    mWebView.loadUrl("about:blank")
+                }
             }
         }
         return true
@@ -1308,6 +1353,7 @@ class WebviewFragment : ToolbarFragment(R.layout.layout_webview), Toolbar.OnMenu
     override fun onDestroyView() {
         loadJob?.cancel()
         loadJob = null
+        clearLocalAuthCookies()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             runCatching { ServiceWorkerController.getInstance().setServiceWorkerClient(null) }
         }

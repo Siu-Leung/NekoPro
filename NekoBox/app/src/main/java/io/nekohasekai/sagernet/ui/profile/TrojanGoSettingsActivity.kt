@@ -32,6 +32,8 @@ class TrojanGoSettingsActivity : ProfileSettingsActivity<TrojanGoBean>() {
             DataStore.serverPassword1 = encryption!!.substringAfter(":")
         } else {
             DataStore.serverEncryption = encryption!!
+            DataStore.serverMethod = ""
+            DataStore.serverPassword1 = ""
         }
     }
 

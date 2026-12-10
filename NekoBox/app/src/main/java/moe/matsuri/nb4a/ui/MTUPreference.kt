@@ -23,9 +23,12 @@ class MTUPreference
         dialogLayoutResource = R.layout.layout_mtu_help
     }
 
+    private var boundItemView: java.lang.ref.WeakReference<View>? = null
+
     override fun onBindViewHolder(holder: PreferenceViewHolder) {
         super.onBindViewHolder(holder)
         val itemView: View = holder.itemView
+        boundItemView?.get()?.takeIf { it !== itemView }?.setOnLongClickListener(null)
         itemView.setOnLongClickListener {
             val view = EditText(context).apply {
                 inputType = EditorInfo.TYPE_CLASS_NUMBER
@@ -40,12 +43,22 @@ class MTUPreference
                         Toast.makeText(context, "MTU must be between 1000 and 10000", Toast.LENGTH_SHORT).show()
                         return@setPositiveButton
                     }
-                    value = mtu.toString()
+                    val nextValue = mtu.toString()
+                    if (callChangeListener(nextValue)) {
+                        value = nextValue
+                    }
                 }
                 .setNegativeButton(android.R.string.cancel, null)
                 .show()
             true
         }
+        boundItemView = java.lang.ref.WeakReference(itemView)
+    }
+
+    override fun onDetached() {
+        boundItemView?.get()?.setOnLongClickListener(null)
+        boundItemView = null
+        super.onDetached()
     }
 
 }

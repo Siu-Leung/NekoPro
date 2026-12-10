@@ -21,10 +21,10 @@ func (c *CacheFile) RDRCTimeout() time.Duration {
 
 func (c *CacheFile) LoadRDRC(transportName string, qName string, qType uint16) (rejected bool) {
 	c.saveRDRCAccess.RLock()
-	rejected, cached := c.saveRDRC[saveCacheKey{transportName, qName, qType}]
+	_, cached := c.saveRDRC[saveCacheKey{transportName, qName, qType}]
 	c.saveRDRCAccess.RUnlock()
 	if cached {
-		return
+		return true
 	}
 	key := buf.Get(2 + len(qName))
 	binary.BigEndian.PutUint16(key, qType)
@@ -42,6 +42,10 @@ func (c *CacheFile) LoadRDRC(transportName string, qName string, qType uint16) (
 		}
 		content := bucket.Get(key)
 		if content == nil {
+			return nil
+		}
+		if len(content) < 8 {
+			deleteCache = true
 			return nil
 		}
 		expiresAt := time.Unix(int64(binary.BigEndian.Uint64(content)), 0)
@@ -72,10 +76,20 @@ func (c *CacheFile) LoadRDRC(transportName string, qName string, qType uint16) (
 }
 
 func (c *CacheFile) SaveRDRC(transportName string, qName string, qType uint16) error {
+	return c.saveRDRCWithGeneration(transportName, qName, qType, nil)
+}
+
+func (c *CacheFile) saveRDRCWithGeneration(transportName string, qName string, qType uint16, expectedGeneration *uint64) error {
+	if expectedGeneration != nil && c.rdrcGen.Load() != *expectedGeneration {
+		return nil
+	}
 	expiresAt := buf.Get(8)
 	defer buf.Put(expiresAt)
 	binary.BigEndian.PutUint64(expiresAt, uint64(time.Now().Add(c.rdrcTimeout).Unix()))
 	return c.batch(func(tx *bbolt.Tx) error {
+		if expectedGeneration != nil && c.rdrcGen.Load() != *expectedGeneration {
+			return nil
+		}
 		bucket, err := c.createBucket(tx, bucketRDRC)
 		if err != nil {
 			return err
@@ -95,15 +109,18 @@ func (c *CacheFile) SaveRDRC(transportName string, qName string, qType uint16) e
 func (c *CacheFile) SaveRDRCAsync(transportName string, qName string, qType uint16, logger logger.Logger) {
 	saveKey := saveCacheKey{transportName, qName, qType}
 	c.saveRDRCAccess.Lock()
-	c.saveRDRC[saveKey] = true
+	gen := c.rdrcGen.Load()
+	c.saveRDRC[saveKey] = gen
 	c.saveRDRCAccess.Unlock()
 	go func() {
-		err := c.SaveRDRC(transportName, qName, qType)
+		err := c.saveRDRCWithGeneration(transportName, qName, qType, &gen)
 		if err != nil {
 			logger.Warn("save RDRC: ", err)
 		}
 		c.saveRDRCAccess.Lock()
-		delete(c.saveRDRC, saveKey)
+		if currentGen, ok := c.saveRDRC[saveKey]; ok && currentGen == gen && c.rdrcGen.Load() == gen {
+			delete(c.saveRDRC, saveKey)
+		}
 		c.saveRDRCAccess.Unlock()
 	}()
 }

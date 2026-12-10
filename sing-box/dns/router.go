@@ -67,6 +67,7 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.DNSOp
 		rawRules:              make([]option.DNSRule, 0, len(options.Rules)),
 		rules:                 make([]adapter.DNSRule, 0, len(options.Rules)),
 		defaultDomainStrategy: C.DomainStrategy(options.Strategy),
+		platformInterface:     service.FromContext[adapter.PlatformInterface](ctx),
 	}
 	for _, server := range options.Servers {
 		if legacy, ok := server.Options.(interface{ HasLegacyDNSStrategy() bool }); ok && legacy.HasLegacyDNSStrategy() {
@@ -1469,7 +1470,9 @@ func (r *Router) ClearCache() {
 	if r.platformInterface != nil {
 		r.platformInterface.ClearDNSCache()
 	}
-	service.FromContext[adapter.NetworkManager](r.ctx).FlushSystemDNSCache()
+	if networkManager := service.FromContext[adapter.NetworkManager](r.ctx); networkManager != nil {
+		networkManager.FlushSystemDNSCache()
+	}
 	if r.dnsReverseMapping != nil {
 		r.dnsReverseMapping.Purge()
 	}
@@ -1495,6 +1498,12 @@ func (r *Router) LookupECHPublicName(domain string) string {
 }
 
 func (r *Router) ResetNetwork() {
+	if r.client != nil {
+		r.client.ClearCache()
+	}
+	if r.transport == nil {
+		return
+	}
 	for _, transport := range r.transport.Transports() {
 		transport.Reset()
 	}

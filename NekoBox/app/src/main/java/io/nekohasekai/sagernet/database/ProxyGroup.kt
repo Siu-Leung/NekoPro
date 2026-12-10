@@ -171,6 +171,9 @@ data class ProxyGroup(
         @Query("DELETE FROM proxy_groups")
         fun reset()
 
+        @Query("UPDATE proxy_groups SET userOrder = :userOrder WHERE id = :groupId")
+        fun updateUserOrder(groupId: Long, userOrder: Long): Int
+
         @Insert
         fun insert(groupList: List<ProxyGroup>)
 

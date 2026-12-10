@@ -35,9 +35,18 @@ object CrashHandler : Thread.UncaughtExceptionHandler {
         } catch (e: Exception) {
         }
 
-        ProcessPhoenix.triggerRebirth(app, Intent(app, BlankActivity::class.java).apply {
-            putExtra("sendLog", "NB4A Crash")
-        })
+        try {
+            ProcessPhoenix.triggerRebirth(app, Intent(app, BlankActivity::class.java).apply {
+                putExtra("sendLog", "NB4A Crash")
+            })
+        } catch (e: Throwable) {
+            try {
+                Log.e("CrashHandler", "ProcessPhoenix rebirth failed", e)
+            } catch (_: Throwable) {
+            }
+            android.os.Process.killProcess(android.os.Process.myPid())
+            System.exit(10)
+        }
     }
 
     fun formatThrowable(throwable: Throwable): String {
@@ -100,7 +109,7 @@ object CrashHandler : Thread.UncaughtExceptionHandler {
         try {
             val sensitiveKeys = setOf(
                 "password", "psk", "secret", "key", "token", "uuid", "cert", "private",
-                "auth", "url", "link", "dns", "config", "custom", "yacd"
+                "auth", "url", "link", "dns", "config", "custom", "yacd", "individual"
             )
             report += "Settings: \n"
             for (pair in PublicDatabase.kvPairDao.all()) {

@@ -108,8 +108,17 @@ data class RuleEntity(
         @Insert
         fun insert(rules: List<RuleEntity>)
 
+        @Query("UPDATE rules SET userOrder = :userOrder WHERE id = :ruleId")
+        fun updateUserOrder(ruleId: Long, userOrder: Long): Int
+
+        @Query("UPDATE rules SET enabled = :enabled WHERE id = :ruleId")
+        fun updateEnabled(ruleId: Long, enabled: Boolean): Int
+
         @Query("SELECT * FROM rules WHERE outbound IN (:outboundIds)")
         fun getRulesByOutbounds(outboundIds: List<Long>): List<RuleEntity>
+
+        @Query("UPDATE rules SET enabled = 0 WHERE outbound IN (:outboundIds)")
+        fun disableRulesForDeletedProfiles(outboundIds: List<Long>): Int
 
         @Query("UPDATE rules SET outbound = 0 WHERE outbound IN (:outboundIds)")
         fun resetOutboundForDeletedProfiles(outboundIds: List<Long>): Int

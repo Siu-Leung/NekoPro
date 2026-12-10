@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"net/netip"
 	"net/url"
+	"sync"
 	"time"
 
 	connectip "github.com/metacubex/connect-ip-go"
@@ -33,9 +34,47 @@ type IpConn interface {
 	Close() error
 }
 
+const (
+	clientCertLifetime      = 24 * time.Hour
+	clientCertClockSkew     = 5 * time.Minute
+	clientCertRefreshMargin = 1 * time.Hour
+)
+
+type clientCertCache struct {
+	privKey   *ecdsa.PrivateKey
+	now       func() time.Time
+	mu        sync.Mutex
+	cert      *tls.Certificate
+	expiresAt time.Time
+}
+
+func (c *clientCertCache) get() (*tls.Certificate, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	now := c.now()
+	if c.cert != nil && now.Add(clientCertRefreshMargin).Before(c.expiresAt) {
+		return c.cert, nil
+	}
+	der, err := generateCertAt(c.privKey, now)
+	if err != nil {
+		return nil, err
+	}
+	c.cert = &tls.Certificate{
+		Certificate: der,
+		PrivateKey:  c.privKey,
+	}
+	c.expiresAt = now.Add(clientCertLifetime)
+	return c.cert, nil
+}
+
 // PrepareTlsConfig creates a TLS configuration using the provided certificate and SNI (Server Name Indication).
 // It also verifies the peer's public key against the provided public key.
 func PrepareTlsConfig(privKey *ecdsa.PrivateKey, peerPubKey *ecdsa.PublicKey, sni string, insecure bool) (*tls.Config, error) {
+	return prepareTlsConfig(privKey, peerPubKey, sni, insecure, time.Now)
+}
+
+func prepareTlsConfig(privKey *ecdsa.PrivateKey, peerPubKey *ecdsa.PublicKey, sni string, insecure bool, nowFn func() time.Time) (*tls.Config, error) {
 	verfiyCert := func(cert *x509.Certificate) error {
 		if _, ok := cert.PublicKey.(*ecdsa.PublicKey); !ok {
 			// we only support ECDSA
@@ -55,17 +94,17 @@ func PrepareTlsConfig(privKey *ecdsa.PrivateKey, peerPubKey *ecdsa.PublicKey, sn
 		return nil
 	}
 
-	cert, err := GenerateCert(privKey)
-	if err != nil {
+	certCache := &clientCertCache{
+		privKey: privKey,
+		now:     nowFn,
+	}
+	if _, err := certCache.get(); err != nil {
 		return nil, fmt.Errorf("failed to generate cert: %v", err)
 	}
 
 	tlsConfig := &tls.Config{
-		Certificates: []tls.Certificate{
-			{
-				Certificate: cert,
-				PrivateKey:  privKey,
-			},
+		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			return certCache.get()
 		},
 		ServerName: sni,
 		NextProtos: []string{http3.NextProtoH3},
@@ -88,17 +127,21 @@ func PrepareTlsConfig(privKey *ecdsa.PrivateKey, peerPubKey *ecdsa.PublicKey, sn
 	return tlsConfig, nil
 }
 
-func GenerateCert(privKey *ecdsa.PrivateKey) ([][]byte, error) {
+func generateCertAt(privKey *ecdsa.PrivateKey, now time.Time) ([][]byte, error) {
 	cert, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
 		SerialNumber: big.NewInt(0),
-		NotBefore:    time.Now(),
-		NotAfter:     time.Now().Add(1 * 24 * time.Hour),
+		NotBefore:    now.Add(-clientCertClockSkew),
+		NotAfter:     now.Add(clientCertLifetime),
 	}, &x509.Certificate{}, &privKey.PublicKey, privKey)
 	if err != nil {
 		return nil, err
 	}
 
 	return [][]byte{cert}, nil
+}
+
+func GenerateCert(privKey *ecdsa.PrivateKey) ([][]byte, error) {
+	return generateCertAt(privKey, time.Now())
 }
 
 // ConnectTunnel establishes a QUIC connection and sets up a Connect-IP tunnel with the provided endpoint.

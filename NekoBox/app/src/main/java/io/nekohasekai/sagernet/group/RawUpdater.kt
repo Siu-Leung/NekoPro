@@ -621,6 +621,7 @@ object RawUpdater : GroupUpdater() {
         val serviceCanStop: Boolean,
         val activeSelectedBefore: Long,
         val activeCurrentBefore: Long,
+        val nextSelectedProxy: Long?,
         val activeProfileInThisGroup: Boolean,
         val changed: Int,
         val added: List<String>,
@@ -758,12 +759,14 @@ object RawUpdater : GroupUpdater() {
             }
 
             val currentSelected = DataStore.selectedProxy
-            if (currentSelected != 0L && currentSelected in deletedIds) {
-                DataStore.selectedProxy = if (serviceCanStop) {
+            val nextSelectedProxy = if (currentSelected != 0L && currentSelected in deletedIds) {
+                if (serviceCanStop) {
                     SagerDatabase.proxyDao.getByGroup(liveGroup.id).firstOrNull()?.id ?: 0L
                 } else {
                     0L
                 }
+            } else {
+                null
             }
 
             SagerDatabase.groupDao.updateGroup(mergedGroup)
@@ -775,6 +778,7 @@ object RawUpdater : GroupUpdater() {
                 serviceCanStop = serviceCanStop,
                 activeSelectedBefore = activeSelectedBefore,
                 activeCurrentBefore = activeCurrentBefore,
+                nextSelectedProxy = nextSelectedProxy,
                 activeProfileInThisGroup = activeProfileInThisGroup,
                 changed = changed,
                 added = added,
@@ -788,14 +792,22 @@ object RawUpdater : GroupUpdater() {
         return SubscriptionCommitOutcome(
             committedCount = proxies.size,
             runPostCommitEffects = {
-                if (txData.deletedIds.isNotEmpty()) {
+                if (txData.nextSelectedProxy != null &&
+                    DataStore.selectedProxy == txData.activeSelectedBefore
+                ) {
+                    DataStore.selectedProxy = txData.nextSelectedProxy
+                }
+
+                val enabledRulesAffected = if (txData.deletedIds.isNotEmpty()) {
                     runCatching {
                         io.nekohasekai.sagernet.database.ProfileManager.cleanupDanglingProfileReferences(
                             deletedIds = txData.deletedIds,
                             affectedGroupIds = setOf(txData.mergedGroup.id),
                             triggerReloadIfActiveAffected = false,
                         )
-                    }.onFailure { Logs.w(it) }
+                    }.onFailure { Logs.w(it) }.getOrDefault(false)
+                } else {
+                    false
                 }
 
                 if (txData.serviceCanStop) {
@@ -824,7 +836,8 @@ object RawUpdater : GroupUpdater() {
                     if (activeDeletedOrModified ||
                         activeSelectorGraphChanged ||
                         activeGroupDnsChanged ||
-                        referencedHopOrGroupChanged
+                        referencedHopOrGroupChanged ||
+                        enabledRulesAffected
                     ) {
                         io.nekohasekai.sagernet.SagerNet.reloadService(
                             io.nekohasekai.sagernet.bg.ReloadReason.CoreConfigChanged
@@ -970,6 +983,11 @@ object RawUpdater : GroupUpdater() {
                                                 if (opts.optBool("mux")) add("mux=8")
                                             }
                                         }
+
+                                        else -> {
+                                            skippedKnownUnsupported++
+                                            return@runCatching
+                                        }
                                     }
                                 }
                                 proxies.add(ShadowsocksBean().apply {
@@ -978,6 +996,7 @@ object RawUpdater : GroupUpdater() {
                                     password = proxy.optStr("password")
                                     method = clashCipher(cipher)
                                     plugin = ssPlugin.joinToString(";")
+                                    sUoT = proxy.optBool("udp-over-tcp")
                                     name = proxy.optStr("name")
                                 })
                             }
@@ -1088,6 +1107,12 @@ object RawUpdater : GroupUpdater() {
                                                 when (sk?.toString()) {
                                                     "enabled" -> bean.enableMux = smux.optBool("enabled")
 
+                                                    "protocol" -> when (sv?.toString()?.trim()?.lowercase()) {
+                                                        "smux" -> bean.muxType = 1
+                                                        "yamux" -> bean.muxType = 2
+                                                        "h2mux" -> bean.muxType = 0
+                                                    }
+
                                                     "max-streams" -> sv?.toString()?.toIntOrNull()?.let {
                                                         bean.muxConcurrency = it
                                                     }
@@ -1100,7 +1125,7 @@ object RawUpdater : GroupUpdater() {
                                         "ech-opts" -> (rawVal as? Map<*, *>)?.also { ech ->
                                             bean.enableECH = ech.optBool("enable")
                                             ech.optStr("config")?.trim()?.takeIf { it.isNotEmpty() }?.let { cfg ->
-                                                bean.echConfig = cfg
+                                                bean.echConfig = normalizeEchConfigPem(cfg)
                                             }
                                         }
                                     }
@@ -1377,9 +1402,27 @@ object RawUpdater : GroupUpdater() {
                                         "ech-opts" -> (rawVal as? Map<*, *>)?.also { ech ->
                                             if (ech.optBool("enable")) {
                                                 ech.optStr("config")?.trim()?.takeIf { it.isNotEmpty() }?.let { cfg ->
-                                                    bean.echConfig = cfg
+                                                    bean.echConfig = normalizeEchConfigPem(cfg)
                                                 }
                                             }
+                                        }
+
+                                        "idle-session-check-interval" -> {
+                                            val v = rawVal.toString().trim()
+                                            if (v.isNotEmpty()) {
+                                                bean.idleSessionCheckInterval = if (v.all { it.isDigit() }) "${v}s" else v
+                                            }
+                                        }
+
+                                        "idle-session-timeout" -> {
+                                            val v = rawVal.toString().trim()
+                                            if (v.isNotEmpty()) {
+                                                bean.idleSessionTimeout = if (v.all { it.isDigit() }) "${v}s" else v
+                                            }
+                                        }
+
+                                        "min-idle-session" -> rawVal.toString().trim().toIntOrNull()?.let {
+                                            bean.minIdleSession = it
                                         }
                                     }
                                 }
@@ -1401,6 +1444,9 @@ object RawUpdater : GroupUpdater() {
                                         "server" -> bean.serverAddress = rawVal.toString()
                                         "port" -> bean.serverPorts = rawVal.toString()
                                         "ports" -> hopPorts = rawVal.toString()
+                                        "hop-interval" -> rawVal.toString().trim().removeSuffix("s").removeSuffix("S").trim().toIntOrNull()?.takeIf { it > 0 }?.let {
+                                            bean.hopInterval = it
+                                        }
 
                                         "obfs" -> bean.obfuscation = rawVal.toString()
 
@@ -1415,12 +1461,10 @@ object RawUpdater : GroupUpdater() {
                                             proxy.optBool(rawKey.toString())
 
                                         "up" -> bean.uploadMbps =
-                                            rawVal.toString().substringBefore(" ").toIntOrNull()
-                                                ?: 100
+                                            parseClashBandwidthMbps(rawVal.toString()) ?: 100
 
                                         "down" -> bean.downloadMbps =
-                                            rawVal.toString().substringBefore(" ").toIntOrNull()
-                                                ?: 100
+                                            parseClashBandwidthMbps(rawVal.toString()) ?: 100
 
                                         "recv-window-conn" -> bean.streamReceiveWindow =
                                             rawVal.toString().toIntOrNull() ?: 0
@@ -1459,6 +1503,9 @@ object RawUpdater : GroupUpdater() {
                                         "server" -> bean.serverAddress = rawVal.toString()
                                         "port" -> bean.serverPorts = rawVal.toString()
                                         "ports" -> hopPorts = rawVal.toString()
+                                        "hop-interval" -> rawVal.toString().trim().removeSuffix("s").removeSuffix("S").trim().toIntOrNull()?.takeIf { it > 0 }?.let {
+                                            bean.hopInterval = it
+                                        }
 
                                         "obfs-password" -> bean.obfuscation = rawVal.toString()
 
@@ -1470,10 +1517,10 @@ object RawUpdater : GroupUpdater() {
                                             proxy.optBool(rawKey.toString())
 
                                         "up" -> bean.uploadMbps =
-                                            rawVal.toString().substringBefore(" ").toIntOrNull() ?: 0
+                                            parseClashBandwidthMbps(rawVal.toString()) ?: 0
 
                                         "down" -> bean.downloadMbps =
-                                            rawVal.toString().substringBefore(" ").toIntOrNull() ?: 0
+                                            parseClashBandwidthMbps(rawVal.toString()) ?: 0
                                     }
                                 }
                                 if (bean.serverAddress.isNullOrBlank()) return@runCatching
@@ -1486,6 +1533,9 @@ object RawUpdater : GroupUpdater() {
                             "tuic" -> {
                                 val bean = TuicBean()
                                 var ip = ""
+                                var v4Token: String? = null
+                                var v5Password: String? = null
+                                var explicitVersion: Int? = null
                                 for ((rawKey, rawVal) in proxy) {
                                     if (rawVal == null) continue
                                     when (rawKey?.toString()?.replace("_", "-")) {
@@ -1493,15 +1543,17 @@ object RawUpdater : GroupUpdater() {
                                         "server" -> bean.serverAddress = rawVal.toString()
                                         "ip" -> ip = rawVal.toString()
                                         "port" -> bean.serverPort = rawVal.toString().toIntOrNull() ?: return@runCatching
+                                        "version" -> explicitVersion = rawVal.toString().trim().toIntOrNull()
 
                                         "token" -> {
-                                            bean.protocolVersion = 4
-                                            bean.token = rawVal.toString()
+                                            rawVal.toString().trim().takeIf { it.isNotEmpty() }?.let {
+                                                v4Token = it
+                                            }
                                         }
 
-                                        "uuid" -> bean.uuid = rawVal.toString()
+                                        "uuid" -> bean.uuid = rawVal.toString().trim()
 
-                                        "password" -> bean.token = rawVal.toString()
+                                        "password" -> v5Password = rawVal.toString()
 
                                         "skip-cert-verify" -> bean.allowInsecure =
                                             proxy.optBool(rawKey.toString())
@@ -1528,6 +1580,16 @@ object RawUpdater : GroupUpdater() {
 
                                         "udp-relay-mode" -> bean.udpRelayMode = rawVal.toString()
                                     }
+                                }
+                                if (!bean.uuid.isNullOrBlank()) {
+                                    bean.protocolVersion = explicitVersion ?: 5
+                                    bean.token = v5Password ?: v4Token ?: ""
+                                } else if (!v4Token.isNullOrBlank()) {
+                                    bean.protocolVersion = explicitVersion ?: 4
+                                    bean.token = v4Token
+                                } else {
+                                    bean.protocolVersion = explicitVersion ?: 5
+                                    bean.token = v5Password ?: ""
                                 }
                                 if (ip.isNotBlank()) {
                                     if (bean.sni.isNullOrBlank() && !bean.serverAddress.isNullOrBlank() && !bean.serverAddress!!.isIpAddress()) {
@@ -1656,6 +1718,9 @@ object RawUpdater : GroupUpdater() {
         }
         if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
             try {
+                if (trimmed.startsWith("{")) {
+                    parseSingBoxJsonOutboundsAndEndpoints(trimmed)?.let { return it }
+                }
                 val json = JSONTokener(trimmed).nextValue()
                 return parseJSON(json, forSubscription = forSubscription)
             } catch (e: CancellationException) {
@@ -1735,6 +1800,39 @@ object RawUpdater : GroupUpdater() {
         return null
     }
 
+    internal fun normalizeEchConfigPem(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        if (trimmed.contains("-----BEGIN ")) return trimmed
+        val compact = trimmed.filterNot { it.isWhitespace() }
+        val wrapped = compact.chunked(64).joinToString("\n")
+        return "-----BEGIN ECH CONFIGS-----\n$wrapped\n-----END ECH CONFIGS-----"
+    }
+
+    internal fun parseClashBandwidthMbps(raw: String?): Int? {
+        val text = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val match = Regex(
+            """^(\d+(?:\.\d+)?)\s*(bps|kbps|mbps|gbps|tbps|b/s|kb/s|mb/s|gb/s|k|m|g)?$""",
+            RegexOption.IGNORE_CASE,
+        ).matchEntire(text) ?: return null
+        val value = match.groupValues[1].toDoubleOrNull() ?: return null
+        if (value <= 0.0) return 0
+        val unit = match.groupValues[2].lowercase()
+        val mbps = when (unit) {
+            "", "mbps", "m" -> value
+            "gbps", "g" -> value * 1000.0
+            "tbps" -> value * 1_000_000.0
+            "kbps", "k" -> value / 1000.0
+            "bps" -> value / 1_000_000.0
+            "mb/s" -> value * 8.0
+            "gb/s" -> value * 8000.0
+            "kb/s" -> (value * 8.0) / 1000.0
+            "b/s" -> (value * 8.0) / 1_000_000.0
+            else -> value
+        }
+        return mbps.toInt().coerceAtLeast(1)
+    }
+
     fun clashCipher(cipher: String): String {
         return when (cipher) {
             "dummy" -> "none"
@@ -1783,6 +1881,42 @@ object RawUpdater : GroupUpdater() {
         return beans
     }
 
+    internal fun parseSingBoxJsonOutboundsAndEndpoints(rawJson: String): List<AbstractBean>? {
+        val elem = com.google.gson.JsonParser.parseString(rawJson)
+        if (!elem.isJsonObject) return null
+        val obj = elem.asJsonObject
+        if (!obj.has("outbounds") && !obj.has("endpoints")) return null
+        val prettyGson = com.google.gson.GsonBuilder().setPrettyPrinting().create()
+        val results = ArrayList<AbstractBean>()
+        obj.get("outbounds")?.takeIf { it.isJsonArray }?.asJsonArray?.forEach { item ->
+            if (!item.isJsonObject) return@forEach
+            val entry = item.asJsonObject
+            val ty = entry.get("type")?.takeIf { it.isJsonPrimitive }?.asString?.lowercase()
+            if (!ty.isNullOrBlank() && ty !in setOf("dns", "block", "direct", "selector", "urltest")) {
+                results.add(ConfigBean().apply {
+                    applyDefaultValues()
+                    type = 1
+                    config = prettyGson.toJson(entry)
+                    name = entry.get("tag")?.takeIf { it.isJsonPrimitive }?.asString
+                })
+            }
+        }
+        obj.get("endpoints")?.takeIf { it.isJsonArray }?.asJsonArray?.forEach { item ->
+            if (!item.isJsonObject) return@forEach
+            val entry = item.asJsonObject
+            val ty = entry.get("type")?.takeIf { it.isJsonPrimitive }?.asString?.lowercase()
+            if (ty == "wireguard" || ty == "tailscale") {
+                results.add(ConfigBean().apply {
+                    applyDefaultValues()
+                    type = 1
+                    config = prettyGson.toJson(entry)
+                    name = entry.get("tag")?.takeIf { it.isJsonPrimitive }?.asString
+                })
+            }
+        }
+        return results
+    }
+
     fun parseJSON(json: Any): List<AbstractBean> = parseJSON(json, forSubscription = false)
 
     internal fun parseJSON(json: Any, forSubscription: Boolean): List<AbstractBean> {
@@ -1829,26 +1963,37 @@ object RawUpdater : GroupUpdater() {
                     return listOf(json.parseTrojanGo().applyDefaultValues())
                 }
 
-                json.has("outbounds") -> {
-                    return json.getJSONArray("outbounds")
-                        .filterIsInstance<JSONObject>()
-                        .mapNotNull {
-                            val ty = it.getStr("type")
-                            if (ty == null || ty == "" ||
-                                ty == "dns" || ty == "block" || ty == "direct" || ty == "selector" || ty == "urltest"
+                json.has("outbounds") || json.has("endpoints") -> {
+                    val results = ArrayList<AbstractBean>()
+                    json.optJSONArray("outbounds")
+                        ?.filterIsInstance<JSONObject>()
+                        ?.forEach { obj ->
+                            val ty = obj.getStr("type")?.lowercase()
+                            if (!ty.isNullOrBlank() &&
+                                ty !in setOf("dns", "block", "direct", "selector", "urltest")
                             ) {
-                                null
-                            } else {
-                                it
-                            }
-                        }.map {
-                            ConfigBean().apply {
-                                applyDefaultValues()
-                                type = 1
-                                config = it.toStringPretty()
-                                name = it.getStr("tag")
+                                results.add(ConfigBean().apply {
+                                    applyDefaultValues()
+                                    type = 1
+                                    config = obj.toStringPretty()
+                                    name = obj.getStr("tag")
+                                })
                             }
                         }
+                    json.optJSONArray("endpoints")
+                        ?.filterIsInstance<JSONObject>()
+                        ?.forEach { obj ->
+                            val ty = obj.getStr("type")?.lowercase()
+                            if (ty == "wireguard" || ty == "tailscale") {
+                                results.add(ConfigBean().apply {
+                                    applyDefaultValues()
+                                    type = 1
+                                    config = obj.toStringPretty()
+                                    name = obj.getStr("tag")
+                                })
+                            }
+                        }
+                    return results
                 }
 
                 json.has("server") && json.has("server_port") -> {

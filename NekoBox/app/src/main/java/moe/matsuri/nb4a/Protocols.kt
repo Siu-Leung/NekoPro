@@ -57,8 +57,10 @@ object Protocols {
         """(?i)\b((?:https?|h3|tls|quic)(?:\+local)?|vless|vmess|trojan(?:-go)?|ssr?|hy2|hysteria2?|tuic|mierus?|snell|anytls|juicity|naive\+(?:https|quic)|masque|wg|wireguard|socks(?:4a?|5)?|brook|sn|clash)://[^\s"'<>]+"""
     )
     private val BEARER_TOKEN_REGEX = Regex("""(?i)\b(Authorization\s*:\s*Bearer\s+)[^\s"',;]+""")
-    private val QUERY_SECRET_REGEX = Regex("""(?i)([?&](?:token|secret)=)[^&\s"'#]+""")
-    private val JSON_SECRET_REGEX = Regex("""(?i)("secret"\s*:\s*")([^"]*)(")""")
+    private val QUERY_SECRET_REGEX = Regex("""(?i)([?&](?:token|secret|password|key|auth)=)[^&\s"'#]+""")
+    private val JSON_SECRET_REGEX = Regex(
+        """(?i)("(?:secret|password|uuid|token|private_key|pre_shared_key|psk|auth|auth_str|userkey|obfs_password|obfs-password|client_metadata|authorization)"\s*:\s*")([^"]*)(")"""
+    )
 
     /**
      * Strips credentials, paths, queries, and Bearer/API tokens from URLs inside runtime error

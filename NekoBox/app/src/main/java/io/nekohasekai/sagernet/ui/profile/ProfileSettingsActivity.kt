@@ -9,6 +9,7 @@ import android.os.Parcelable
 import android.view.Menu
 import android.view.MenuItem
 import android.view.View
+import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Toast
@@ -40,7 +41,9 @@ import io.nekohasekai.sagernet.fmt.AbstractBean
 import io.nekohasekai.sagernet.ktx.*
 import io.nekohasekai.sagernet.ui.ThemedActivity
 import io.nekohasekai.sagernet.widget.ListListener
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.parcelize.Parcelize
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.properties.Delegates
 
 @Suppress("UNCHECKED_CAST")
@@ -109,6 +112,10 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
 
     protected var isSubscription by Delegates.notNull<Boolean>()
     private var editorSessionToken: String = ""
+    private val isSaving = AtomicBoolean(false)
+    protected val initDone = CompletableDeferred<Unit>()
+
+    open suspend fun validateBeforeSave(): Boolean = true
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
@@ -121,6 +128,7 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         setSupportActionBar(findViewById(R.id.toolbar))
         supportActionBar?.apply {
             setTitle(R.string.profile_config)
@@ -151,31 +159,48 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
                 DataStore.editingGroup = savedGroup
             }
             DataStore.dirty = savedInstanceState.getBoolean(STATE_DIRTY, DataStore.dirty)
+            initDone.complete(Unit)
+            if (supportFragmentManager.findFragmentById(R.id.settings) == null &&
+                !supportFragmentManager.isStateSaved
+            ) {
+                supportFragmentManager.beginTransaction()
+                    .replace(R.id.settings, MyPreferenceFragmentCompat())
+                    .commit()
+            }
         } else {
             editorSessionToken = java.util.UUID.randomUUID().toString()
             DataStore.editingId = editingId
             val restoredGroup = savedInstanceState?.getLong(STATE_EDITING_GROUP, 0L) ?: 0L
             runOnDefaultDispatcher {
-                if (editingId == 0L) {
-                    DataStore.editingGroup = if (restoredGroup > 0L) {
-                        restoredGroup
-                    } else {
-                        DataStore.selectedGroupForImport()
-                    }
-                    createEntity().applyDefaultValues().init()
-                } else {
-                    val loaded = proxyEntity
-                    if (loaded == null) {
-                        onMainDispatcher {
-                            finish()
+                try {
+                    if (editingId == 0L) {
+                        DataStore.editingGroup = if (restoredGroup > 0L) {
+                            restoredGroup
+                        } else {
+                            DataStore.selectedGroupForImport()
                         }
-                        return@runOnDefaultDispatcher
+                        createEntity().applyDefaultValues().init()
+                        DataStore.serverCustom = ""
+                        DataStore.serverCustomOutbound = ""
+                    } else {
+                        val loaded = proxyEntity
+                        if (loaded == null) {
+                            onMainDispatcher {
+                                finish()
+                            }
+                            return@runOnDefaultDispatcher
+                        }
+                        DataStore.editingGroup = loaded.groupId
+                        val loadedBean = loaded.requireBean() as T
+                        loadedBean.init()
+                        DataStore.serverCustom = loadedBean.customConfigJson.orEmpty()
+                        DataStore.serverCustomOutbound = loadedBean.customOutboundJson.orEmpty()
                     }
-                    DataStore.editingGroup = loaded.groupId
-                    (loaded.requireBean() as T).init()
+                    DataStore.profileCacheStore.putString(CACHE_SESSION_TOKEN_KEY, editorSessionToken)
+                    DataStore.dirty = false
+                } finally {
+                    initDone.complete(Unit)
                 }
-                DataStore.profileCacheStore.putString(CACHE_SESSION_TOKEN_KEY, editorSessionToken)
-                DataStore.dirty = false
 
                 onMainDispatcher {
                     if (isFinishing || isDestroyed || supportFragmentManager.isStateSaved) {
@@ -190,39 +215,63 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
     }
 
     open suspend fun saveAndExit() {
+        if (!isSaving.compareAndSet(false, true)) return
+        var finished = false
+        try {
+            initDone.await()
+            if (!validateBeforeSave()) return
 
-        val editingId = DataStore.editingId
-        if (editingId == 0L) {
-            val editingGroup = DataStore.editingGroup
-            ProfileManager.createProfile(editingGroup, createEntity().apply { serialize() })
-        } else {
-            if (proxyEntity == null) {
-                finish()
-                return
-            }
-            val entity = proxyEntity!!
-            if (entity.id == DataStore.selectedProxy) {
-                SagerNet.stopService()
-            }
-            val previousServerAddress = entity.requireBean().serverAddress?.trim()
-            val previousServerPort = entity.requireBean().serverPort
-            entity.apply {
-                (requireBean() as T).serialize()
-                if (requireBean().serverAddress?.trim() != previousServerAddress ||
-                    requireBean().serverPort != previousServerPort
-                ) {
-                    // Clear stale card IP metadata whenever the node's target server or port changes.
-                    entryIp = ""
-                    entryProvider = ""
-                    exitIp = ""
-                    exitProvider = ""
-                    ipInfoUpdatedAt = 0L
+            val editingId = DataStore.editingId
+            if (editingId == 0L) {
+                val editingGroup = DataStore.editingGroup
+                val bean = createEntity().apply {
+                    serialize()
+                    customConfigJson = DataStore.serverCustom
+                    customOutboundJson = DataStore.serverCustomOutbound
                 }
+                ProfileManager.createProfile(editingGroup, bean)
+            } else {
+                val entity = proxyEntity
+                if (entity == null) {
+                    finished = true
+                    onMainDispatcher {
+                        finish()
+                    }
+                    return
+                }
+                if (entity.id == DataStore.selectedProxy) {
+                    SagerNet.stopService()
+                }
+                val previousServerAddress = entity.requireBean().serverAddress?.trim()
+                val previousServerPort = entity.requireBean().serverPort
+                entity.apply {
+                    (requireBean() as T).apply {
+                        serialize()
+                        customConfigJson = DataStore.serverCustom
+                        customOutboundJson = DataStore.serverCustomOutbound
+                    }
+                    if (requireBean().serverAddress?.trim() != previousServerAddress ||
+                        requireBean().serverPort != previousServerPort
+                    ) {
+                        // Clear stale card IP metadata whenever the node's target server or port changes.
+                        entryIp = ""
+                        entryProvider = ""
+                        exitIp = ""
+                        exitProvider = ""
+                        ipInfoUpdatedAt = 0L
+                    }
+                }
+                ProfileManager.updateProfile(entity)
             }
-            ProfileManager.updateProfile(entity)
+            finished = true
+            onMainDispatcher {
+                finish()
+            }
+        } finally {
+            if (!finished) {
+                isSaving.set(false)
+            }
         }
-        finish()
-
     }
 
     private fun childFragment(): MyPreferenceFragmentCompat? =
@@ -327,21 +376,6 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
             }
         }
 
-        var callbackCustom: ((String) -> Unit)? = null
-        var callbackCustomOutbound: ((String) -> Unit)? = null
-
-        val resultCallbackCustom = registerForActivityResult(
-            ActivityResultContracts.StartActivityForResult()
-        ) { (_, _) ->
-            callbackCustom?.let { it(DataStore.serverCustom) }
-        }
-
-        val resultCallbackCustomOutbound = registerForActivityResult(
-            ActivityResultContracts.StartActivityForResult()
-        ) { (_, _) ->
-            callbackCustomOutbound?.let { it(DataStore.serverCustomOutbound) }
-        }
-
         @SuppressLint("CheckResult")
         override fun onOptionsItemSelected(item: MenuItem) = when (item.itemId) {
             R.id.action_delete -> {
@@ -368,40 +402,32 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
             }
 
             R.id.action_custom_outbound_json -> {
-                activity?.proxyEntity?.apply {
-                    val bean = requireBean()
-                    DataStore.serverCustomOutbound = bean.customOutboundJson!!
-                    callbackCustomOutbound = { bean.customOutboundJson = it }
-                    resultCallbackCustomOutbound.launch(
-                        Intent(
-                            requireContext(),
-                            ConfigEditActivity::class.java
-                        ).apply {
-                            putExtra("key", Key.SERVER_CUSTOM_OUTBOUND)
-                        })
-                }
+                startActivity(
+                    Intent(
+                        requireContext(),
+                        ConfigEditActivity::class.java
+                    ).apply {
+                        putExtra("key", Key.SERVER_CUSTOM_OUTBOUND)
+                    }
+                )
                 true
             }
 
             R.id.action_custom_config_json -> {
-                activity?.proxyEntity?.apply {
-                    val bean = requireBean()
-                    DataStore.serverCustom = bean.customConfigJson!!
-                    callbackCustom = { bean.customConfigJson = it }
-                    resultCallbackCustom.launch(
-                        Intent(
-                            requireContext(),
-                            ConfigEditActivity::class.java
-                        ).apply {
-                            putExtra("key", Key.SERVER_CUSTOM)
-                        })
-                }
+                startActivity(
+                    Intent(
+                        requireContext(),
+                        ConfigEditActivity::class.java
+                    ).apply {
+                        putExtra("key", Key.SERVER_CUSTOM)
+                    }
+                )
                 true
             }
 
             R.id.action_create_shortcut -> {
                 val activity = requireActivity() as ProfileSettingsActivity<*>
-                val ent = activity.proxyEntity!!
+                val ent = activity.proxyEntity ?: return true
                 val shortcut = ShortcutInfoCompat.Builder(activity, "shortcut-profile-${ent.id}")
                     .setShortLabel(ent.displayName())
                     .setLongLabel(ent.displayName())
@@ -420,8 +446,8 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
 
             R.id.action_move -> {
                 val activity = requireActivity() as ProfileSettingsActivity<*>
+                val ent = activity.proxyEntity ?: return true
                 val view = LinearLayout(context).apply {
-                    val ent = activity.proxyEntity!!
                     orientation = LinearLayout.VERTICAL
 
                     SagerDatabase.groupDao.allGroups()

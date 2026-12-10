@@ -72,8 +72,11 @@ internal fun buildSingBoxOutboundAnyTLSBean(
 }
 
 fun AnyTLSBean.toUri(): String {
-    // The standard AnyTLS URI has no certificate pin; only universal sharing preserves it.
-    if (!certificateSha256.isNullOrBlank()) return toUniversalLink()
+    // The standard AnyTLS URI cannot carry certificate pins, custom PEM certs, or ECH configs.
+    if (!certificateSha256.isNullOrBlank() ||
+        !certificates.isNullOrBlank() ||
+        !echConfig.isNullOrBlank()
+    ) return toUniversalLink()
     val builder = linkBuilder()
         .host(serverAddress!!)
         .port(serverPort!!)

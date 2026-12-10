@@ -21,14 +21,18 @@
 package io.nekohasekai.sagernet.ui
 
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.ShortcutManager
+import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import androidx.core.content.getSystemService
+import io.nekohasekai.sagernet.Key
 import io.nekohasekai.sagernet.SagerNet
 import io.nekohasekai.sagernet.aidl.ISagerNetService
 import io.nekohasekai.sagernet.bg.BaseService
 import io.nekohasekai.sagernet.bg.SagerConnection
+import io.nekohasekai.sagernet.database.DataStore
 
 class QuickEnableShortcut : Activity(), SagerConnection.Callback {
     private val connection = SagerConnection(SagerConnection.CONNECTION_ID_SHORTCUT)
@@ -37,14 +41,18 @@ class QuickEnableShortcut : Activity(), SagerConnection.Callback {
         super.onCreate(savedInstanceState)
         connection.connect(this, this)
         if (Build.VERSION.SDK_INT >= 25) {
-            getSystemService<ShortcutManager>()!!.reportShortcutUsed("enable")
+            getSystemService<ShortcutManager>()?.reportShortcutUsed("enable")
         }
     }
 
     override fun onServiceConnected(service: ISagerNetService) {
-        val state = BaseService.State.values()[service.state]
-        if (state == BaseService.State.Stopped) {
-            SagerNet.startService()
+        val state = BaseService.State.values().getOrNull(service.state)
+        if (state == BaseService.State.Stopped || state == BaseService.State.Idle) {
+            if (DataStore.serviceMode == Key.MODE_VPN && VpnService.prepare(this) != null) {
+                startActivity(Intent(this, VpnRequestActivity::class.java))
+            } else {
+                SagerNet.startService()
+            }
         }
         finish()
     }

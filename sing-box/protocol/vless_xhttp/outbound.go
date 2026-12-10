@@ -269,7 +269,17 @@ func (d vlessXHTTPDialer) ListenPacket(ctx context.Context, destination M.Socksa
 	return nil, os.ErrInvalid
 }
 
+func (h *Outbound) isClosed() bool {
+	h.hookMu.Lock()
+	closed := h.closed
+	h.hookMu.Unlock()
+	return closed
+}
+
 func (h *Outbound) createProxy(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
+	if h.isClosed() {
+		return nil, net.ErrClosed
+	}
 	meta := &C.Metadata{
 		NetWork: C.TCP,
 		Host:    destination.AddrString(),
@@ -279,10 +289,21 @@ func (h *Outbound) createProxy(ctx context.Context, destination M.Socksaddr) (ne
 		meta.DstIP = destination.Addr
 		meta.Host = ""
 	}
-	return h.proxy.DialContext(ctx, meta)
+	conn, err := h.proxy.DialContext(ctx, meta)
+	if err != nil {
+		return nil, err
+	}
+	if h.isClosed() {
+		_ = conn.Close()
+		return nil, net.ErrClosed
+	}
+	return conn, nil
 }
 
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	if h.isClosed() {
+		return nil, net.ErrClosed
+	}
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.Outbound = h.Tag()
 	metadata.Destination = destination
@@ -302,6 +323,9 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 }
 
 func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	if h.isClosed() {
+		return nil, net.ErrClosed
+	}
 	meta := &C.Metadata{
 		NetWork: C.UDP,
 		Host:    destination.AddrString(),
@@ -312,6 +336,12 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 		meta.Host = ""
 	}
 	pc, err := h.proxy.ListenPacketContext(ctx, meta)
+	if h.isClosed() {
+		if pc != nil {
+			_ = pc.Close()
+		}
+		return nil, net.ErrClosed
+	}
 	if err == nil && pc != nil {
 		// mihomo resolved a domain destination into meta.DstIP and the
 		// returned connection only accepts IP addresses; translate.
@@ -322,11 +352,22 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	} else {
 		h.logger.DebugContext(ctx, "vless-xhttp native UDP returned nil, falling back to UoT")
 	}
+	if h.isClosed() {
+		return nil, net.ErrClosed
+	}
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.Outbound = h.Tag()
 	metadata.Destination = destination
 	h.logger.InfoContext(ctx, "vless-xhttp outbound UoT packet connection to ", destination)
-	return h.uotClient.ListenPacket(ctx, destination)
+	uotPC, err := h.uotClient.ListenPacket(ctx, destination)
+	if err != nil {
+		return nil, err
+	}
+	if h.isClosed() {
+		_ = uotPC.Close()
+		return nil, net.ErrClosed
+	}
+	return uotPC, nil
 }
 
 var _ adapter.Lifecycle = (*Outbound)(nil)

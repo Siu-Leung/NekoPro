@@ -1,6 +1,7 @@
 package cachefile
 
 import (
+	"context"
 	"encoding/binary"
 	"time"
 
@@ -52,11 +53,21 @@ func (c *CacheFile) LoadDNSCache(transportName string, qName string, qType uint1
 }
 
 func (c *CacheFile) SaveDNSCache(transportName string, qName string, qType uint16, rawMessage []byte, expireAt time.Time) error {
+	return c.saveDNSCacheWithGeneration(transportName, qName, qType, rawMessage, expireAt, nil)
+}
+
+func (c *CacheFile) saveDNSCacheWithGeneration(transportName string, qName string, qType uint16, rawMessage []byte, expireAt time.Time, expectedGeneration *uint64) error {
+	if expectedGeneration != nil && c.dnsCacheGen.Load() != *expectedGeneration {
+		return nil
+	}
 	value := buf.Get(8 + len(rawMessage))
 	defer buf.Put(value)
 	binary.BigEndian.PutUint64(value[:8], uint64(expireAt.Unix()))
 	copy(value[8:], rawMessage)
 	return c.batch(func(tx *bbolt.Tx) error {
+		if expectedGeneration != nil && c.dnsCacheGen.Load() != *expectedGeneration {
+			return nil
+		}
 		bucket, err := c.createBucket(tx, bucketDNSCache)
 		if err != nil {
 			return err
@@ -88,6 +99,7 @@ func (c *CacheFile) queueDNSCacheSave(saveKey saveCacheKey, rawMessage []byte, e
 	entry.rawMessage = append([]byte(nil), rawMessage...)
 	entry.expireAt = expireAt
 	entry.sequence++
+	entry.generation = c.dnsCacheGen.Load()
 	startFlush := !entry.saving
 	entry.saving = true
 	c.saveDNSCache[saveKey] = entry
@@ -96,7 +108,8 @@ func (c *CacheFile) queueDNSCacheSave(saveKey saveCacheKey, rawMessage []byte, e
 
 func (c *CacheFile) flushPendingDNSCache(saveKey saveCacheKey, logger logger.Logger) {
 	c.flushPendingDNSCacheWith(saveKey, logger, func(entry saveDNSCacheEntry) error {
-		return c.SaveDNSCache(saveKey.TransportName, saveKey.QuestionName, saveKey.QType, entry.rawMessage, entry.expireAt)
+		gen := entry.generation
+		return c.saveDNSCacheWithGeneration(saveKey.TransportName, saveKey.QuestionName, saveKey.QType, entry.rawMessage, entry.expireAt, &gen)
 	})
 }
 
@@ -104,8 +117,9 @@ func (c *CacheFile) flushPendingDNSCacheWith(saveKey saveCacheKey, logger logger
 	for {
 		c.saveDNSCacheAccess.RLock()
 		entry, loaded := c.saveDNSCache[saveKey]
+		currentGen := c.dnsCacheGen.Load()
 		c.saveDNSCacheAccess.RUnlock()
-		if !loaded {
+		if !loaded || entry.generation != currentGen {
 			return
 		}
 		err := save(entry)
@@ -114,7 +128,7 @@ func (c *CacheFile) flushPendingDNSCacheWith(saveKey saveCacheKey, logger logger
 		}
 		c.saveDNSCacheAccess.Lock()
 		currentEntry, loaded := c.saveDNSCache[saveKey]
-		if !loaded {
+		if !loaded || currentEntry.generation != entry.generation {
 			c.saveDNSCacheAccess.Unlock()
 			return
 		}
@@ -130,6 +144,7 @@ func (c *CacheFile) flushPendingDNSCacheWith(saveKey saveCacheKey, logger logger
 
 func (c *CacheFile) ClearDNSCache() error {
 	c.saveDNSCacheAccess.Lock()
+	c.dnsCacheGen.Add(1)
 	clear(c.saveDNSCache)
 	c.saveDNSCacheAccess.Unlock()
 	return c.batch(func(tx *bbolt.Tx) error {
@@ -148,12 +163,12 @@ func (c *CacheFile) ClearDNSCache() error {
 	})
 }
 
-func (c *CacheFile) loopCacheCleanup(interval time.Duration, cleanupFunc func()) {
+func (c *CacheFile) loopCacheCleanup(ctx context.Context, interval time.Duration, cleanupFunc func()) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-c.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			cleanupFunc()
@@ -222,6 +237,7 @@ func (c *CacheFile) cleanupDNSCache() {
 
 func (c *CacheFile) clearRDRC() {
 	c.saveRDRCAccess.Lock()
+	c.rdrcGen.Add(1)
 	clear(c.saveRDRC)
 	c.saveRDRCAccess.Unlock()
 	err := c.batch(func(tx *bbolt.Tx) error {

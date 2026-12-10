@@ -38,6 +38,7 @@ const (
 	boxStateIdle    = 0
 	boxStateStarted = 1
 	boxStateClosed  = 2
+	boxStateFailed  = 3
 
 	protectSocketPath = "protect_path"
 )
@@ -91,18 +92,29 @@ func ResetAllConnections(system bool) {
 		mainInstanceAccess.RLock()
 		instance := mainInstance
 		mainInstanceAccess.RUnlock()
-		if instance != nil {
-			instance.access.Lock()
-			defer instance.access.Unlock()
-			if instance.state != boxStateStarted || instance.Box == nil {
-				log.Println("Reset all connections skipped (instance not running)")
-				return
-			}
-			instance.Box.Network().ResetNetwork(context.Background())
-			log.Println("Reset all connections done")
-		} else {
+		if instance == nil {
 			log.Println("Reset all connections skipped (no instance)")
+			return
 		}
+		rawBox, instCtx, release, err := instance.acquireActiveBox()
+		if err != nil {
+			log.Println("Reset all connections skipped (instance not running)")
+			return
+		}
+		defer release()
+
+		resetCtx := instCtx
+		if resetCtx == nil {
+			resetCtx = context.Background()
+		}
+		if network := rawBox.Network(); network != nil {
+			network.UpdateWIFIState(resetCtx)
+			network.ResetNetwork(resetCtx)
+		}
+		if instance.dnsRouter != nil {
+			instance.dnsRouter.ClearCache()
+		}
+		log.Println("Reset all connections done")
 	} else {
 		log.Println("TODO: Reset user connections")
 	}
@@ -244,16 +256,30 @@ func NewTestSingBoxInstance(config string, localTransport LocalDNSTransport) (b 
 }
 
 func (b *BoxInstance) Start() (err error) {
+	if b == nil {
+		return errors.New("box instance is nil")
+	}
 	b.access.Lock()
 	defer b.access.Unlock()
 
-	defer device.DeferPanicToError("box.Start", func(err_ error) { err = err_ })
+	defer device.DeferPanicToError("box.Start", func(err_ error) {
+		b.state = boxStateFailed
+		err = err_
+	})
 
-	if b.state == boxStateIdle {
-		b.state = boxStateStarted
-		return b.Box.Start()
+	if b.state != boxStateIdle {
+		return errors.New("already started")
 	}
-	return errors.New("already started")
+	if b.Box == nil {
+		b.state = boxStateFailed
+		return errors.New("box is nil")
+	}
+	if err = b.Box.Start(); err != nil {
+		b.state = boxStateFailed
+		return err
+	}
+	b.state = boxStateStarted
+	return nil
 }
 
 func (b *BoxInstance) Close() (err error) {
@@ -296,6 +322,9 @@ func (b *BoxInstance) Close() (err error) {
 }
 
 func (b *BoxInstance) Sleep() {
+	if b == nil {
+		return
+	}
 	if b.pauseManager != nil {
 		b.pauseManager.DevicePause()
 	}
@@ -303,19 +332,33 @@ func (b *BoxInstance) Sleep() {
 }
 
 func (b *BoxInstance) Wake() {
+	if b == nil {
+		return
+	}
 	if b.pauseManager != nil {
 		b.pauseManager.DeviceWake()
 	}
 }
 
 func (b *BoxInstance) SetAsMain() {
+	if b == nil {
+		return
+	}
+	b.access.Lock()
+	defer b.access.Unlock()
+	if b.state == boxStateClosed || b.state == boxStateFailed {
+		return
+	}
 	mainInstanceAccess.Lock()
 	mainInstance = b
-	mainInstanceAccess.Unlock()
 	goServeProtect(true)
+	mainInstanceAccess.Unlock()
 }
 
 func (b *BoxInstance) SetV2rayStats(outbounds string) {
+	if b == nil {
+		return
+	}
 	b.access.Lock()
 	defer b.access.Unlock()
 	if b.state != boxStateIdle {
@@ -339,6 +382,9 @@ func (b *BoxInstance) SetV2rayStats(outbounds string) {
 }
 
 func (b *BoxInstance) QueryStats(tag, direct string) int64 {
+	if b == nil {
+		return 0
+	}
 	svc := b.statsService.Load()
 	if svc == nil {
 		return 0
@@ -347,21 +393,31 @@ func (b *BoxInstance) QueryStats(tag, direct string) int64 {
 		Name:   fmt.Sprintf("outbound>>>%s>>>traffic>>>%s", tag, direct),
 		Reset_: true,
 	})
-	if err != nil {
+	if err != nil || value == nil || value.Stat == nil {
 		return 0
 	}
 	return value.Stat.Value
 }
 
 func (b *BoxInstance) SelectOutbound(tag string) bool {
-	if b != nil && b.selector != nil {
+	_, _, release, err := b.acquireActiveBox()
+	if err != nil {
+		return false
+	}
+	defer release()
+	if b.selector != nil {
 		return b.selector.SelectOutbound(tag)
 	}
 	return false
 }
 
 func (b *BoxInstance) SelectedOutboundTag() string {
-	if b == nil || b.selector == nil {
+	_, _, release, err := b.acquireActiveBox()
+	if err != nil {
+		return ""
+	}
+	defer release()
+	if b.selector == nil {
 		return ""
 	}
 	selected := b.selector.Selected("tcp")
@@ -407,7 +463,7 @@ func UrlTest(i *BoxInstance, link string, timeout int32) (latency int32, err err
 		stop := context.AfterFunc(instCtx, client.CloseIdleConnections)
 		defer stop()
 	}
-	return speedtest.UrlTest(client, link, timeout, speedtest.UrlTestStandard_RTT)
+	return speedtest.UrlTestContext(instCtx, client, link, timeout, speedtest.UrlTestStandard_RTT)
 }
 
 func createProxyHttpClient(instance *box.Box, tracker adapter.ConnectionTracker, timeout time.Duration) *http.Client {
@@ -445,7 +501,11 @@ func createProxyHttpClientWithContext(instance *box.Box, instCtx context.Context
 			if proxyEndpoint, ok := instance.Endpoint().Get("proxy"); ok {
 				return proxyEndpoint.DialContext(ctx, network, destination)
 			}
-			detour := dialer.NewDetour(instance.Outbound(), instance.Outbound().Default().Tag(), true)
+			defaultOutbound := instance.Outbound().Default()
+			if defaultOutbound == nil {
+				return nil, errors.New("no default outbound available")
+			}
+			detour := dialer.NewDetour(instance.Outbound(), defaultOutbound.Tag(), true)
 			return detour.DialContext(ctx, network, destination)
 		},
 		TLSHandshakeTimeout:   timeout,
@@ -494,6 +554,9 @@ func ensureProtectServerLocked() {
 		return
 	}
 	closer, err := protect_server.ServeProtect(protectSocketPath, false, 0, func(fd int) error {
+		if intfBox == nil {
+			return errors.New("platform interface is nil")
+		}
 		return intfBox.AutoDetectInterfaceControl(int32(fd))
 	})
 	if err != nil {

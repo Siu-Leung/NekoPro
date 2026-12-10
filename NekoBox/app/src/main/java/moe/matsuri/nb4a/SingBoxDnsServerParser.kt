@@ -82,8 +82,10 @@ object SingBoxDnsServerParser {
         val host = uriForParse.host?.trim()?.removeSurrounding("[", "]")
         require(!host.isNullOrBlank()) { "Missing DNS server host in '$trimmed'" }
 
+        require(uriForParse.port == -1 || uriForParse.port in 1..65535) {
+            "Invalid DNS server port ${uriForParse.port} in '$trimmed'"
+        }
         if (strict) {
-            require(uriForParse.port == -1 || uriForParse.port in 1..65535)
             require(!uriForParse.rawAuthority.orEmpty().endsWith(':'))
             require(mappedType in setOf("https", "h3") || uriForParse.rawPath.orEmpty().isEmpty())
         }
@@ -137,15 +139,18 @@ object SingBoxDnsServerParser {
         val authorityEnd = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }
         val authority = if (authorityEnd >= 0) rest.substring(0, authorityEnd) else rest
         val suffix = if (authorityEnd >= 0) rest.substring(authorityEnd) else ""
-        val normalizedAuthority = if (
-            !authority.startsWith("[") &&
-            authority.count { it == ':' } >= 2
+        val atIdx = authority.lastIndexOf('@')
+        val userInfoPrefix = if (atIdx >= 0) authority.substring(0, atIdx + 1) else ""
+        val hostPort = if (atIdx >= 0) authority.substring(atIdx + 1) else authority
+        val normalizedHostPort = if (
+            !hostPort.startsWith("[") &&
+            hostPort.count { it == ':' } >= 2
         ) {
-            "[$authority]"
+            "[$hostPort]"
         } else {
-            authority
+            hostPort
         }
-        return URI("$scheme://$normalizedAuthority$suffix")
+        return URI("$scheme://$userInfoPrefix$normalizedHostPort$suffix")
     }
 
     /**

@@ -40,8 +40,8 @@ func newResponse(pkt *packet, conn net.PacketConn) *response {
 	}
 	resp.mappedAddr = mappedAddr
 	// compute identical
-	localAddrStr := conn.LocalAddr().String()
-	if mappedAddr != nil {
+	if conn != nil && conn.LocalAddr() != nil && mappedAddr != nil {
+		localAddrStr := conn.LocalAddr().String()
 		mappedAddrStr := mappedAddr.String()
 		resp.identical = isLocalAddress(localAddrStr, mappedAddrStr)
 	}

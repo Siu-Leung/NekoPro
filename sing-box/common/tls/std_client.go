@@ -157,6 +157,8 @@ func newSTDClient(ctx context.Context, logger logger.ContextLogger, serverAddres
 		tlsConfig.VerifyPeerCertificate = func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
 			return VerifyPublicKeySHA256(options.CertificatePublicKeySHA256, rawCerts)
 		}
+		// VerifyPeerCertificate is skipped on resumed sessions.
+		tlsConfig.SessionTicketsDisabled = true
 	}
 	if len(options.ALPN) > 0 {
 		tlsConfig.NextProtos = options.ALPN
@@ -251,7 +253,7 @@ func newSTDClient(ctx context.Context, logger logger.ContextLogger, serverAddres
 		config:                &tlsConfig,
 		serverName:            serverName,
 		disableSNI:            options.DisableSNI,
-		verifyServerName:      options.DisableSNI && !options.Insecure && verifyCertificateSHA256 == nil,
+		verifyServerName:      options.DisableSNI && !options.Insecure && verifyCertificateSHA256 == nil && len(options.CertificatePublicKeySHA256) == 0,
 		handshakeTimeout:      handshakeTimeout,
 		fragment:              options.Fragment,
 		fragmentFallbackDelay: time.Duration(options.FragmentFallbackDelay),

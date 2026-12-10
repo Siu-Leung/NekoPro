@@ -62,12 +62,17 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
         registerForActivityResult(ActivityResultContracts.CreateDocument()) { data ->
             val stagedFile = pendingExportFile()
             if (data != null) {
+                val resolver = context?.contentResolver ?: run {
+                    content = ""
+                    runCatching { stagedFile.delete() }
+                    return@registerForActivityResult
+                }
                 runOnDefaultDispatcher {
                     try {
                         val payload = content.takeIf { it.isNotBlank() }
                             ?: stagedFile.takeIf { it.isFile }?.readText(Charsets.UTF_8).orEmpty()
                         check(payload.isNotBlank()) { "Backup export payload was lost; please try again." }
-                        val stream = requireContext().contentResolver.openOutputStream(data)
+                        val stream = resolver.openOutputStream(data)
                             ?: throw java.io.IOException("Failed to open output stream")
                         stream.bufferedWriter(Charsets.UTF_8).use {
                             it.write(payload)
@@ -112,30 +117,31 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
         }
 
         binding.actionExport.setOnClickListener {
+            val backupConfigurations = binding.backupConfigurations.isChecked
+            val backupRules = binding.backupRules.isChecked
+            val backupSettings = binding.backupSettings.isChecked
             runOnDefaultDispatcher {
-                val payload = doBackup(
-                    binding.backupConfigurations.isChecked,
-                    binding.backupRules.isChecked,
-                    binding.backupSettings.isChecked
-                )
+                val payload = doBackup(backupConfigurations, backupRules, backupSettings)
                 stagePendingExport(payload)
                 onMainDispatcher {
                     if (isAdded) {
                         startFilesForResult(
                             exportSettings, backupFileName()
                         )
+                    } else {
+                        content = ""
+                        runCatching { pendingExportFile().delete() }
                     }
                 }
             }
         }
 
         binding.actionShare.setOnClickListener {
+            val backupConfigurations = binding.backupConfigurations.isChecked
+            val backupRules = binding.backupRules.isChecked
+            val backupSettings = binding.backupSettings.isChecked
             runOnDefaultDispatcher {
-                content = doBackup(
-                    binding.backupConfigurations.isChecked,
-                    binding.backupRules.isChecked,
-                    binding.backupSettings.isChecked
-                )
+                content = doBackup(backupConfigurations, backupRules, backupSettings)
                 val shareDir = File(app.cacheDir, "share_backup").apply { mkdirs() }
                 shareDir.listFiles()?.forEach { it.delete() }
                 // Clean any legacy backup files left in root cacheDir from earlier versions.
@@ -145,6 +151,10 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
                 val cacheFile = File(shareDir, backupFileName())
                 cacheFile.writeText(content)
                 onMainDispatcher {
+                    if (!isAdded) {
+                        runCatching { cacheFile.delete() }
+                        return@onMainDispatcher
+                    }
                     startActivity(
                         Intent.createChooser(
                             Intent(Intent.ACTION_SEND).setType("application/json")
@@ -219,7 +229,8 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
     }
 
     suspend fun startImport(file: Uri) {
-        val fileName = requireContext().contentResolver.query(file, null, null, null, null)
+        val resolver = context?.contentResolver ?: return
+        val fileName = resolver.query(file, null, null, null, null)
             ?.use { cursor ->
                 val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                 if (idx >= 0 && cursor.moveToFirst()) cursor.getString(idx) else null
@@ -230,21 +241,20 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
 
         if (!fileName.endsWith(".json")) {
             onMainDispatcher {
-                snackbar(getString(R.string.backup_not_file, fileName)).show()
+                if (isAdded) snackbar(getString(R.string.backup_not_file, fileName)).show()
             }
             return
         }
 
         suspend fun invalid() = onMainDispatcher {
-            onMainDispatcher {
-                snackbar(getString(R.string.invalid_backup_file)).show()
-            }
+            if (isAdded) snackbar(getString(R.string.invalid_backup_file)).show()
         }
 
         val content = try {
-            JSONObject((requireContext().contentResolver.openInputStream(file) ?: return).use {
-                it.bufferedReader().readText()
-            })
+            val rawText = (resolver.openInputStream(file) ?: return).use { input ->
+                readBoundedBackupText(input, MAX_BACKUP_IMPORT_BYTES)
+            }
+            JSONObject(rawText)
         } catch (e: Exception) {
             Logs.w(e)
             invalid()
@@ -257,6 +267,8 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
         }
 
         onMainDispatcher {
+            val ctx = context ?: return@onMainDispatcher
+            if (!isAdded) return@onMainDispatcher
             val import = LayoutImportBinding.inflate(layoutInflater)
             if (!content.has("profiles")) {
                 import.backupConfigurations.isVisible = false
@@ -267,35 +279,40 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
             if (!content.has("settings")) {
                 import.backupSettings.isVisible = false
             }
-            MaterialAlertDialogBuilder(requireContext()).setTitle(R.string.backup_import)
+            val appCtx = ctx.applicationContext
+            MaterialAlertDialogBuilder(ctx).setTitle(R.string.backup_import)
                 .setView(import.root)
                 .setPositiveButton(R.string.backup_import) { _, _ ->
+                    if (!isAdded) return@setPositiveButton
                     SagerNet.stopService()
 
                     val binding = LayoutProgressBinding.inflate(layoutInflater)
                     binding.content.text = getString(R.string.backup_importing)
-                    val dialog = AlertDialog.Builder(requireContext())
+                    val dialog = AlertDialog.Builder(ctx)
                         .setView(binding.root)
                         .setCancelable(false)
                         .show()
+                    val importProfiles = import.backupConfigurations.isChecked
+                    val importRules = import.backupRules.isChecked
+                    val importSettings = import.backupSettings.isChecked
                     runOnDefaultDispatcher {
                         runCatching {
                             finishImport(
                                 content,
-                                import.backupConfigurations.isChecked,
-                                import.backupRules.isChecked,
-                                import.backupSettings.isChecked
+                                importProfiles,
+                                importRules,
+                                importSettings,
                             )
-                            triggerFullRestart(requireContext())
+                            triggerFullRestart(appCtx)
                         }.onFailure {
                             Logs.w(it)
                             onMainDispatcher {
-                                alert(it.readableMessage).tryToShow()
+                                if (isAdded) alert(it.readableMessage).tryToShow()
                             }
                         }
 
                         onMainDispatcher {
-                            dialog.dismiss()
+                            runCatching { dialog.dismiss() }
                         }
                     }
                 }
@@ -438,4 +455,28 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
         }
     }
 
+    companion object {
+        internal const val MAX_BACKUP_IMPORT_BYTES = 32 * 1024 * 1024
+    }
+
+}
+
+internal fun readBoundedBackupText(
+    input: java.io.InputStream,
+    maxBytes: Int = BackupFragment.MAX_BACKUP_IMPORT_BYTES,
+): String {
+    val out = java.io.ByteArrayOutputStream()
+    val buffer = ByteArray(16 * 1024)
+    var total = 0
+    while (true) {
+        val n = input.read(buffer)
+        if (n < 0) break
+        if (n == 0) continue
+        total += n
+        if (total > maxBytes) {
+            throw IllegalArgumentException("Backup file exceeds maximum allowed size (${maxBytes / (1024 * 1024)} MiB)")
+        }
+        out.write(buffer, 0, n)
+    }
+    return out.toString(Charsets.UTF_8.name())
 }

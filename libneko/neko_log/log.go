@@ -44,7 +44,7 @@ func SetupLog(maxSize int, path string) (err error) {
 			_ = syscallw.Flock(lockFd, syscallw.LOCK_UN)
 		}
 	}
-	f, err = os.OpenFile(path, os.O_RDWR|os.O_APPEND|os.O_CREATE, 0644)
+	f, err = os.OpenFile(path, os.O_RDWR|os.O_APPEND|os.O_CREATE, 0600)
 	if err == nil {
 		if TruncateOnStart {
 			if lockFile == nil {
@@ -57,21 +57,22 @@ func SetupLog(maxSize int, path string) (err error) {
 				}
 			}
 			if size, seekErr := f.Seek(0, io.SeekEnd); seekErr == nil && size > int64(maxSize) {
-				_, _ = f.Seek(-int64(maxSize), io.SeekEnd)
-				oldBytes, readErr := io.ReadAll(f)
-				if readErr == nil {
-					if runtime.GOOS == "windows" {
-						_ = f.Close()
-						_ = os.Remove(path)
-						f, err = os.OpenFile(path, os.O_RDWR|os.O_APPEND|os.O_CREATE, 0644)
-					} else {
-						err = f.Truncate(0)
-						if err == nil {
-							_, _ = f.Seek(0, io.SeekStart)
+				if _, seekBackErr := f.Seek(-int64(maxSize), io.SeekEnd); seekBackErr == nil {
+					oldBytes, readErr := io.ReadAll(io.LimitReader(f, int64(maxSize)))
+					if readErr == nil {
+						if runtime.GOOS == "windows" {
+							_ = f.Close()
+							_ = os.Remove(path)
+							f, err = os.OpenFile(path, os.O_RDWR|os.O_APPEND|os.O_CREATE, 0600)
+						} else {
+							err = f.Truncate(0)
+							if err == nil {
+								_, err = f.Seek(0, io.SeekStart)
+							}
 						}
-					}
-					if err == nil {
-						_, err = f.Write(oldBytes)
+						if err == nil {
+							_, err = f.Write(oldBytes)
+						}
 					}
 				}
 			}
@@ -165,7 +166,7 @@ func (w *logWriter) ensureActiveFileLocked() error {
 		}
 		// Another process rotated or replaced w.path: reopen the current path.
 		oldFile := w.file
-		file, err := os.OpenFile(w.path, os.O_RDWR|os.O_APPEND|os.O_CREATE, 0644)
+		file, err := os.OpenFile(w.path, os.O_RDWR|os.O_APPEND|os.O_CREATE, 0600)
 		if err != nil {
 			return err
 		}
@@ -175,7 +176,7 @@ func (w *logWriter) ensureActiveFileLocked() error {
 		_ = oldFile.Close()
 		return nil
 	}
-	file, err := os.OpenFile(w.path, os.O_RDWR|os.O_APPEND|os.O_CREATE, 0644)
+	file, err := os.OpenFile(w.path, os.O_RDWR|os.O_APPEND|os.O_CREATE, 0600)
 	if err != nil {
 		return err
 	}
@@ -322,7 +323,7 @@ func (w *logWriter) rotateLocked() error {
 			return err
 		}
 	}
-	file, err := os.OpenFile(w.path, os.O_RDWR|os.O_APPEND|os.O_CREATE, 0644)
+	file, err := os.OpenFile(w.path, os.O_RDWR|os.O_APPEND|os.O_CREATE, 0600)
 	if err != nil {
 		return err
 	}
@@ -350,6 +351,15 @@ func (w *logWriter) Truncate() {
 	}
 	_ = w.file.Truncate(0)
 	_, _ = w.file.Seek(0, io.SeekStart)
+	if w.path != "" {
+		limit := w.maxFiles
+		if MaxLogFiles > limit {
+			limit = MaxLogFiles
+		}
+		for i := 1; i <= limit; i++ {
+			_ = os.Remove(fmt.Sprintf("%s.%d", w.path, i))
+		}
+	}
 }
 
 func (w *logWriter) Close() error {

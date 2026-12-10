@@ -3,10 +3,10 @@ package clashapi
 import (
 	"context"
 	"net/http"
+	"strings"
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
-	"github.com/sagernet/sing/common"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/render"
@@ -34,7 +34,7 @@ func queryDNS(router adapter.DNSRouter) func(w http.ResponseWriter, r *http.Requ
 			return
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), C.DNSTimeout)
+		ctx, cancel := context.WithTimeout(r.Context(), C.DNSTimeout)
 		defer cancel()
 
 		msg := dns.Msg{}
@@ -57,24 +57,34 @@ func queryDNS(router adapter.DNSRouter) func(w http.ResponseWriter, r *http.Requ
 			"CD":       resp.CheckingDisabled,
 		}
 
-		rr2Json := func(rr dns.RR) render.M {
-			header := rr.Header()
-			return render.M{
-				"name": header.Name,
-				"type": header.Rrtype,
-				"TTL":  header.Ttl,
-				"data": rr.String()[len(header.String()):],
+		rrs2Json := func(rrs []dns.RR) []render.M {
+			result := make([]render.M, 0, len(rrs))
+			for _, rr := range rrs {
+				if rr == nil {
+					continue
+				}
+				header := rr.Header()
+				if header == nil || header.Rrtype == dns.TypeOPT {
+					continue
+				}
+				result = append(result, render.M{
+					"name": header.Name,
+					"type": header.Rrtype,
+					"TTL":  header.Ttl,
+					"data": strings.TrimPrefix(rr.String(), header.String()),
+				})
 			}
+			return result
 		}
 
-		if len(resp.Answer) > 0 {
-			responseData["Answer"] = common.Map(resp.Answer, rr2Json)
+		if answers := rrs2Json(resp.Answer); len(answers) > 0 {
+			responseData["Answer"] = answers
 		}
-		if len(resp.Ns) > 0 {
-			responseData["Authority"] = common.Map(resp.Ns, rr2Json)
+		if authorities := rrs2Json(resp.Ns); len(authorities) > 0 {
+			responseData["Authority"] = authorities
 		}
-		if len(resp.Extra) > 0 {
-			responseData["Additional"] = common.Map(resp.Extra, rr2Json)
+		if additionals := rrs2Json(resp.Extra); len(additionals) > 0 {
+			responseData["Additional"] = additionals
 		}
 
 		render.JSON(w, r, responseData)

@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"github.com/sagernet/sing/common"
@@ -33,34 +32,41 @@ func Unxz(archive string, path string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+	parentDir := filepath.Dir(path)
+	if err := os.MkdirAll(parentDir, 0755); err != nil {
 		return err
 	}
-	// WHY: Decompress into a PID-scoped sibling temp file and rename atomically
+	// WHY: Decompress into a unique sibling temp file and rename atomically
 	// so interrupted extractions never leave a truncated geoip.db/geosite.db.
-	tmpPath := path + ".tmp." + strconv.Itoa(os.Getpid())
-	o, err := os.Create(tmpPath)
+	o, err := os.CreateTemp(parentDir, "."+filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return err
 	}
+	tmpPath := o.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
 	n, err := io.Copy(o, io.LimitReader(r, maxDecompressFileSize+1))
 	closeErr := o.Close()
 	if err != nil {
-		_ = os.Remove(tmpPath)
 		return err
 	}
 	if closeErr != nil {
-		_ = os.Remove(tmpPath)
 		return closeErr
 	}
 	if n > maxDecompressFileSize {
-		_ = os.Remove(tmpPath)
 		return fmt.Errorf("unxz output exceeds limit (%d bytes)", maxDecompressFileSize)
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
+	if err := os.Chmod(tmpPath, 0o644); err != nil {
 		return err
 	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	renamed = true
 	return nil
 }
 
@@ -155,15 +161,24 @@ func resolveAssetsLockPath() string {
 	return ""
 }
 
+func flockRetry(fd int, how int) error {
+	for {
+		err := unix.Flock(fd, how)
+		if err != unix.EINTR {
+			return err
+		}
+	}
+}
+
 func withAssetsFileLock(fn func() error) error {
 	lockPath := resolveAssetsLockPath()
 	if lockPath != "" {
 		_ = os.MkdirAll(filepath.Dir(lockPath), 0o755)
 		if lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600); err == nil {
 			defer lockFile.Close()
-			if flockErr := unix.Flock(int(lockFile.Fd()), unix.LOCK_EX); flockErr == nil {
+			if flockErr := flockRetry(int(lockFile.Fd()), unix.LOCK_EX); flockErr == nil {
 				defer func() {
-					_ = unix.Flock(int(lockFile.Fd()), unix.LOCK_UN)
+					_ = flockRetry(int(lockFile.Fd()), unix.LOCK_UN)
 				}()
 			}
 		}
@@ -209,22 +224,27 @@ func swapDirectoryAtomic(extractedDir string, dstName string) error {
 	if _, statErr := os.Stat(dstName); os.IsNotExist(statErr) {
 		return os.Rename(extractedDir, dstName)
 	}
-	backupDir := dstName + ".bak." + strconv.Itoa(os.Getpid())
-	_ = os.RemoveAll(backupDir)
+	backupStage, err := os.MkdirTemp(filepath.Dir(dstName), "."+filepath.Base(dstName)+".bak-*")
+	if err != nil {
+		return err
+	}
+	backupDir := filepath.Join(backupStage, "prev")
 	if err := os.Rename(dstName, backupDir); err != nil {
+		_ = os.RemoveAll(backupStage)
 		return err
 	}
 	if err := os.Rename(extractedDir, dstName); err != nil {
 		_ = os.Rename(backupDir, dstName)
+		_ = os.RemoveAll(backupStage)
 		return err
 	}
-	_ = os.RemoveAll(backupDir)
+	_ = os.RemoveAll(backupStage)
 	return nil
 }
 
 // extractZipToDirAtomic streams zipReader into a temporary archive inside a staging
-// directory under parentDir, extracts and validates globPattern, and atomically
-// swaps the extracted directory onto dstName without deleting dstName beforehand.
+// directory under parentDir, extracts into stageDir/out and validates globPattern,
+// and atomically swaps the extracted directory onto dstName without deleting dstName beforehand.
 func extractZipToDirAtomic(zipReader io.Reader, parentDir string, dstName string, globPattern string) error {
 	if err := os.MkdirAll(parentDir, 0o755); err != nil {
 		return err
@@ -251,14 +271,18 @@ func extractZipToDirAtomic(zipReader io.Reader, parentDir string, dstName string
 		return closeErr
 	}
 
-	if err := Unzip(tmpZipPath, stageDir); err != nil {
+	outDir := filepath.Join(stageDir, "out")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return err
+	}
+	if err := Unzip(tmpZipPath, outDir); err != nil {
 		return err
 	}
 	_ = os.Remove(tmpZipPath)
 
-	extractedTarget := stageDir
+	extractedTarget := outDir
 	if globPattern != "" {
-		matches, err := filepath.Glob(filepath.Join(stageDir, globPattern))
+		matches, err := filepath.Glob(filepath.Join(outDir, globPattern))
 		if err != nil {
 			return fmt.Errorf("glob %s: %w", globPattern, err)
 		}

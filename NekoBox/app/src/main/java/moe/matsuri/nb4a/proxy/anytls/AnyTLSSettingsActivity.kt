@@ -37,9 +37,34 @@ class AnyTLSSettingsActivity : ProfileSettingsActivity<AnyTLSBean>() {
         pbm.writeToCacheAll(this)
     }
 
+    override suspend fun validateBeforeSave(): Boolean {
+        val rawPins = io.nekohasekai.sagernet.database.DataStore.profileCacheStore
+            .getString(certificateSha256.cacheName)
+            .orEmpty()
+        return try {
+            parseAnyTLSCertificatePins(rawPins)
+            true
+        } catch (_: IllegalArgumentException) {
+            io.nekohasekai.sagernet.ktx.onMainDispatcher {
+                if (!isFinishing && !isDestroyed) {
+                    Toast.makeText(
+                        this@AnyTLSSettingsActivity,
+                        R.string.anytls_certificate_sha256_invalid,
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
+            false
+        }
+    }
+
     override fun AnyTLSBean.serialize() {
         pbm.fromCacheAll(this)
-        this.certificateSha256 = parseAnyTLSCertificatePins(this.certificateSha256).joinToString("\n")
+        this.certificateSha256 = try {
+            parseAnyTLSCertificatePins(this.certificateSha256).joinToString("\n")
+        } catch (_: IllegalArgumentException) {
+            ""
+        }
     }
 
     override fun PreferenceFragmentCompat.createPreferences(

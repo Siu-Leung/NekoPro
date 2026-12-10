@@ -67,6 +67,7 @@ class RouteFragment : ToolbarFragment(R.layout.layout_route), Toolbar.OnMenuItem
 
             override fun onSwiped(viewHolder: RecyclerView.ViewHolder, direction: Int) {
                 val index = viewHolder.bindingAdapterPosition
+                if (index == RecyclerView.NO_POSITION || index <= 0) return
                 ruleAdapter.remove(index)
                 undoManager.remove(index to (viewHolder as RuleAdapter.RuleHolder).rule)
             }
@@ -75,10 +76,13 @@ class RouteFragment : ToolbarFragment(R.layout.layout_route), Toolbar.OnMenuItem
                 recyclerView: RecyclerView,
                 viewHolder: RecyclerView.ViewHolder, target: RecyclerView.ViewHolder,
             ): Boolean {
+                val from = viewHolder.bindingAdapterPosition
+                val to = target.bindingAdapterPosition
+                if (from == RecyclerView.NO_POSITION || to == RecyclerView.NO_POSITION) return false
                 return if (target is RuleAdapter.DocumentHolder) {
                     false
                 } else {
-                    ruleAdapter.move(viewHolder.bindingAdapterPosition, target.bindingAdapterPosition)
+                    ruleAdapter.move(from, to)
                     true
                 }
             }
@@ -93,9 +97,19 @@ class RouteFragment : ToolbarFragment(R.layout.layout_route), Toolbar.OnMenuItem
         }).attachToRecyclerView(ruleListView)
     }
 
+    override fun onDestroyView() {
+        if (::undoManager.isInitialized) {
+            undoManager.flush()
+        }
+        super.onDestroyView()
+    }
+
     override fun onDestroy() {
         if (::ruleAdapter.isInitialized) {
             ProfileManager.removeListener(ruleAdapter)
+        }
+        if (::undoManager.isInitialized) {
+            undoManager.flush()
         }
         super.onDestroy()
     }
@@ -176,17 +190,18 @@ class RouteFragment : ToolbarFragment(R.layout.layout_route), Toolbar.OnMenuItem
             return ruleList[position - 1].id
         }
 
-        private val updated = HashSet<RuleEntity>()
+        private val updatedOrders = LinkedHashMap<Long, Long>()
         fun move(from: Int, to: Int) {
-            val moved = synchronized(updated) {
-                reorderWithUserOrder(
+            val moved = synchronized(updatedOrders) {
+                reorderWithUserOrderById(
                     items = ruleList,
                     fromIndex = from - 1,
                     toIndex = to - 1,
                     resolveEntity = { it },
+                    getId = { it.id },
                     getOrder = { it.userOrder },
                     setOrder = { entity, order -> entity.userOrder = order },
-                    updated = updated,
+                    updatedOrders = updatedOrders,
                 )
             }
             if (moved) {
@@ -195,24 +210,32 @@ class RouteFragment : ToolbarFragment(R.layout.layout_route), Toolbar.OnMenuItem
         }
 
         fun commitMove() = runOnDefaultDispatcher {
-            val toSave = synchronized(updated) {
-                updated.toList().also { updated.clear() }
+            val toSave = synchronized(updatedOrders) {
+                if (updatedOrders.isEmpty()) return@runOnDefaultDispatcher
+                LinkedHashMap(updatedOrders).also { updatedOrders.clear() }
             }
-            if (toSave.isNotEmpty()) {
-                SagerDatabase.rulesDao.updateRules(toSave)
-                needReload()
+            SagerDatabase.instance.runInTransaction {
+                toSave.forEach { (ruleId, order) ->
+                    SagerDatabase.rulesDao.updateUserOrder(ruleId, order)
+                }
+            }
+            onMainDispatcher {
+                if (isAdded) needReload()
             }
         }
 
         fun remove(index: Int) {
-            ruleList.removeAt(index - 1)
+            val listIndex = index - 1
+            if (listIndex !in ruleList.indices) return
+            ruleList.removeAt(listIndex)
             notifyItemRemoved(index)
         }
 
         override fun undo(actions: List<Pair<Int, RuleEntity>>) {
             for ((index, item) in actions) {
-                ruleList.add(index - 1, item)
-                notifyItemInserted(index)
+                val listIndex = (index - 1).coerceIn(0, ruleList.size)
+                ruleList.add(listIndex, item)
+                notifyItemInserted(listIndex + 1)
             }
         }
 
@@ -225,6 +248,7 @@ class RouteFragment : ToolbarFragment(R.layout.layout_route), Toolbar.OnMenuItem
 
         override suspend fun onAdd(rule: RuleEntity) {
             ruleListView.post {
+                if (!isAdded) return@post
                 ruleList.add(rule)
                 ruleAdapter.notifyItemInserted(ruleList.size)
                 needReload()
@@ -232,9 +256,10 @@ class RouteFragment : ToolbarFragment(R.layout.layout_route), Toolbar.OnMenuItem
         }
 
         override suspend fun onUpdated(rule: RuleEntity) {
-            val index = ruleList.indexOfFirst { it.id == rule.id }
-            if (index == -1) return
             ruleListView.post {
+                if (!isAdded) return@post
+                val index = ruleList.indexOfFirst { it.id == rule.id }
+                if (index !in ruleList.indices) return@post
                 ruleList[index] = rule
                 ruleAdapter.notifyItemChanged(index + 1)
                 needReload()
@@ -242,20 +267,20 @@ class RouteFragment : ToolbarFragment(R.layout.layout_route), Toolbar.OnMenuItem
         }
 
         override suspend fun onRemoved(ruleId: Long) {
-            val index = ruleList.indexOfFirst { it.id == ruleId }
-            if (index == -1) {
-                onMainDispatcher {
-                    needReload()
+            ruleListView.post {
+                if (!isAdded) return@post
+                val index = ruleList.indexOfFirst { it.id == ruleId }
+                if (index in ruleList.indices) {
+                    ruleList.removeAt(index)
+                    ruleAdapter.notifyItemRemoved(index + 1)
                 }
-            } else ruleListView.post {
-                ruleList.removeAt(index)
-                ruleAdapter.notifyItemRemoved(index + 1)
                 needReload()
             }
         }
 
         override suspend fun onCleared() {
             ruleListView.post {
+                if (!isAdded) return@post
                 ruleList.clear()
                 ruleAdapter.notifyDataSetChanged()
                 needReload()
@@ -290,12 +315,13 @@ class RouteFragment : ToolbarFragment(R.layout.layout_route), Toolbar.OnMenuItem
                 }
                 enableSwitch.setOnCheckedChangeListener(null)
                 enableSwitch.isChecked = rule.enabled
+                val targetRuleId = ruleEntity.id
                 enableSwitch.setOnCheckedChangeListener { _, isChecked ->
+                    ruleEntity.enabled = isChecked
                     runOnDefaultDispatcher {
-                        ruleEntity.enabled = isChecked
-                        SagerDatabase.rulesDao.updateRule(ruleEntity)
+                        SagerDatabase.rulesDao.updateEnabled(targetRuleId, isChecked)
                         onMainDispatcher {
-                            needReload()
+                            if (isAdded) needReload()
                         }
                     }
                 }

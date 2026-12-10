@@ -12,6 +12,12 @@ import io.nekohasekai.sagernet.fmt.hysteria.HysteriaBean
 import io.nekohasekai.sagernet.ktx.applyDefaultValues
 import moe.matsuri.nb4a.ui.SimpleMenuPreference
 
+internal fun normalizeHysteriaProtocolForVersion(protocolVersion: Int, protocol: Int): Int =
+    if (protocolVersion == 2) HysteriaBean.PROTOCOL_UDP else protocol
+
+internal fun isHysteriaAuthPayloadVisible(protocolVersion: Int, authType: Int): Boolean =
+    protocolVersion == 2 || authType != HysteriaBean.TYPE_NONE
+
 class HysteriaSettingsActivity : ProfileSettingsActivity<HysteriaBean>() {
 
     override fun createEntity() = HysteriaBean().applyDefaultValues()
@@ -45,7 +51,7 @@ class HysteriaSettingsActivity : ProfileSettingsActivity<HysteriaBean>() {
         obfuscation = DataStore.serverObfs
         authPayloadType = DataStore.serverAuthType
         authPayload = DataStore.serverPassword
-        protocol = DataStore.serverProtocolInt
+        protocol = normalizeHysteriaProtocolForVersion(DataStore.protocolVersion, DataStore.serverProtocolInt)
         sni = DataStore.serverSNI
         alpn = DataStore.serverALPN
         caText = DataStore.serverCertificates
@@ -66,9 +72,11 @@ class HysteriaSettingsActivity : ProfileSettingsActivity<HysteriaBean>() {
 
         val authType = findPreference<SimpleMenuPreference>(Key.SERVER_AUTH_TYPE)!!
         val authPayload = findPreference<EditTextPreference>(Key.SERVER_PASSWORD)!!
-        authPayload.isVisible = authType.value != "${HysteriaBean.TYPE_NONE}"
+        var currentVersion = DataStore.protocolVersion
+        var currentAuthType = authType.value?.toIntOrNull() ?: DataStore.serverAuthType
         authType.setOnPreferenceChangeListener { _, newValue ->
-            authPayload.isVisible = newValue != "${HysteriaBean.TYPE_NONE}"
+            currentAuthType = newValue.toString().toIntOrNull() ?: HysteriaBean.TYPE_NONE
+            authPayload.isVisible = isHysteriaAuthPayloadVisible(currentVersion, currentAuthType)
             true
         }
 
@@ -76,9 +84,9 @@ class HysteriaSettingsActivity : ProfileSettingsActivity<HysteriaBean>() {
         val alpn = findPreference<EditTextPreference>(Key.SERVER_ALPN)!!
 
         fun updateVersion(v: Int) {
+            currentVersion = v
+            authPayload.isVisible = isHysteriaAuthPayloadVisible(v, currentAuthType)
             if (v == 2) {
-                authPayload.isVisible = true
-                //
                 authType.isVisible = false
                 protocol.isVisible = false
                 alpn.isVisible = false
@@ -93,7 +101,6 @@ class HysteriaSettingsActivity : ProfileSettingsActivity<HysteriaBean>() {
                 authPayload.title = resources.getString(R.string.password)
             } else {
                 authType.isVisible = true
-                authPayload.isVisible = true
                 protocol.isVisible = true
                 alpn.isVisible = true
                 //

@@ -373,16 +373,19 @@ object IpInfoStore {
         GeoProviderSpec(IPWHOIS_URL.toHttpUrlOrNull()!!) { parseIpWhoisOwner(it) },
     )
 
+    internal fun shouldAllowDirectOwnerClient(serviceConnected: Boolean): Boolean = !serviceConnected
+
     private fun ownerClients(): List<OkHttpClient> {
-        val directClient = customCaClient(timeoutSeconds = 5L)
         val isConnected = runCatching { DataStore.serviceState.connected }.getOrDefault(false)
-        if (!isConnected) return listOf(directClient)
-        val mixedPort = runCatching { DataStore.mixedPort }.getOrDefault(0)
-        if (mixedPort !in 1..65535) return listOf(directClient)
-        val localProxyClient = customCaClient(timeoutSeconds = 5L).newBuilder()
-            .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", mixedPort)))
-            .build()
-        return listOf(localProxyClient, directClient)
+        if (!shouldAllowDirectOwnerClient(isConnected)) {
+            val mixedPort = runCatching { DataStore.mixedPort }.getOrDefault(0)
+            if (mixedPort !in 1..65535) return emptyList()
+            val localProxyClient = customCaClient(timeoutSeconds = 5L).newBuilder()
+                .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", mixedPort)))
+                .build()
+            return listOf(localProxyClient)
+        }
+        return listOf(customCaClient(timeoutSeconds = 5L))
     }
 
     /** Called ONLY after the user confirms disclosure of this IP to GeoIP attribution APIs. */
@@ -403,9 +406,9 @@ object IpInfoStore {
     }
 
     /**
-     * Resolves ASN/ISP ownership for [ip] preferentially over the node's own isolated [box]
-     * tunnel (avoiding direct-ISP blocks against GeoIP endpoints when VPN is disconnected),
-     * falling back to [owner] if [box] is null or all providers over [box] fail.
+     * Resolves ASN/ISP ownership for [ip] strictly over the node's own isolated [box]
+     * tunnel (never falling back to the user's direct ISP connection). If [box] is null,
+     * only queries via the active local proxy when VPN/proxy service is already connected.
      */
     suspend fun ownerViaBox(box: libcore.BoxInstance?, ip: String, timeoutMs: Int = 8000): IpOwner? {
         val address = literal(ip) ?: return null
@@ -424,8 +427,10 @@ object IpInfoStore {
                     ?.takeIf { it.label().isNotBlank() }
                     ?.let { return storeCachedOwner(it) }
             }
+            return null
         }
-        return owner(address)
+        val isConnected = runCatching { DataStore.serviceState.connected }.getOrDefault(false)
+        return if (isConnected) owner(address) else null
     }
 
     internal fun isFatalProxyDialFailure(err: Throwable?): Boolean {

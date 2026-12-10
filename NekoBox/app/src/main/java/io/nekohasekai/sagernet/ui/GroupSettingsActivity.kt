@@ -38,11 +38,13 @@ import io.nekohasekai.sagernet.ktx.runOnDefaultDispatcher
 import io.nekohasekai.sagernet.widget.ListListener
 import io.nekohasekai.sagernet.widget.OutboundPreference
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.parcelize.Parcelize
 import moe.matsuri.nb4a.ui.SimpleMenuPreference
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Suppress("UNCHECKED_CAST")
 class GroupSettingsActivity(
@@ -58,6 +60,8 @@ class GroupSettingsActivity(
     private var dnsCandidatesDialog: AlertDialog? = null
     private var editorSessionToken: String = ""
     private var isSyncingExternalDns: Boolean = false
+    private val isSaving = AtomicBoolean(false)
+    private val initDone = CompletableDeferred<Unit>()
 
     /** Populate the editor from Room, including manual DNS saved by older releases. */
     fun ProxyGroup.init() {
@@ -537,6 +541,7 @@ class GroupSettingsActivity(
     @SuppressLint("CommitTransaction")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         setSupportActionBar(findViewById(R.id.toolbar))
         supportActionBar?.apply {
             setTitle(R.string.group_settings)
@@ -558,19 +563,23 @@ class GroupSettingsActivity(
             editorSessionToken = java.util.UUID.randomUUID().toString()
             DataStore.editingId = editingId
             runOnDefaultDispatcher {
-                if (editingId == 0L) {
-                    ProxyGroup().init()
-                } else {
-                    val entity = SagerDatabase.groupDao.getById(editingId)
-                    if (entity == null) {
-                        onMainDispatcher {
-                            finish()
+                try {
+                    if (editingId == 0L) {
+                        ProxyGroup().init()
+                    } else {
+                        val entity = SagerDatabase.groupDao.getById(editingId)
+                        if (entity == null) {
+                            onMainDispatcher {
+                                finish()
+                            }
+                            return@runOnDefaultDispatcher
                         }
-                        return@runOnDefaultDispatcher
+                        entity.init()
                     }
-                    entity.init()
+                    DataStore.profileCacheStore.putString(CACHE_SESSION_TOKEN_KEY, editorSessionToken)
+                } finally {
+                    initDone.complete(Unit)
                 }
-                DataStore.profileCacheStore.putString(CACHE_SESSION_TOKEN_KEY, editorSessionToken)
 
                 onMainDispatcher {
                     if (isFinishing || isDestroyed || supportFragmentManager.isStateSaved) {
@@ -589,6 +598,7 @@ class GroupSettingsActivity(
             editorSessionToken = savedToken
             DataStore.editingId = editingId
             DataStore.dirty = savedInstanceState!!.getBoolean(STATE_DIRTY, DataStore.dirty)
+            initDone.complete(Unit)
             DataStore.profileCacheStore.registerChangeListener(this)
             runOnDefaultDispatcher {
                 val sub = SagerDatabase.groupDao.getById(DataStore.editingId)?.subscription
@@ -612,14 +622,26 @@ class GroupSettingsActivity(
 
     /** Save the user's explicit resolver without performing a subscription refresh. */
     suspend fun saveAndExit() {
-        val editingId = DataStore.editingId
-        if (editingId == 0L) {
-            GroupManager.createGroup(ProxyGroup().apply { serialize() })
-        } else if (needSave()) {
-            val entity = SagerDatabase.groupDao.getById(editingId)
-            if (entity != null) GroupManager.updateGroup(entity.apply { serialize() })
+        if (!isSaving.compareAndSet(false, true)) return
+        var finished = false
+        try {
+            initDone.await()
+            val editingId = DataStore.editingId
+            if (editingId == 0L) {
+                GroupManager.createGroup(ProxyGroup().apply { serialize() })
+            } else if (needSave()) {
+                val entity = SagerDatabase.groupDao.getById(editingId)
+                if (entity != null) GroupManager.updateGroup(entity.apply { serialize() })
+            }
+            finished = true
+            onMainDispatcher {
+                finish()
+            }
+        } finally {
+            if (!finished) {
+                isSaving.set(false)
+            }
         }
-        finish()
     }
 
     private fun childFragment(): MyPreferenceFragmentCompat? =
@@ -776,12 +798,13 @@ class GroupSettingsActivity(
         ActivityResultContracts.StartActivityForResult()
     ) {
         if (it.resultCode == Activity.RESULT_OK) runOnDefaultDispatcher {
-            val profile = ProfileManager.getProfile(
-                it.data!!.getLongExtra(ProfileSelectActivity.EXTRA_PROFILE_ID, 0)
-            ) ?: return@runOnDefaultDispatcher
+            val profileId = it.data?.getLongExtra(ProfileSelectActivity.EXTRA_PROFILE_ID, 0L) ?: 0L
+            val profile = ProfileManager.getProfile(profileId) ?: return@runOnDefaultDispatcher
             DataStore.frontProxy = profile.id
             onMainDispatcher {
-                frontProxyPreference.value = "3"
+                if (!isFinishing && !isDestroyed && ::frontProxyPreference.isInitialized) {
+                    frontProxyPreference.value = "3"
+                }
             }
         }
     }
@@ -790,12 +813,13 @@ class GroupSettingsActivity(
         ActivityResultContracts.StartActivityForResult()
     ) {
         if (it.resultCode == Activity.RESULT_OK) runOnDefaultDispatcher {
-            val profile = ProfileManager.getProfile(
-                it.data!!.getLongExtra(ProfileSelectActivity.EXTRA_PROFILE_ID, 0)
-            ) ?: return@runOnDefaultDispatcher
+            val profileId = it.data?.getLongExtra(ProfileSelectActivity.EXTRA_PROFILE_ID, 0L) ?: 0L
+            val profile = ProfileManager.getProfile(profileId) ?: return@runOnDefaultDispatcher
             DataStore.landingProxy = profile.id
             onMainDispatcher {
-                landingProxyPreference.value = "3"
+                if (!isFinishing && !isDestroyed && ::landingProxyPreference.isInitialized) {
+                    landingProxyPreference.value = "3"
+                }
             }
         }
     }

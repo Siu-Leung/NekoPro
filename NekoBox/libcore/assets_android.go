@@ -16,26 +16,25 @@ import (
 )
 
 func extractAssets() {
-	if internalAssetsPath != "" {
-		_ = os.MkdirAll(internalAssetsPath, 0o755)
-		lockPath := filepath.Join(internalAssetsPath, assetsLockFileName)
+	if lockPath := resolveAssetsLockPath(); lockPath != "" {
+		_ = os.MkdirAll(filepath.Dir(lockPath), 0o755)
 		// WHY: Serialize asset extraction across Android main and :bg processes so
 		// concurrent startups never clobber geoip.db, geosite.db, yacd, or metacubexd.
 		if lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600); err == nil {
-			if flockErr := unix.Flock(int(lockFile.Fd()), unix.LOCK_EX); flockErr == nil {
+			defer lockFile.Close()
+			if flockErr := flockRetry(int(lockFile.Fd()), unix.LOCK_EX); flockErr == nil {
 				defer func() {
-					_ = unix.Flock(int(lockFile.Fd()), unix.LOCK_UN)
+					_ = flockRetry(int(lockFile.Fd()), unix.LOCK_UN)
 				}()
 			} else {
 				log.Println("WARN: flock assets lock failed:", flockErr)
 			}
-			defer lockFile.Close()
 		} else {
 			log.Println("WARN: open assets lock failed:", err)
 		}
 	}
 
-	useOfficialAssets := intfNB4A.UseOfficialAssets()
+	useOfficialAssets := intfNB4A != nil && intfNB4A.UseOfficialAssets()
 
 	extract := func(name string) {
 		err := extractAssetName(name, useOfficialAssets)
@@ -139,11 +138,22 @@ func extractAssetName(name string, useOfficialAssets bool) error {
 	}
 
 	extractXz := func(f asset.File) error {
-		tmpXzName := dstName + ".xz"
-		err := extractAsset(f, tmpXzName)
+		if err := os.MkdirAll(filepath.Dir(dstName), 0o755); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("extract xz: %v", err)
+		}
+		tmpFile, err := os.CreateTemp(filepath.Dir(dstName), "."+filepath.Base(dstName)+".*.xz")
+		if err != nil {
+			_ = f.Close()
+			return fmt.Errorf("extract xz: %v", err)
+		}
+		tmpXzName := tmpFile.Name()
+		_ = tmpFile.Close()
+		defer os.Remove(tmpXzName)
+
+		err = extractAsset(f, tmpXzName)
 		if err == nil {
 			err = Unxz(tmpXzName, dstName)
-			_ = os.Remove(tmpXzName)
 		}
 		if err != nil {
 			return fmt.Errorf("extract xz: %v", err)
@@ -204,10 +214,14 @@ func extractAsset(i asset.File, path string) error {
 	if err != nil {
 		return err
 	}
-	defer o.Close()
-	_, err = io.Copy(o, i)
-	if err == nil {
-		log.Println("Extract >>", path)
+	_, copyErr := io.Copy(o, i)
+	closeErr := o.Close()
+	if copyErr != nil {
+		return copyErr
 	}
-	return err
+	if closeErr != nil {
+		return closeErr
+	}
+	log.Println("Extract >>", path)
+	return nil
 }

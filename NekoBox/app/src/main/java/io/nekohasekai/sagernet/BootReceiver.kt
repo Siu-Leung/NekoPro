@@ -54,7 +54,19 @@ class BootReceiver : BroadcastReceiver() {
 
                 if (doStart) {
                     onMainDispatcher {
-                        SagerNet.startService()
+                        try {
+                            SagerNet.startService()
+                        } catch (e: SecurityException) {
+                            Logs.w("BootReceiver failed to start service (SecurityException)", e)
+                        } catch (e: IllegalStateException) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                                e is android.app.ForegroundServiceStartNotAllowedException
+                            ) {
+                                Logs.w("BootReceiver FGS start not allowed on Android 12+", e)
+                            } else {
+                                Logs.w("BootReceiver failed to start service (IllegalStateException)", e)
+                            }
+                        }
                     }
                 }
             } finally {

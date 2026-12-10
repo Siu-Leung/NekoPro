@@ -14,9 +14,7 @@ import (
 	"github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
-	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/common/task"
 
 	mDNS "github.com/miekg/dns"
@@ -121,15 +119,14 @@ func (p *platformLocalDNSTransport) Exchange(ctx context.Context, message *mDNS.
 		}
 
 		done := make(chan struct{})
-		closeDone := sync.OnceFunc(func() {
-			close(done)
-		})
-		defer closeDone()
 		response := &ExchangeContext{
 			context: ctx,
 			doneCh:  done,
-			done:    closeDone,
+			done: func() {
+				close(done)
+			},
 		}
+		defer response.finish(nil)
 
 		var responseAddrs []netip.Addr
 		var group task.Group
@@ -164,14 +161,29 @@ type Func interface {
 type ExchangeContext struct {
 	context   context.Context
 	doneCh    <-chan struct{}
+	once      sync.Once
 	message   mDNS.Msg
 	addresses []netip.Addr
 	error     error
 	done      func()
 }
 
+func (c *ExchangeContext) finish(fn func()) {
+	if c == nil {
+		return
+	}
+	c.once.Do(func() {
+		if fn != nil {
+			fn()
+		}
+		if c.done != nil {
+			c.done()
+		}
+	})
+}
+
 func (c *ExchangeContext) OnCancel(callback Func) {
-	if callback == nil || c.context == nil {
+	if c == nil || callback == nil || c.context == nil {
 		return
 	}
 	go func() {
@@ -184,28 +196,44 @@ func (c *ExchangeContext) OnCancel(callback Func) {
 }
 
 func (c *ExchangeContext) Success(result string) {
-	c.addresses = common.Map(common.Filter(strings.Split(result, "\n"), func(it string) bool {
-		return !common.IsEmpty(it)
-	}), func(it string) netip.Addr {
-		return M.ParseSocksaddrHostPort(it, 0).Unwrap().Addr
+	c.finish(func() {
+		lines := strings.Split(result, "\n")
+		addrs := make([]netip.Addr, 0, len(lines))
+		for _, line := range lines {
+			trimmed := strings.Trim(strings.TrimSpace(line), "[]")
+			if trimmed == "" {
+				continue
+			}
+			addr, err := netip.ParseAddr(trimmed)
+			if err != nil {
+				continue
+			}
+			if addr.Zone() != "" {
+				addr = addr.WithZone("")
+			}
+			addrs = append(addrs, addr)
+		}
+		c.addresses = addrs
 	})
-	c.done()
 }
 
 func (c *ExchangeContext) RawSuccess(result []byte) {
-	err := c.message.Unpack(result)
-	if err != nil {
-		c.error = E.Cause(err, "parse response")
-	}
-	c.done()
+	c.finish(func() {
+		err := c.message.Unpack(result)
+		if err != nil {
+			c.error = E.Cause(err, "parse response")
+		}
+	})
 }
 
 func (c *ExchangeContext) ErrorCode(code int32) {
-	c.error = dns.RcodeError(code)
-	c.done()
+	c.finish(func() {
+		c.error = dns.RcodeError(code)
+	})
 }
 
 func (c *ExchangeContext) ErrnoCode(code int32) {
-	c.error = syscall.Errno(code)
-	c.done()
+	c.finish(func() {
+		c.error = syscall.Errno(code)
+	})
 }

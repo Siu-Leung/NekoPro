@@ -106,7 +106,7 @@ func (m *ConnectionManager) TrackPacketConn(conn net.PacketConn) net.PacketConn 
 
 func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	if m.closed.Load() {
-		conn.Close()
+		N.CloseOnHandshakeFailure(conn, onClose, net.ErrClosed)
 		return
 	}
 	ctx = adapter.WithContext(ctx, &metadata)
@@ -170,7 +170,14 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 		return
 	}
 	if sourceEOF {
-		go m.finishConnectionCopy(ctx, conn, remoteConn, nil, false, &copyState, onClose)
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					m.recoverConnectionCopyPanic(ctx, conn, remoteConn, &copyState, onClose, r)
+				}
+			}()
+			m.finishConnectionCopy(ctx, conn, remoteConn, nil, false, &copyState, onClose)
+		}()
 	} else {
 		go m.connectionCopy(ctx, conn, remoteConn, false, &copyState, onClose)
 	}
@@ -179,7 +186,7 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 
 func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dialer, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	if m.closed.Load() {
-		conn.Close()
+		N.CloseOnHandshakeFailure(conn, onClose, net.ErrClosed)
 		return
 	}
 	ctx = adapter.WithContext(ctx, &metadata)
@@ -343,16 +350,20 @@ func safeCloseRecover(closers ...any) {
 	common.Close(closers...)
 }
 
+func (m *ConnectionManager) recoverConnectionCopyPanic(ctx context.Context, source net.Conn, destination net.Conn, state *tcpCopyState, onClose N.CloseHandlerFunc, r any) {
+	panicErr := E.New("recovered from panic in connectionCopy: ", r)
+	state.recordPanic(panicErr)
+	if state.done.Swap(true) {
+		state.notifyCloseOnce(onClose, panicErr)
+	}
+	safeCloseRecover(source, destination)
+	m.logger.ErrorContext(ctx, "recovered from panic in connectionCopy: ", r)
+}
+
 func (m *ConnectionManager) connectionCopy(ctx context.Context, source net.Conn, destination net.Conn, direction bool, state *tcpCopyState, onClose N.CloseHandlerFunc) {
 	defer func() {
 		if r := recover(); r != nil {
-			panicErr := E.New("recovered from panic in connectionCopy: ", r)
-			state.recordPanic(panicErr)
-			if state.done.Swap(true) {
-				state.notifyCloseOnce(onClose, panicErr)
-			}
-			safeCloseRecover(source, destination)
-			m.logger.ErrorContext(ctx, "recovered from panic in connectionCopy: ", r)
+			m.recoverConnectionCopyPanic(ctx, source, destination, state, onClose, r)
 		}
 	}()
 	_, err := bufio.CopyWithIncreateBuffer(destination, source, bufio.DefaultIncreaseBufferAfter, bufio.DefaultBatchSize)

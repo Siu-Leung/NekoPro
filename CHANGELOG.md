@@ -2,6 +2,14 @@
 
 本文件归档 **NekoPro** 历次版本的完整改动日志。当前最新正式版说明亦可参见 [`README.md`](README.md)。
 
+### v1.5.3 正式版改动日志 (2026-12-10)
+
+- **Android 5–7（API 21–25）与 Android 14/15 兼容性全链路闭环**：彻底移除密钥、订阅快照、根证书及通用 Base64 编解码路径中的 API 26 `java.nio.file` 与 `java.util.Base64` 调用（统一改为同目录 `0600` 临时文件 + `fd.sync()` + 单次原子 `Os.chmod`/`Os.rename` 与 `okio.ByteString` Base64，消除跨进程 `chmod 0000` 竞态与老安卓闪退）；为 `VpnService` 声明 `systemExempted|specialUse` 及子类型属性并将 `:bg` 启动期数据库查询移出主线程（先同步拉起前台通知防 5 秒超时崩溃）；`BootReceiver` 兼容 Android 15 代理模式启动限制；新增 `NewApi` Fatal Lint、全包 DEX 字节码扫描（覆盖 `java.nio.file` 与 `java.util.Base64`）、Android 7.0（API 24）模拟器冒烟及 API 35 `v1.2.2`/`v1.5.1` 升级回归门禁。
+- **全仓安全、隐私与控制面加固**：修复 SSH 私钥、WireGuard 私钥/PSK、AnyTLS 密码、TUIC/Juicity UUID 与 HTTP 密码明文展示及 `PreferenceBinding` 懒加载重建失效问题，为节点/分组/订阅配置编辑页与二维码弹窗启用 `FLAG_SECURE`；收紧 `HTTPClient`/`SpeedTest` 经 SOCKS5 重定向的 SSRF 校验，移除 `IpInfoStore` 失败静默直连回退，强制订阅配置编辑器与私有 DoH 弹窗遵守「仅连接时更新」与 `http://` 确认门禁；收敛外部面板 Cookie 作用域、本机参数护栏并移除面板注入脚本中的 ES2018 对象展开与 `async`/`await` 以提升旧版 WebView（API 24+ / Chrome 51+）兼容性；补齐日志导出合并 `.1` 轮转段、过滤分应用包名与 JSON 凭据字段。
+- **双内核稳定性、切网恢复与路由/DNS 修复（`libcore` / `libneko` / `sing-box` / `mihomo`）**：修复 STUN 畸形 UDP 回包 panic、`BoxInstance` 空默认出站与生命周期竞态、`sing-box`/`mihomo` REALITY 空证书切片 panic、`neko_log` `Flock` `EINTR` 跨进程死锁与 TUN `fd` `FD_CLOEXEC` 泄漏；打通同接口 Wi-Fi 漫游（`onLinkPropertiesChanged`）全链路切网重置（含 `UpdateWIFIState`、`dns.Router.ClearCache()` 与 Juicity/AnyTLS 接口更新监听）；修复 `sniff_override_destination` 漏存 `RouteOriginalDestination` 导致的 UDP NAT 断流、FakeIP 写失败返回未落盘 IP、远程规则集无超时/无上限 OOM、ClashAPI `/connections?interval=` 溢出与 `CacheFile` 关闭竞态；修复 `mihomo` MASQUE 重连僵尸 TUN 读协程与 24h 证书自刷新、XHTTP `scMaxEachPostBytes=0-*` 死循环与 `Conn.deadline` 数据竞争、`mihomo/dns` 双栈空结果与 VLESS Encryption AEAD 验错。
+- **节点选择、代理链、订阅并发与流量结算一致性**：修复 Selector 分组 `A → B → A` 切回、非活动成员变更即时重载与 Clash 面板选过期节点重载弹回旧节点；修复嵌套代理链双重反转、跳过坏链污染共享出站图、重复跳自环、链改名静默丢缺跳与全配置 `ConfigBean(type=0)` 混入；删除规则引用节点改为分块自动停用规则并保留缺失 ID（不再静默改走默认代理）；路由规则无效端口 token 拒绝扩权匹配全端口，限定 `hijack-dns` 入站作用域；跨进程订阅提交加 `FileChannel.lock()` 串行保护并将 `selectedProxy` 更新移出事务；列表拖拽重排改用 `LinkedHashMap` + 单事务 `updateUserOrder` SQL，批量删除保护当前活动节点，冻结确认框快照防误清误导，`TrafficLooper` 引入单调结算序号与重复 `ent.id` 聚合。
+- **19 种协议兼容与核心 UI/编辑器可靠性**：修复 VLESS `security=TLS/Reality` 大小写明文降级、`XHTTP → Mihomo` 显式 `packetEncoding=none`、Mieru 非 443 往返与 `mierus://` 深链、Hysteria v1→v2 残留非 UDP 必崩与 `wechat-video` 绕过链泄漏、Clash YAML 裸 Base64 `ech-opts.config` PEM 包装、TUIC v5 空 `token` 误判、sing-box 1.14 `endpoints` 导入、`SOCKSBean.toV2rayN()` 往返与 MASQUE/WireGuard/Naive `+` 号保真；修复分应用总开关关不掉、开机自启开关不同步、隐私遮罩异步回填与重建失效、编辑页旋转丢自定义 JSON、备份 SAF 进程恢复文件被启动误删、扫码拒相机权退出与大图 OOM、资产滑删撤销竞态及 `PackageCache` 主线程 ANR。
+
 ### v1.5.2 正式版改动日志 (2026-12-08)
 
 - **核心升级**：更新至 `sing-box 1.14.8`，合入 DNS 连接复用和网络恢复修复，保留 Android VPN 和组级 DNS 补丁。

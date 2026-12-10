@@ -6,8 +6,11 @@ import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.CancellationSignal
 import android.system.ErrnoException
+import android.system.OsConstants
 import androidx.annotation.RequiresApi
+import io.nekohasekai.sagernet.Key
 import io.nekohasekai.sagernet.SagerNet
+import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.ktx.Logs
 import io.nekohasekai.sagernet.ktx.runOnIoDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -22,6 +25,16 @@ object LocalResolverImpl : LocalDNSTransport {
     // new local
 
     private const val RCODE_NXDOMAIN = 3
+
+    internal fun shouldFailFastForMissingPhysicalNetwork(
+        vpnActive: Boolean,
+        hasPhysicalNetwork: Boolean,
+    ): Boolean = vpnActive && !hasPhysicalNetwork
+
+    private fun isVpnActive(): Boolean = runCatching {
+        DataStore.vpnService != null ||
+            (DataStore.serviceState.started && DataStore.serviceMode == Key.MODE_VPN)
+    }.getOrDefault(false)
 
     /**
      * Returns an active non-VPN physical [Network] for bypassing TUN DNS loops.
@@ -92,8 +105,14 @@ object LocalResolverImpl : LocalDNSTransport {
             }
         }
 
+        val physicalNetwork = resolvePhysicalNetwork()
+        if (shouldFailFastForMissingPhysicalNetwork(isVpnActive(), physicalNetwork != null)) {
+            ctx.errnoCode(OsConstants.ENETUNREACH)
+            return
+        }
+
         DnsResolver.getInstance().rawQuery(
-            resolvePhysicalNetwork(),
+            physicalNetwork,
             message,
             DnsResolver.FLAG_NO_RETRY,
             Dispatchers.IO.asExecutor(),
@@ -143,6 +162,10 @@ object LocalResolverImpl : LocalDNSTransport {
                 else -> null
             }
             val physicalNetwork = resolvePhysicalNetwork()
+            if (shouldFailFastForMissingPhysicalNetwork(isVpnActive(), physicalNetwork != null)) {
+                ctx.errnoCode(OsConstants.ENETUNREACH)
+                return
+            }
             if (type != null) {
                 DnsResolver.getInstance().query(
                     physicalNetwork,
@@ -168,6 +191,10 @@ object LocalResolverImpl : LocalDNSTransport {
                 // 老版本系统，继续用阻塞的 InetAddress
                 try {
                     val physicalNetwork = resolvePhysicalNetwork()
+                    if (shouldFailFastForMissingPhysicalNetwork(isVpnActive(), physicalNetwork != null)) {
+                        ctx.errnoCode(OsConstants.ENETUNREACH)
+                        return@runOnIoDispatcher
+                    }
                     val answer = if (physicalNetwork != null) {
                         physicalNetwork.getAllByName(domain)
                     } else {

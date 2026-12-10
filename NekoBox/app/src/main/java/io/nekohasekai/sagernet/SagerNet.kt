@@ -85,7 +85,10 @@ class SagerNet : Application(),
             runOnDefaultDispatcher {
                 runCatching {
                     java.io.File(cacheDir, "share_backup").listFiles()?.forEach { it.delete() }
-                    java.io.File(cacheDir, "pending_backup_export.json").delete()
+                    val pendingExport = java.io.File(cacheDir, "pending_backup_export.json")
+                    if (pendingExport.isFile && System.currentTimeMillis() - pendingExport.lastModified() > 3_600_000L) {
+                        pendingExport.delete()
+                    }
                 }
                 DefaultNetworkListener.start(this) {
                     underlyingNetwork = it

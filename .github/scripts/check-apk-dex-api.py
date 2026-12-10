@@ -7,10 +7,11 @@ import sys
 import tempfile
 import zipfile
 
-APP_PREFIXES = ("'Lio/nekohasekai/", "'Lmoe/matsuri/")
+APP_PREFIXES = ("'Lio/nekohasekai/", "'Lmoe/matsuri/", "'Lcom/github/shadowsocks/")
 FORBIDDEN_TOKENS = (
     "java/nio/file/",
     "Ljava/io/File;.toPath:",
+    "Ljava/util/Base64;",
 )
 MIN_EXPECTED_APP_CLASSES = 150
 
@@ -59,9 +60,9 @@ def verify_apk(dexdump_bin: str, apk_path: str) -> None:
     if violations:
         sample = "\n".join(violations[:20])
         raise SystemExit(
-            f"Found {len(violations)} forbidden API 26+ java.nio.file reference(s) in {apk_path}:\n{sample}"
+            f"Found {len(violations)} forbidden API 26+ (java.nio.file / java.util.Base64) reference(s) in {apk_path}:\n{sample}"
         )
-    print(f"Verified 0 API 26+ java.nio.file references across {app_classes_scanned} app classes in {apk_path}")
+    print(f"Verified 0 API 26+ (java.nio.file / java.util.Base64) references across {app_classes_scanned} app classes in {apk_path}")
 
 
 def main() -> None:
