@@ -377,7 +377,7 @@ class ChainSettingsActivity : ProfileSettingsActivity<ChainBean>(R.layout.layout
         val editButton = binding.edit
         val shareLayout = binding.share
 
-        fun bind(item: ChainHopItem) {
+        internal fun bind(item: ChainHopItem) {
             val proxyEntity = item.entity
             if (proxyEntity != null) {
                 profileName.text = proxyEntity.displayName()
