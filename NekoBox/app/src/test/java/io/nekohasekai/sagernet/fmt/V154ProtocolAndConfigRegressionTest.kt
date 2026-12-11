@@ -677,17 +677,19 @@ class V154ProtocolAndConfigRegressionTest {
         assertEquals("2001:db8::9", hy1JsonIpv6.serverAddress)
         assertEquals("20000-20100", hy1JsonIpv6.serverPorts)
 
-        // NaiveFmt toUri(proxyOnly = false) exports serverAddress rather than runtime finalAddress
+        // NaiveFmt toUri(proxyOnly = false) exports serverAddress/serverPort rather than runtime finalAddress/finalPort
         val naive = NaiveBean().apply {
             serverAddress = "naive.example"
-            serverPort = 443
+            serverPort = 4443
             username = "u"
             password = "p"
             initializeDefaultValues()
             finalAddress = "198.51.100.2"
             finalPort = 8443
         }
-        assertTrue(naive.toUri(proxyOnly = false).contains("naive.example:443"))
+        val exportedNaiveUri = naive.toUri(proxyOnly = false)
+        assertTrue("Expected naive.example:4443 in $exportedNaiveUri", exportedNaiveUri.contains("naive.example:4443"))
+        assertFalse("Must not leak finalAddress in $exportedNaiveUri", exportedNaiveUri.contains("198.51.100.2"))
         assertTrue(naive.toUri(proxyOnly = true).contains("198.51.100.2:8443"))
 
         // ConfigBuilder places multicast reject rules BEFORE bypassLanInCore (ip_is_private = true)
