@@ -59,7 +59,10 @@ object Protocols {
     private val BEARER_TOKEN_REGEX = Regex("""(?i)\b(Authorization\s*:\s*Bearer\s+)[^\s"',;]+""")
     private val QUERY_SECRET_REGEX = Regex("""(?i)([?&](?:token|secret|password|key|auth)=)[^&\s"'#]+""")
     private val JSON_SECRET_REGEX = Regex(
-        """(?i)("(?:secret|password|uuid|token|private_key|pre_shared_key|psk|auth|auth_str|userkey|obfs_password|obfs-password|client_metadata|authorization)"\s*:\s*")([^"]*)(")"""
+        """(?i)("(?:secret|password|uuid|token|private_key|pre_shared_key|preshared_key|psk|auth|auth_str|userkey|obfs_password|obfs-password|client_metadata|authorization)"\s*:\s*")([^"]*)(")"""
+    )
+    private val KV_SECRET_REGEX = Regex(
+        """(?im)(^|[\s,;])((?:private_key|preshared_key|pre_shared_key|private-key|preshared-key|obfs_password|obfs-password|password|psk)\s*=\s*)([^\s"',;]+)"""
     )
 
     /**
@@ -80,6 +83,9 @@ object Protocols {
         }
         result = JSON_SECRET_REGEX.replace(result) { match ->
             "${match.groupValues[1]}[REDACTED]${match.groupValues[3]}"
+        }
+        result = KV_SECRET_REGEX.replace(result) { match ->
+            "${match.groupValues[1]}${match.groupValues[2]}[REDACTED]"
         }
         return result
     }

@@ -4,6 +4,11 @@ import com.google.common.io.BaseEncoding
 import io.nekohasekai.sagernet.GroupType
 import io.nekohasekai.sagernet.database.ProxyEntity
 import io.nekohasekai.sagernet.database.ProxyGroup
+import io.nekohasekai.sagernet.fmt.hysteria.HysteriaBean
+import io.nekohasekai.sagernet.fmt.socks.SOCKSBean
+import io.nekohasekai.sagernet.fmt.ssh.SSHBean
+import io.nekohasekai.sagernet.fmt.v2ray.StandardV2RayBean
+import io.nekohasekai.sagernet.fmt.v2ray.isTLS
 import moe.matsuri.nb4a.utils.Util
 
 private const val ZLIB_MAX_COMPRESSION_LEVEL = 9
@@ -36,6 +41,54 @@ private fun decodeUniversalPayload(encoded: String): ByteArray {
 }
 
 /**
+ * Returns a cloned copy of this bean with inactive credentials and disabled TLS/Reality/ECH
+ * fields stripped so they are never leaked in exported share links.
+ */
+internal fun AbstractBean.sanitizeForExport(): AbstractBean {
+    val copy = clone().apply { initializeDefaultValues() }
+    when (copy) {
+        is SSHBean -> when (copy.authType) {
+            SSHBean.AUTH_TYPE_PASSWORD -> {
+                copy.privateKey = ""
+                copy.privateKeyPassphrase = ""
+            }
+            SSHBean.AUTH_TYPE_PRIVATE_KEY -> {
+                copy.password = ""
+            }
+            else -> {
+                copy.password = ""
+                copy.privateKey = ""
+                copy.privateKeyPassphrase = ""
+            }
+        }
+        is HysteriaBean -> {
+            if (copy.protocolVersion == 1 && copy.authPayloadType == HysteriaBean.TYPE_NONE) {
+                copy.authPayload = ""
+            }
+        }
+        is SOCKSBean -> {
+            if (copy.protocol != SOCKSBean.PROTOCOL_SOCKS5) {
+                copy.password = ""
+            }
+        }
+        is StandardV2RayBean -> {
+            if (!copy.isTLS()) {
+                copy.sni = ""
+                copy.alpn = ""
+                copy.certificates = ""
+                copy.allowInsecure = false
+                copy.utlsFingerprint = ""
+                copy.realityPubKey = ""
+                copy.realityShortId = ""
+                copy.enableECH = false
+                copy.echConfig = ""
+            }
+        }
+    }
+    return copy
+}
+
+/**
  * Parses an `sn://` universal proxy link into its corresponding [AbstractBean].
  *
  * @param link Universal link string (either zlib-compressed `sn://<type>?<b64>` or legacy `sn://<type>:<b64>`).
@@ -47,12 +100,18 @@ fun parseUniversal(link: String): AbstractBean {
     return if (body.contains("?")) {
         val type = body.substringBefore("?").lowercase()
         ProxyEntity(type = TypeMap[type] ?: error("Type $type not found")).apply {
-            putByteArray(Util.zlibDecompress(decodeUniversalPayload(body.substringAfter("?"))))
+            putByteArray(
+                Util.zlibDecompress(decodeUniversalPayload(body.substringAfter("?"))),
+                isStrict = true,
+            )
         }.requireBean()
     } else {
         val type = body.substringBefore(":").lowercase()
         ProxyEntity(type = TypeMap[type] ?: error("Type $type not found")).apply {
-            putByteArray(decodeUniversalPayload(body.substringAfter(":")))
+            putByteArray(
+                decodeUniversalPayload(body.substringAfter(":")),
+                isStrict = true,
+            )
         }.requireBean()
     }
 }
@@ -62,9 +121,10 @@ fun parseUniversal(link: String): AbstractBean {
  * Group-level private DNS settings are intentionally excluded from node links.
  */
 fun AbstractBean.toUniversalLink(): String {
-    val type = TypeMap.reversed[ProxyEntity().putBean(this).type]
+    val exportBean = sanitizeForExport()
+    val type = TypeMap.reversed[ProxyEntity().putBean(exportBean).type]
         ?: error("Unsupported proxy bean type: ${this::class.java.simpleName}")
-    return "sn://$type?${encodeUniversalPayload(KryoConverters.serialize(this))}"
+    return "sn://$type?${encodeUniversalPayload(KryoConverters.serialize(exportBean))}"
 }
 
 /**

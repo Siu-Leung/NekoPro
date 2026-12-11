@@ -132,6 +132,18 @@ func (e *queryMultiplexerReadError) Unwrap() error {
 	return e.cause
 }
 
+type queryMultiplexerWriteError struct {
+	cause error
+}
+
+func (e *queryMultiplexerWriteError) Error() string {
+	return e.cause.Error()
+}
+
+func (e *queryMultiplexerWriteError) Unwrap() error {
+	return e.cause
+}
+
 type pendingQuery struct {
 	conn        *multiplexConn
 	message     *mDNS.Msg
@@ -139,7 +151,9 @@ type pendingQuery struct {
 	callback    func(response *mDNS.Msg, err error)
 	stopContext func() bool
 	stopConn    func() bool
-	retryCtx    context.Context
+	ctx         context.Context
+	retryRead   bool
+	retryOther  bool
 }
 
 func newQueryMultiplexer(options queryMultiplexerOptions) *queryMultiplexer {
@@ -415,7 +429,7 @@ func (m *queryMultiplexer) exchangeAsync(ctx context.Context, message *mDNS.Msg,
 		if created {
 			go m.recvLoop(conn)
 		}
-		queryId, err := m.register(ctx, connCtx, conn, message, callback, retryReadError && m.options.retryReadError && !created)
+		queryId, err := m.register(ctx, connCtx, conn, message, callback, retryReadError && m.options.retryReadError && !created, retryReadError)
 		if err != nil {
 			m.connection.Release(conn, true)
 			m.closeIdleConnection()
@@ -459,7 +473,7 @@ func (m *queryMultiplexer) exchangeAsync(ctx context.Context, message *mDNS.Msg,
 			return
 		}
 		pending := m.take(queryId)
-		m.connection.Invalidate(conn, writeErr)
+		m.connection.Invalidate(conn, &queryMultiplexerWriteError{cause: writeErr})
 		if pending == nil {
 			return
 		}
@@ -488,7 +502,7 @@ func (m *queryMultiplexer) dialConn(ctx context.Context) (*multiplexConn, error)
 	return mConn, nil
 }
 
-func (m *queryMultiplexer) register(ctx context.Context, connCtx context.Context, conn *multiplexConn, message *mDNS.Msg, callback func(response *mDNS.Msg, err error), retryReadError bool) (uint16, error) {
+func (m *queryMultiplexer) register(ctx context.Context, connCtx context.Context, conn *multiplexConn, message *mDNS.Msg, callback func(response *mDNS.Msg, err error), retryRead bool, retryOther bool) (uint16, error) {
 	m.queryAccess.Lock()
 	defer m.queryAccess.Unlock()
 	start := m.queryId
@@ -503,13 +517,13 @@ func (m *queryMultiplexer) register(ctx context.Context, connCtx context.Context
 	}
 	queryId := m.queryId
 	pending := &pendingQuery{
-		conn:      conn,
-		message:   message,
-		readEpoch: conn.readEpoch.Load(),
-		callback:  callback,
-	}
-	if retryReadError {
-		pending.retryCtx = ctx
+		conn:       conn,
+		message:    message,
+		readEpoch:  conn.readEpoch.Load(),
+		callback:   callback,
+		ctx:        ctx,
+		retryRead:  retryRead,
+		retryOther: retryOther,
 	}
 	conn.inFlight.Add(1)
 	m.queries[queryId] = pending
@@ -527,10 +541,24 @@ func (m *queryMultiplexer) completeConnDone(queryId uint16, connCtx context.Cont
 	if pending == nil {
 		return
 	}
+	if ctxErr := pending.ctx.Err(); ctxErr != nil {
+		pending.callback(nil, ctxErr)
+		return
+	}
 	connErr := context.Cause(connCtx)
-	_, readFailed := connErr.(*queryMultiplexerReadError)
-	if pending.retryCtx != nil && readFailed {
-		m.dispatch(pending.retryCtx, pending.message, pending.callback, false)
+	var retry bool
+	switch connErr.(type) {
+	case *queryMultiplexerReadError:
+		retry = pending.retryRead
+	case *queryMultiplexerWriteError:
+		retry = pending.retryOther
+	default:
+		if errors.Is(connErr, context.DeadlineExceeded) {
+			retry = pending.retryOther
+		}
+	}
+	if retry {
+		m.dispatch(pending.ctx, pending.message, pending.callback, false)
 		return
 	}
 	pending.callback(nil, connErr)
@@ -573,7 +601,10 @@ func (m *queryMultiplexer) completeContextDone(queryId uint16, ctx context.Conte
 	}
 	err := ctx.Err()
 	if errors.Is(err, context.DeadlineExceeded) && pending.conn.readEpoch.Load() == pending.readEpoch {
-		m.connection.Invalidate(pending.conn, err)
+		// Retire the connection from new queries without tearing down other
+		// in-flight queries on it; ConnPool closes it immediately when no
+		// other users remain or once the last in-flight user finishes.
+		m.connection.Release(pending.conn, false)
 	} else {
 		m.connection.Release(pending.conn, true)
 	}

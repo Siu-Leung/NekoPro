@@ -34,11 +34,17 @@ class SSHSettingsActivity : ProfileSettingsActivity<SSHBean>() {
         authType = DataStore.serverAuthType
         when (authType) {
             SSHBean.AUTH_TYPE_NONE -> {
+                password = ""
+                privateKey = ""
+                privateKeyPassphrase = ""
             }
             SSHBean.AUTH_TYPE_PASSWORD -> {
                 password = DataStore.serverPassword
+                privateKey = ""
+                privateKeyPassphrase = ""
             }
             SSHBean.AUTH_TYPE_PRIVATE_KEY -> {
+                password = ""
                 privateKey = DataStore.serverPrivateKey
                 privateKeyPassphrase = DataStore.serverPassword1
             }

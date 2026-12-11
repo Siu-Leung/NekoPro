@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/component/ca"
@@ -39,7 +40,54 @@ const (
 	dialTimeout        = 10 * time.Second
 
 	maxElapsedTime  = time.Second * 30
+
+	maxDoHResponseSize = MaxMsgSize
 )
+
+// doHNonTransportError marks local request errors or responses received over a
+// healthy HTTP transport (such as HTTP 4xx/5xx, oversized bodies, or DNS unpack
+// failures) that must not tear down or replace the shared DoH client.
+type doHNonTransportError struct {
+	err error
+}
+
+func (e *doHNonTransportError) Error() string { return e.err.Error() }
+func (e *doHNonTransportError) Unwrap() error { return e.err }
+
+func isDoHNonTransportError(err error) bool {
+	if err == nil {
+		return true
+	}
+	var nonTransport *doHNonTransportError
+	return errors.As(err, &nonTransport)
+}
+
+func isDoHNonResetError(err error) bool {
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	return isDoHNonTransportError(err)
+}
+
+func shouldResetDoHClient(ctx context.Context, err error) bool {
+	if err == nil || isDoHNonResetError(err) {
+		return false
+	}
+	if ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
+		return false
+	}
+	return true
+}
+
+type dohClientEntry struct {
+	client    *http.Client
+	inFlight  atomic.Int32
+	retired   atomic.Bool
+	closeOnce sync.Once
+}
 
 var DefaultHTTPVersions = []C.HTTPVersion{C.HTTPVersion11, C.HTTPVersion2}
 
@@ -49,8 +97,9 @@ type dnsOverHTTPS struct {
 	// The Client's Transport typically has internal state (cached TCP
 	// connections), so Clients should be reused instead of created as
 	// needed. Clients are safe for concurrent use by multiple goroutines.
-	client   *http.Client
-	clientMu sync.Mutex
+	client         *dohClientEntry
+	retiredClients map[*dohClientEntry]struct{}
+	clientMu       sync.Mutex
 
 	// quicConfig is the QUIC configuration that is used if HTTP/3 is enabled
 	// for this upstream.
@@ -125,66 +174,101 @@ func (doh *dnsOverHTTPS) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.
 
 	// Check if there was already an active client before sending the request.
 	// We'll only attempt to re-connect if there was one.
-	client, isCached, err := doh.getClient(ctx)
+	entry, isCached, err := doh.getClient(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to init http client: %w", err)
 	}
 
 	// Make the first attempt to send the DNS query.
-	msg, err = doh.exchangeHTTPS(ctx, client, m)
+	msg, err = doh.exchangeEntry(ctx, entry, m)
 
 	// Make up to 2 attempts to re-create the HTTP client and send the request
 	// again.  There are several cases (mostly, with QUIC) where this workaround
 	// is necessary to make HTTP client usable.  We need to make 2 attempts in
 	// the case when the connection was closed (due to inactivity for example)
 	// AND the server refuses to open a 0-RTT connection.
-	for i := 0; isCached && doh.shouldRetry(err) && i < 2; i++ {
-		client, err = doh.resetClient(ctx, err)
+	for i := 0; isCached && doh.shouldRetry(err) && ctx.Err() == nil && i < 2; i++ {
+		doh.resetClient(entry, err)
+		entry, _, err = doh.getClient(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("failed to reset http client: %w", err)
 		}
 
-		msg, err = doh.exchangeHTTPS(ctx, client, m)
+		msg, err = doh.exchangeEntry(ctx, entry, m)
 	}
 
-	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-		// If the request failed anyway, make sure we don't use this client.
-		_, resErr := doh.resetClient(ctx, err)
-
-		return nil, fmt.Errorf("%w (resErr:%v)", err, resErr)
+	if err != nil && shouldResetDoHClient(ctx, err) {
+		// If the request failed due to a transport error or query deadline
+		// exceeded (e.g. blackholed socket after a network switch), retire
+		// the stale client without aborting sibling in-flight queries.
+		doh.resetClient(entry, err)
 	}
 
 	return msg, err
 }
 
+func (doh *dnsOverHTTPS) exchangeEntry(ctx context.Context, entry *dohClientEntry, req *D.Msg) (*D.Msg, error) {
+	defer doh.releaseEntry(entry)
+	return doh.exchangeHTTPS(ctx, entry.client, req)
+}
+
+func (doh *dnsOverHTTPS) releaseEntry(entry *dohClientEntry) {
+	if entry == nil {
+		return
+	}
+	remaining := entry.inFlight.Add(-1)
+	if entry.retired.Load() && remaining == 0 {
+		_ = doh.closeEntry(entry)
+	}
+}
+
+func (doh *dnsOverHTTPS) closeEntry(entry *dohClientEntry) error {
+	if entry == nil {
+		return nil
+	}
+	var closeErr error
+	entry.closeOnce.Do(func() {
+		closeErr = doh.closeClient(entry.client)
+		doh.clientMu.Lock()
+		delete(doh.retiredClients, entry)
+		doh.clientMu.Unlock()
+	})
+	return closeErr
+}
+
 // Close implements the Upstream interface for *dnsOverHTTPS.
 func (doh *dnsOverHTTPS) Close() (err error) {
 	doh.clientMu.Lock()
-	defer doh.clientMu.Unlock()
-
 	runtime.SetFinalizer(doh, nil)
-
-	if doh.client == nil {
-		return nil
+	var toClose []*dohClientEntry
+	if doh.client != nil {
+		doh.client.retired.Store(true)
+		toClose = append(toClose, doh.client)
+		doh.client = nil
 	}
+	for entry := range doh.retiredClients {
+		toClose = append(toClose, entry)
+	}
+	doh.retiredClients = nil
+	doh.clientMu.Unlock()
 
-	return doh.closeClient(doh.client)
+	for _, entry := range toClose {
+		if closeErr := doh.closeEntry(entry); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}
+	return err
 }
 
 func (doh *dnsOverHTTPS) ResetConnection() {
-	doh.clientMu.Lock()
-	defer doh.clientMu.Unlock()
-
-	if doh.client == nil {
-		return
-	}
-
-	_ = doh.closeClient(doh.client)
-	doh.client = nil
+	doh.resetClient(nil, nil)
 }
 
 // closeClient cleans up resources used by client if necessary.
 func (doh *dnsOverHTTPS) closeClient(client *http.Client) (err error) {
+	if client == nil {
+		return nil
+	}
 	client.CloseIdleConnections()
 
 	if tr, ok := client.Transport.(*http.Transport); ok { // HTTP/2 may leak due to keep-alive connections.
@@ -203,7 +287,7 @@ func (doh *dnsOverHTTPS) closeClient(client *http.Client) (err error) {
 func (doh *dnsOverHTTPS) exchangeHTTPS(ctx context.Context, client *http.Client, req *D.Msg) (resp *D.Msg, err error) {
 	buf, err := req.Pack()
 	if err != nil {
-		return nil, fmt.Errorf("packing message: %w", err)
+		return nil, &doHNonTransportError{err: fmt.Errorf("packing message: %w", err)}
 	}
 
 	// It appears, that GET requests are more memory-efficient with Golang
@@ -223,7 +307,7 @@ func (doh *dnsOverHTTPS) exchangeHTTPS(ctx context.Context, client *http.Client,
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, method, requestUrl.String(), nil)
 	if err != nil {
-		return nil, fmt.Errorf("creating http request to %s: %w", doh.url, err)
+		return nil, &doHNonTransportError{err: fmt.Errorf("creating http request to %s: %w", doh.url, err)}
 	}
 
 	httpReq.Header.Set("Accept", "application/dns-message")
@@ -234,34 +318,43 @@ func (doh *dnsOverHTTPS) exchangeHTTPS(ctx context.Context, client *http.Client,
 	}
 	defer httpResp.Body.Close()
 
-	body, err := io.ReadAll(httpResp.Body)
+	body, err := io.ReadAll(io.LimitReader(httpResp.Body, maxDoHResponseSize+1))
 	if err != nil {
 		return nil, fmt.Errorf("reading %s: %w", doh.url, err)
 	}
 
 	if httpResp.StatusCode != http.StatusOK {
-		return nil,
-			fmt.Errorf(
+		return nil, &doHNonTransportError{
+			err: fmt.Errorf(
 				"expected status %d, got %d from %s",
 				http.StatusOK,
 				httpResp.StatusCode,
 				doh.url,
-			)
+			),
+		}
+	}
+
+	if len(body) > maxDoHResponseSize {
+		return nil, &doHNonTransportError{
+			err: fmt.Errorf("response from %s exceeds maximum size (%d bytes)", doh.url, maxDoHResponseSize),
+		}
 	}
 
 	resp = &D.Msg{}
 	err = resp.Unpack(body)
 	if err != nil {
-		return nil, fmt.Errorf(
-			"unpacking response from %s: body is %s: %w",
-			doh.url,
-			body,
-			err,
-		)
+		return nil, &doHNonTransportError{
+			err: fmt.Errorf(
+				"unpacking response from %s: body is %s: %w",
+				doh.url,
+				body,
+				err,
+			),
+		}
 	}
 
 	if resp.Id != req.Id {
-		err = D.ErrId
+		err = &doHNonTransportError{err: D.ErrId}
 	}
 
 	return resp, err
@@ -270,15 +363,15 @@ func (doh *dnsOverHTTPS) exchangeHTTPS(ctx context.Context, client *http.Client,
 // shouldRetry checks what error we have received and returns true if we should
 // re-create the HTTP client and retry the request.
 func (doh *dnsOverHTTPS) shouldRetry(err error) (ok bool) {
-	if err == nil {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || isDoHNonTransportError(err) {
 		return false
 	}
 
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
-		// If this is a timeout error, trying to forcibly re-create the HTTP
-		// client instance.  This is an attempt to fix an issue with DoH client
-		// stalling after a network change.
+		// If this is a transport timeout error (not caller context deadline),
+		// swap in a fresh HTTP client instance.  This is an attempt to fix an
+		// issue with DoH client stalling after a network change.
 		//
 		// See https://github.com/AdguardTeam/AdGuardHome/issues/3217.
 		return true
@@ -291,30 +384,38 @@ func (doh *dnsOverHTTPS) shouldRetry(err error) (ok bool) {
 	return false
 }
 
-// resetClient triggers re-creation of the *http.Client that is used by this
-// upstream.  This method accepts the error that caused resetting client as
-// depending on the error we may also reset the QUIC config.
-func (doh *dnsOverHTTPS) resetClient(ctx context.Context, resetErr error) (client *http.Client, err error) {
+// resetClient retires the current *http.Client if it matches failedEntry (or
+// unconditionally when failedEntry is nil), leaving doh.client nil for lazy
+// re-initialization. Active in-flight queries finish undisturbed and close the
+// retired client once drained.
+func (doh *dnsOverHTTPS) resetClient(failedEntry *dohClientEntry, resetErr error) {
 	doh.clientMu.Lock()
-	defer doh.clientMu.Unlock()
+	if doh.client == nil || (failedEntry != nil && doh.client != failedEntry) {
+		doh.clientMu.Unlock()
+		return
+	}
 
 	if errors.Is(resetErr, quic.Err0RTTRejected) {
 		// Reset the TokenStore only if 0-RTT was rejected.
 		doh.resetQUICConfig()
 	}
 
-	oldClient := doh.client
-	if oldClient != nil {
-		closeErr := doh.closeClient(oldClient)
-		if closeErr != nil {
-			log.Warnln("warning: failed to close the old http client: %v", closeErr)
-		}
+	old := doh.client
+	doh.client = nil
+	old.retired.Store(true)
+	if doh.retiredClients == nil {
+		doh.retiredClients = make(map[*dohClientEntry]struct{})
 	}
+	doh.retiredClients[old] = struct{}{}
+	doh.clientMu.Unlock()
 
 	log.Debugln("re-creating the http client due to %v", resetErr)
-	doh.client, err = doh.createClient(ctx)
-
-	return doh.client, err
+	// Close idle connections immediately without aborting in-flight queries;
+	// if no queries remain in flight, close H2/H3 resources right away.
+	old.client.CloseIdleConnections()
+	if old.inFlight.Load() == 0 {
+		_ = doh.closeEntry(old)
+	}
 }
 
 // getQUICConfig returns the QUIC config in a thread-safe manner.  Note, that
@@ -337,13 +438,15 @@ func (doh *dnsOverHTTPS) resetQUICConfig() {
 }
 
 // getClient gets or lazily initializes an HTTP client (and transport) that will
-// be used for this DoH resolver.
-func (doh *dnsOverHTTPS) getClient(ctx context.Context) (c *http.Client, isCached bool, err error) {
+// be used for this DoH resolver, incrementing its in-flight refcount before
+// releasing clientMu.
+func (doh *dnsOverHTTPS) getClient(ctx context.Context) (entry *dohClientEntry, isCached bool, err error) {
 	startTime := time.Now()
 
 	doh.clientMu.Lock()
 	defer doh.clientMu.Unlock()
 	if doh.client != nil {
+		doh.client.inFlight.Add(1)
 		return doh.client, true, nil
 	}
 
@@ -355,9 +458,16 @@ func (doh *dnsOverHTTPS) getClient(ctx context.Context) (c *http.Client, isCache
 	}
 
 	log.Debugln("creating a new http client")
-	doh.client, err = doh.createClient(ctx)
+	client, err := doh.createClient(ctx)
+	if err != nil {
+		return nil, false, err
+	}
 
-	return doh.client, false, err
+	entry = &dohClientEntry{client: client}
+	entry.inFlight.Add(1)
+	doh.client = entry
+
+	return entry, false, nil
 }
 
 // createClient creates a new *http.Client instance.  The HTTP protocol version
@@ -376,9 +486,7 @@ func (doh *dnsOverHTTPS) createClient(ctx context.Context) (*http.Client, error)
 		Jar:       nil,
 	}
 
-	doh.client = client
-
-	return doh.client, nil
+	return client, nil
 }
 
 // createTransport initializes an HTTP transport that will be used specifically

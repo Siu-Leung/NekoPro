@@ -8,7 +8,10 @@ import (
 	"math"
 	"net"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -133,5 +136,75 @@ func TestOutboundInterfaceUpdatedReplacesClientAndRespectsClose(t *testing.T) {
 
 	if _, err := out.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddrHostPort("198.51.100.1", 443)); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("DialContext after Close err = %v, want net.ErrClosed", err)
+	}
+}
+
+func TestOutboundConcurrentCloseWaitsAndPropagatesError(t *testing.T) {
+	ctx := context.Background()
+	logger := log.NewNOPFactory().Logger()
+
+	out := &Outbound{
+		Adapter: outbound.NewAdapter(C.TypeAnyTLS, "anytls-close-test", []string{N.NetworkTCP, N.NetworkUDP}, nil),
+		ctx:     ctx,
+		clientOptions: anytls.ClientConfig{
+			Password: "secret",
+			DialOut: func(ctx context.Context) (net.Conn, error) {
+				return nil, net.ErrClosed
+			},
+			Logger: logger,
+		},
+		logger: logger,
+	}
+
+	if err := out.Start(adapter.StartStateInitialize, nil); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	sentinel := errors.New("anytls client close failure")
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var closeCalls atomic.Int32
+	out.closeClient = func(client *anytls.Client) error {
+		closeCalls.Add(1)
+		close(entered)
+		<-release
+		_ = client.Close()
+		return sentinel
+	}
+
+	const callers = 4
+	errCh := make(chan error, callers)
+	var wg sync.WaitGroup
+	for range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errCh <- out.Close()
+		}()
+	}
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("client.Close did not start")
+	}
+
+	select {
+	case err := <-errCh:
+		t.Fatalf("concurrent Outbound.Close() returned early with %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+	wg.Wait()
+	close(errCh)
+
+	if got := closeCalls.Load(); got != 1 {
+		t.Fatalf("client.Close called %d times, want 1", got)
+	}
+	for err := range errCh {
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("Close() err = %v, want %v", err, sentinel)
+		}
 	}
 }

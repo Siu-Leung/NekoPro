@@ -38,7 +38,11 @@ import io.nekohasekai.sagernet.widget.ListListener
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
 
 class AppListActivity : ThemedActivity() {
@@ -87,9 +91,12 @@ class AppListActivity : ThemedActivity() {
         }
 
         override fun onClick(v: View?) {
+            if (!coldLoadState.appsLoaded) return
+            coldLoadState.onUserMutatedSelection()
             if (isProxiedApp(item)) proxiedUids.delete(item.uid) else proxiedUids[item.uid] = true
-            DataStore.routePackages = apps.filter { isProxiedApp(it) }
+            val serialized = apps.filter { isProxiedApp(it) }
                 .joinToString("\n") { it.packageName }
+            persistSelectionSerialized(serialized)
             appsAdapter.notifyItemRangeChanged(0, appsAdapter.itemCount, SWITCH)
         }
     }
@@ -99,12 +106,12 @@ class AppListActivity : ThemedActivity() {
         FastScrollRecyclerView.SectionedAdapter {
         var filteredApps = apps
 
-        suspend fun reload(proxiedSnapshot: SparseBooleanArray): List<ProxiedApp> {
+        suspend fun reload(): List<ProxiedApp> {
             PackageCache.reload()
             return cachedApps.mapNotNull { (packageName, packageInfo) ->
                 coroutineContext[Job]!!.ensureActive()
                 packageInfo.applicationInfo?.let { ProxiedApp(packageManager, it, packageName) }
-            }.sortedWith(compareBy({ !proxiedSnapshot[it.uid] }, { it.name.toString() }))
+            }
         }
 
         override fun onBindViewHolder(holder: AppViewHolder, position: Int) =
@@ -157,10 +164,25 @@ class AppListActivity : ThemedActivity() {
 
     private lateinit var binding: LayoutAppListBinding
     private val proxiedUids = SparseBooleanArray()
+    private val selectionWriteMutex = Mutex()
+    private val selectionWriteGeneration = AtomicLong(0L)
+    private val coldLoadState = AppSelectionColdLoadState()
     private var loader: Job? = null
     @Volatile
     private var apps = emptyList<ProxiedApp>()
     private val appsAdapter = AppsAdapter()
+
+    private fun persistSelectionSerialized(serialized: String): Long {
+        val generation = selectionWriteGeneration.incrementAndGet()
+        runOnDefaultDispatcher {
+            selectionWriteMutex.withLock {
+                if (selectionWriteGeneration.get() == generation) {
+                    DataStore.routePackages = serialized
+                }
+            }
+        }
+        return generation
+    }
 
     private fun initProxiedUids(str: String = DataStore.routePackages) {
         proxiedUids.clear()
@@ -177,12 +199,20 @@ class AppListActivity : ThemedActivity() {
     @UiThread
     private fun loadApps() {
         loader?.cancel()
+        coldLoadState.onLoadStarted()
         loader = lifecycleScope.launchWhenCreated {
             loading.crossFadeFrom(binding.list)
             val adapter = binding.list.adapter as AppsAdapter
+            val unsortedApps = withContext(Dispatchers.IO) { adapter.reload() }
+            coldLoadState.consumeSelectionSourceForReload(DataStore.routePackages)?.let {
+                initProxiedUids(it)
+            }
             val proxiedSnapshot = proxiedUids.clone()
-            val loadedApps = withContext(Dispatchers.IO) { adapter.reload(proxiedSnapshot) }
+            val loadedApps = withContext(Dispatchers.Default) {
+                unsortedApps.sortedWith(compareBy({ !proxiedSnapshot[it.uid] }, { it.name.toString() }))
+            }
             apps = loadedApps
+            coldLoadState.finishLoadAndConsumeLateImport()?.let { initProxiedUids(it) }
             adapter.filter.filter(binding.search.text?.toString() ?: "")
             if (apps.isEmpty()) {
                 binding.list.visibility = View.GONE
@@ -245,41 +275,50 @@ class AppListActivity : ThemedActivity() {
     override fun onOptionsItemSelected(item: MenuItem): Boolean {
         when (item.itemId) {
             R.id.action_invert_selections -> {
+                if (!coldLoadState.appsLoaded) return true
+                coldLoadState.onUserMutatedSelection()
                 val snapshotApps = apps
-                val snapshotUids = proxiedUids.clone()
-                runOnDefaultDispatcher {
-                    val nextUids = SparseBooleanArray()
-                    for (app in snapshotApps) {
-                        if (!snapshotUids.contains(app.uid)) {
-                            nextUids[app.uid] = true
-                        }
+                val nextUids = SparseBooleanArray()
+                for (app in snapshotApps) {
+                    if (!proxiedUids.contains(app.uid)) {
+                        nextUids[app.uid] = true
                     }
-                    val serialized = snapshotApps.filter { nextUids[it.uid] }
-                        .joinToString("\n") { it.packageName }
-                    DataStore.routePackages = serialized
-                    val sortedApps = snapshotApps.sortedWith(compareBy({ !nextUids[it.uid] }, { it.name.toString() }))
-                    onMainDispatcher {
-                        if (isFinishing || isDestroyed) return@onMainDispatcher
-                        proxiedUids.clear()
-                        for (i in 0 until nextUids.size()) {
-                            proxiedUids[nextUids.keyAt(i)] = nextUids.valueAt(i)
-                        }
-                        apps = sortedApps
-                        appsAdapter.filter.filter(binding.search.text?.toString() ?: "")
+                }
+                proxiedUids.clear()
+                for (i in 0 until nextUids.size()) {
+                    proxiedUids[nextUids.keyAt(i)] = nextUids.valueAt(i)
+                }
+                val serialized = snapshotApps.filter { nextUids[it.uid] }
+                    .joinToString("\n") { it.packageName }
+                val generation = persistSelectionSerialized(serialized)
+                val sortSnapshot = nextUids.clone()
+                lifecycleScope.launch {
+                    val sortedApps = withContext(Dispatchers.Default) {
+                        snapshotApps.sortedWith(compareBy({ !sortSnapshot[it.uid] }, { it.name.toString() }))
                     }
+                    if (isFinishing || isDestroyed || selectionWriteGeneration.get() != generation) {
+                        return@launch
+                    }
+                    apps = sortedApps
+                    appsAdapter.filter.filter(binding.search.text?.toString() ?: "")
                 }
 
                 return true
             }
 
             R.id.action_clear_selections -> {
-                val snapshotApps = apps
-                runOnDefaultDispatcher {
-                    DataStore.routePackages = ""
-                    val sortedApps = snapshotApps.sortedBy { it.name.toString() }
-                    onMainDispatcher {
-                        if (isFinishing || isDestroyed) return@onMainDispatcher
-                        proxiedUids.clear()
+                val shouldResortDisplayedApps = coldLoadState.onClearSelections()
+                proxiedUids.clear()
+                val generation = persistSelectionSerialized("")
+                if (shouldResortDisplayedApps) {
+                    val snapshotApps = apps
+                    lifecycleScope.launch {
+                        val sortedApps = withContext(Dispatchers.Default) {
+                            snapshotApps.sortedBy { it.name.toString() }
+                        }
+                        if (isFinishing || isDestroyed || selectionWriteGeneration.get() != generation) {
+                            return@launch
+                        }
                         apps = sortedApps
                         appsAdapter.filter.filter(binding.search.text?.toString() ?: "")
                     }
@@ -301,12 +340,14 @@ class AppListActivity : ThemedActivity() {
                 val parsed = parseClipboardAppList(SagerNet.readClipboardForManualImport())
                 if (parsed != null) {
                     val appsText = parsed.packages.joinToString("\n")
-                    DataStore.routePackages = appsText
+                    if (coldLoadState.onImportClipboard(appsText)) {
+                        initProxiedUids(appsText)
+                        appsAdapter.notifyItemRangeChanged(0, appsAdapter.itemCount, SWITCH)
+                    }
+                    persistSelectionSerialized(appsText)
                     Snackbar.make(
                         binding.list, R.string.action_import_msg, Snackbar.LENGTH_LONG
                     ).show()
-                    initProxiedUids(appsText)
-                    appsAdapter.notifyItemRangeChanged(0, appsAdapter.itemCount, SWITCH)
                     return true
                 }
                 Snackbar.make(binding.list, R.string.action_import_err, Snackbar.LENGTH_LONG).show()
@@ -330,5 +371,57 @@ class AppListActivity : ThemedActivity() {
     override fun onDestroy() {
         loader?.cancel()
         super.onDestroy()
+    }
+}
+
+internal class AppSelectionColdLoadState {
+    var appsLoaded: Boolean = false
+        private set
+    var userMutatedSelections: Boolean = false
+        private set
+    var pendingImportedText: String? = null
+        private set
+
+    fun onLoadStarted() {
+        appsLoaded = false
+    }
+
+    fun onUserMutatedSelection() {
+        userMutatedSelections = true
+        pendingImportedText = null
+    }
+
+    fun onClearSelections(): Boolean {
+        userMutatedSelections = true
+        pendingImportedText = null
+        return appsLoaded
+    }
+
+    fun onImportClipboard(appsText: String): Boolean {
+        return if (appsLoaded) {
+            userMutatedSelections = true
+            pendingImportedText = null
+            true
+        } else {
+            userMutatedSelections = false
+            pendingImportedText = appsText
+            false
+        }
+    }
+
+    fun consumeSelectionSourceForReload(persistedSelection: String): String? {
+        val imported = pendingImportedText
+        if (imported != null) {
+            pendingImportedText = null
+            return imported
+        }
+        return if (!userMutatedSelections) persistedSelection else null
+    }
+
+    fun finishLoadAndConsumeLateImport(): String? {
+        val lateImported = pendingImportedText
+        pendingImportedText = null
+        appsLoaded = true
+        return lateImported
     }
 }

@@ -294,6 +294,7 @@ class RouteSettingsActivity(
                         ruleEntity.init()
                     }
                     DataStore.profileCacheStore.putString(CACHE_SESSION_TOKEN_KEY, editorSessionToken)
+                    DataStore.dirty = false
                 } finally {
                     initDone.complete(Unit)
                 }
@@ -306,7 +307,6 @@ class RouteSettingsActivity(
                         .replace(R.id.settings, MyPreferenceFragmentCompat())
                         .commit()
 
-                    DataStore.dirty = false
                     DataStore.profileCacheStore.registerChangeListener(this@RouteSettingsActivity)
                 }
             }

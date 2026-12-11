@@ -60,12 +60,15 @@ type LifecycleService interface {
 }
 
 type Scope struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
-	logger   log.ContextLogger
-	access   sync.Mutex
-	cleanups []func() error
-	children map[Lifecycle]*Scope
+	ctx       context.Context
+	cancel    context.CancelFunc
+	logger    log.ContextLogger
+	access    sync.Mutex
+	closed    bool
+	closeDone chan struct{}
+	closeErr  error
+	cleanups  []func() error
+	children  map[Lifecycle]*Scope
 }
 
 func NewScope(ctx context.Context, logger log.ContextLogger) *Scope {
@@ -83,13 +86,28 @@ func (s *Scope) Context() context.Context {
 }
 
 func (s *Scope) Add(cleanup func() error) {
+	if cleanup == nil {
+		return
+	}
 	s.access.Lock()
+	if s.closed {
+		s.access.Unlock()
+		_ = cleanup()
+		return
+	}
 	s.cleanups = append(s.cleanups, cleanup)
 	s.access.Unlock()
 }
 
 func (s *Scope) Start(name string, component Lifecycle, stage StartStage) error {
 	s.access.Lock()
+	if s.closed {
+		s.access.Unlock()
+		if err := s.ctx.Err(); err != nil {
+			return err
+		}
+		return context.Canceled
+	}
 	err := s.ctx.Err()
 	if err != nil {
 		s.access.Unlock()
@@ -127,18 +145,30 @@ func (s *Scope) Start(name string, component Lifecycle, stage StartStage) error 
 
 func (s *Scope) Close() error {
 	s.access.Lock()
+	if s.closed {
+		closeDone := s.closeDone
+		s.access.Unlock()
+		<-closeDone
+		return s.closeErr
+	}
+	s.closed = true
+	closeDone := make(chan struct{})
+	s.closeDone = closeDone
 	s.cancel()
 	cleanups := s.cleanups
 	s.cleanups = nil
 	s.children = nil
 	s.access.Unlock()
+
+	defer close(closeDone)
 	var cleanupErrors []error
 	for _, cleanup := range slices.Backward(cleanups) {
 		cleanupErrors = append(cleanupErrors, E.Expand(cleanup())...)
 	}
-	return E.Errors(common.Filter(cleanupErrors, func(it error) bool {
+	s.closeErr = E.Errors(common.Filter(cleanupErrors, func(it error) bool {
 		return !E.IsClosed(it) && !E.IsCanceled(it)
 	})...)
+	return s.closeErr
 }
 
 func LogElapsed(logger log.ContextLogger, description ...any) func() {

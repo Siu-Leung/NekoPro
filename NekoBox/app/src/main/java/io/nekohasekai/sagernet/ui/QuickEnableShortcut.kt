@@ -26,6 +26,7 @@ import android.content.pm.ShortcutManager
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.os.RemoteException
 import androidx.core.content.getSystemService
 import io.nekohasekai.sagernet.Key
 import io.nekohasekai.sagernet.SagerNet
@@ -35,7 +36,7 @@ import io.nekohasekai.sagernet.bg.SagerConnection
 import io.nekohasekai.sagernet.database.DataStore
 
 class QuickEnableShortcut : Activity(), SagerConnection.Callback {
-    private val connection = SagerConnection(SagerConnection.CONNECTION_ID_SHORTCUT)
+    private val connection = SagerConnection(SagerConnection.CONNECTION_ID_SHORTCUT, true)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -46,7 +47,11 @@ class QuickEnableShortcut : Activity(), SagerConnection.Callback {
     }
 
     override fun onServiceConnected(service: ISagerNetService) {
-        val state = BaseService.State.values().getOrNull(service.state)
+        val state = try {
+            BaseService.State.values().getOrNull(service.state)
+        } catch (_: RemoteException) {
+            null
+        }
         if (state == BaseService.State.Stopped || state == BaseService.State.Idle) {
             if (DataStore.serviceMode == Key.MODE_VPN && VpnService.prepare(this) != null) {
                 startActivity(Intent(this, VpnRequestActivity::class.java))
@@ -58,6 +63,14 @@ class QuickEnableShortcut : Activity(), SagerConnection.Callback {
     }
 
     override fun stateChanged(state: BaseService.State, profileName: String?, msg: String?) {}
+
+    override fun onServiceDisconnected() {
+        finish()
+    }
+
+    override fun onBinderDied() {
+        finish()
+    }
 
     override fun onDestroy() {
         connection.disconnect(this)

@@ -1,5 +1,7 @@
 package io.nekohasekai.sagernet.fmt.trojan_go
 
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 import io.nekohasekai.sagernet.IPv6Mode
 import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.fmt.LOCALHOST
@@ -51,6 +53,13 @@ fun parseTrojanGo(server: String): TrojanGoBean {
         link.queryParameter("plugin")?.let {
             plugin = it
         }
+        (link.queryParameter("allowInsecure")
+            ?: link.queryParameter("allow_insecure")
+            ?: link.queryParameter("insecure"))?.let {
+            if (it == "1" || it.equals("true", ignoreCase = true)) {
+                allowInsecure = true
+            }
+        }
         link.fragment.takeIf { !it.isNullOrBlank() }?.let {
             name = it
         }
@@ -81,6 +90,9 @@ fun TrojanGoBean.toUri(): String {
     }
     if (plugin!!.isNotBlank()) {
         builder.addQueryParameter("plugin", plugin)
+    }
+    if (allowInsecure == true) {
+        builder.addQueryParameter("allowInsecure", "1")
     }
 
     if (name!!.isNotBlank()) {
@@ -140,37 +152,74 @@ fun TrojanGoBean.buildTrojanGoConfig(port: Int): String {
     }.toStringPretty()
 }
 
-fun JSONObject.parseTrojanGo(): TrojanGoBean {
+private fun JsonObject.optTrojanGoString(key: String, default: String): String {
+    val elem = get(key) ?: return default
+    return if (elem.isJsonPrimitive) elem.asString else default
+}
+
+private fun JsonObject.optTrojanGoInt(key: String, default: Int): Int {
+    val elem = get(key) ?: return default
+    if (!elem.isJsonPrimitive) return default
+    val prim = elem.asJsonPrimitive
+    return when {
+        prim.isNumber -> runCatching { prim.asInt }.getOrDefault(default)
+        prim.isString -> prim.asString.toIntOrNull() ?: default
+        else -> default
+    }
+}
+
+private fun JsonObject.optTrojanGoBoolean(key: String, default: Boolean): Boolean {
+    val elem = get(key) ?: return default
+    if (!elem.isJsonPrimitive) return default
+    val prim = elem.asJsonPrimitive
+    return when {
+        prim.isBoolean -> prim.asBoolean
+        prim.isString -> when {
+            prim.asString.equals("true", ignoreCase = true) -> true
+            prim.asString.equals("false", ignoreCase = true) -> false
+            else -> default
+        }
+        else -> default
+    }
+}
+
+internal fun parseTrojanGoJson(json: JsonObject): TrojanGoBean {
     return TrojanGoBean().applyDefaultValues().apply {
-        serverAddress = optString("remote_addr", serverAddress!!)
-        serverPort = optInt("remote_port", serverPort!!)
-        when (val pass = opt("password")) {
-            is String -> {
-                password = pass
+        serverAddress = json.optTrojanGoString("remote_addr", serverAddress!!)
+        serverPort = json.optTrojanGoInt("remote_port", serverPort!!)
+        val pass = json.get("password")
+        when {
+            pass != null && pass.isJsonPrimitive -> {
+                password = pass.asString
             }
-            is JSONArray -> {
-                if (pass.length() > 0) {
-                    password = pass.optString(0, password ?: "")
+            pass != null && pass.isJsonArray && pass.asJsonArray.size() > 0 -> {
+                val first = pass.asJsonArray[0]
+                if (first != null && first.isJsonPrimitive) {
+                    password = first.asString
                 }
             }
-            is List<*> -> {
-                password = pass.firstOrNull()?.toString() ?: password
+        }
+        json.get("ssl")?.takeIf { it.isJsonObject }?.asJsonObject?.apply {
+            sni = optTrojanGoString("sni", sni!!)
+            if (has("verify") && !optTrojanGoBoolean("verify", true)) {
+                allowInsecure = true
             }
         }
-        optJSONObject("ssl")?.apply {
-            sni = optString("sni", sni!!)
-        }
-        optJSONObject("websocket")?.apply {
-            if (optBoolean("enabled", false)) {
+        json.get("websocket")?.takeIf { it.isJsonObject }?.asJsonObject?.apply {
+            if (optTrojanGoBoolean("enabled", false)) {
                 type = "ws"
-                host = optString("host", host!!)
-                path = optString("path", path!!)
+                host = optTrojanGoString("host", host!!)
+                path = optTrojanGoString("path", path!!)
             }
         }
-        optJSONObject("shadowsocks")?.apply {
-            if (optBoolean("enabled", false)) {
-                encryption = "ss;${optString("method", "")}:${optString("password", "")}"
+        json.get("shadowsocks")?.takeIf { it.isJsonObject }?.asJsonObject?.apply {
+            if (optTrojanGoBoolean("enabled", false)) {
+                encryption = "ss;${optTrojanGoString("method", "")}:${optTrojanGoString("password", "")}"
             }
         }
     }
+}
+
+fun JSONObject.parseTrojanGo(): TrojanGoBean {
+    return parseTrojanGoJson(JsonParser.parseString(toString()).asJsonObject)
 }

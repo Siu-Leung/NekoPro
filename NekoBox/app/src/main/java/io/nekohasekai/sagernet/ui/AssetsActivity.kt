@@ -18,12 +18,13 @@ import io.nekohasekai.sagernet.databinding.LayoutAssetItemBinding
 import io.nekohasekai.sagernet.databinding.LayoutAssetsBinding
 import io.nekohasekai.sagernet.ktx.*
 import io.nekohasekai.sagernet.security.AssetImportPolicy
+import io.nekohasekai.sagernet.utils.atomicReplaceFile
+import io.nekohasekai.sagernet.utils.posixAtomicRename
 import io.nekohasekai.sagernet.widget.UndoSnackbarManager
 import libcore.Libcore
 import moe.matsuri.nb4a.utils.Util
 import org.json.JSONObject
 import java.io.File
-import java.io.FileWriter
 import java.util.*
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
@@ -77,8 +78,10 @@ class AssetsActivity : ThemedActivity() {
             override fun onSwiped(viewHolder: RecyclerView.ViewHolder, direction: Int) {
                 val index = viewHolder.bindingAdapterPosition
                 if (index == RecyclerView.NO_POSITION) return
+                val targetFile = (viewHolder as AssetHolder).file
+                adapter.markPendingUndoDelete(targetFile)
                 adapter.remove(index)
-                undoManager.remove(index to (viewHolder as AssetHolder).file)
+                undoManager.remove(index to targetFile)
             }
 
             override fun onMove(
@@ -142,18 +145,16 @@ class AssetsActivity : ThemedActivity() {
                         } ?: error("Unable to open selected file")
                         if (tmpFile.length() == 0L) error("Imported asset file is empty")
                         validateImportedAssetFile(tmpFile)
-                        if (!tmpFile.renameTo(outFile)) {
-                            tmpFile.copyTo(outFile, overwrite = true)
-                            tmpFile.delete()
-                        }
+                        posixAtomicRename(tmpFile, outFile)
                     } finally {
                         if (tmpFile.exists()) tmpFile.delete()
                     }
 
-                    File(parent, outFile.nameWithoutExtension + ".version.txt").apply {
-                        if (isFile) delete()
-                        FileWriter(this).use { it.write("Custom") }
-                    }
+                    atomicReplaceFile(
+                        target = File(parent, outFile.nameWithoutExtension + ".version.txt"),
+                        bytes = "Custom".toByteArray(Charsets.UTF_8),
+                        ownerOnly = false,
+                    )
 
                     resetAssetCache(outFile.name)
                     adapter.reloadAssets()
@@ -188,6 +189,11 @@ class AssetsActivity : ThemedActivity() {
         UndoSnackbarManager.Interface<File> {
 
         val assets = ArrayList<File>()
+        private val pendingUndoDeletePaths = java.util.Collections.synchronizedSet(HashSet<String>())
+
+        fun markPendingUndoDelete(file: File) {
+            pendingUndoDeletePaths.add(file.absolutePath)
+        }
 
         init {
             reloadAssets()
@@ -199,8 +205,14 @@ class AssetsActivity : ThemedActivity() {
          */
         fun reloadAssets() {
             val filesDir = getExternalFilesDir(null) ?: filesDir
+            val pendingDeletes = synchronized(pendingUndoDeletePaths) { HashSet(pendingUndoDeletePaths) }
             val customFiles = filesDir.listFiles()
-                ?.filter { it.isFile && it.name.endsWith(".db") && it.name !in assetNames }
+                ?.filter {
+                    it.isFile &&
+                        it.name.endsWith(".db") &&
+                        it.name !in assetNames &&
+                        it.absolutePath !in pendingDeletes
+                }
                 .orEmpty()
             val refreshedAssets = ArrayList<File>(customFiles.size + 2).apply {
                 add(File(filesDir, "geoip.db"))
@@ -235,7 +247,9 @@ class AssetsActivity : ThemedActivity() {
         }
 
         override fun undo(actions: List<Pair<Int, File>>) {
+            pendingUndoDeletePaths.removeAll(actions.map { it.second.absolutePath })
             for ((index, item) in actions) {
+                if (assets.any { it.absolutePath == item.absolutePath }) continue
                 val safeIndex = index.coerceIn(0, assets.size)
                 assets.add(safeIndex, item)
                 notifyItemInserted(safeIndex)
@@ -244,10 +258,15 @@ class AssetsActivity : ThemedActivity() {
 
         override fun commit(actions: List<Pair<Int, File>>) {
             val filesToDelete = actions.map { it.second }
+            val pathsToDelete = filesToDelete.map { it.absolutePath }
             val job = runOnDefaultDispatcher {
-                filesToDelete.forEach { assetFile ->
-                    assetFile.deleteRecursively()
-                    File(assetFile.parentFile, "${assetFile.nameWithoutExtension}.version.txt").delete()
+                try {
+                    filesToDelete.forEach { assetFile ->
+                        assetFile.deleteRecursively()
+                        File(assetFile.parentFile, "${assetFile.nameWithoutExtension}.version.txt").delete()
+                    }
+                } finally {
+                    pendingUndoDeletePaths.removeAll(pathsToDelete)
                 }
             }
             pendingDeleteJobs.add(job)
@@ -402,7 +421,7 @@ class AssetsActivity : ThemedActivity() {
             parentDir.mkdirs()
             val cacheFile = File.createTempFile("${file.name}.", ".tmp", parentDir)
             try {
-                response.writeTo(cacheFile.canonicalPath)
+                response.writeToWithLimit(cacheFile.canonicalPath, MAX_ASSET_IMPORT_BYTES)
                 val minBytes = if (fileName.endsWith(".xz")) 64L else 1024L
                 if (cacheFile.length() < minBytes) {
                     error("Downloaded $fileName is unexpectedly small (${cacheFile.length()} bytes)")
@@ -415,25 +434,25 @@ class AssetsActivity : ThemedActivity() {
                         if (extractedFile.length() < 1024L) {
                             error("Extracted $fileName is unexpectedly small (${extractedFile.length()} bytes)")
                         }
-                        if (!extractedFile.renameTo(file)) {
-                            extractedFile.copyTo(file, overwrite = true)
-                            extractedFile.delete()
-                        }
+                        validateImportedAssetFile(extractedFile)
+                        posixAtomicRename(extractedFile, file)
                     } finally {
                         if (extractedFile.exists()) extractedFile.delete()
                     }
                 } else {
-                    if (!cacheFile.renameTo(file)) {
-                        cacheFile.copyTo(file, overwrite = true)
-                        cacheFile.delete()
-                    }
+                    validateImportedAssetFile(cacheFile)
+                    posixAtomicRename(cacheFile, file)
                 }
             } finally {
                 if (cacheFile.exists()) cacheFile.delete()
             }
 
             if (tagName.isNotEmpty()) {
-                versionFile.writeText(tagName)
+                atomicReplaceFile(
+                    target = versionFile,
+                    bytes = tagName.toByteArray(Charsets.UTF_8),
+                    ownerOnly = false,
+                )
             }
 
             resetAssetCache(fileName)

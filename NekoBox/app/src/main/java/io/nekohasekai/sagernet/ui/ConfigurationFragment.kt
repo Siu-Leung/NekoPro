@@ -132,13 +132,29 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipInputStream
 
-class ConfigurationFragment @JvmOverloads constructor(
-    val select: Boolean = false, val selectedItem: ProxyEntity? = null, val titleRes: Int = 0
-) : ToolbarFragment(R.layout.layout_group_list),
+class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
     PopupMenu.OnMenuItemClickListener,
     Toolbar.OnMenuItemClickListener,
     SearchView.OnQueryTextListener,
     OnPreferenceDataStoreChangeListener {
+
+    constructor(
+        select: Boolean,
+        selectedItem: ProxyEntity? = null,
+        titleRes: Int = 0,
+    ) : this() {
+        arguments = buildArguments(select, selectedItem, titleRes)
+    }
+
+    val select: Boolean
+        get() = arguments?.getBoolean(ARG_SELECT, false) ?: false
+
+    @Suppress("DEPRECATION")
+    val selectedItem: ProxyEntity?
+        get() = arguments?.getParcelable(ARG_SELECTED_ITEM)
+
+    val titleRes: Int
+        get() = arguments?.getInt(ARG_TITLE_RES, 0) ?: 0
 
     interface SelectCallback {
         fun returnProfile(profileId: Long)
@@ -147,6 +163,23 @@ class ConfigurationFragment @JvmOverloads constructor(
     lateinit var adapter: GroupPagerAdapter
     lateinit var tabLayout: TabLayout
     lateinit var groupPager: ViewPager2
+    internal val profileAccess = Mutex()
+    private val profileReloadCoordinator = CoalescingProfileReloadCoordinator()
+
+    internal suspend fun requestSelectedProfileReload(profileId: Long) {
+        profileReloadCoordinator.requestReload(profileId) { targetId ->
+            if (DataStore.serviceState.canStop) {
+                try {
+                    val latestTarget = DataStore.selectedProxy.takeIf { it > 0L } ?: targetId
+                    SagerNet.reloadService(io.nekohasekai.sagernet.bg.ReloadReason.SelectorOnly(latestTarget))
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Logs.w(e)
+                }
+            }
+        }
+    }
 
     /**
      * Tracks the currently running test (speed, TCPing, or URL test) so forced restarts
@@ -187,6 +220,9 @@ class ConfigurationFragment @JvmOverloads constructor(
     private var activeTestHandle: ActiveTestHandle? = null
 
     companion object {
+        private const val ARG_SELECT = "arg_select"
+        private const val ARG_SELECTED_ITEM = "arg_selected_item"
+        private const val ARG_TITLE_RES = "arg_title_res"
         private const val GROUP_IP_PROBE_CONCURRENCY = 3
         private const val DNS_PROBE_TIMEOUT_MS = 6_000
         private const val OWNER_PROBE_TIMEOUT_MS = 8_000
@@ -195,6 +231,26 @@ class ConfigurationFragment @JvmOverloads constructor(
         private const val MAX_AUTO_PROBE_FAILURE_CACHE_SIZE = 512
         private const val STATE_PENDING_EXPORT_PROFILE_ID = "state_pending_export_profile_id"
         private val autoProbeFailureAt = java.util.concurrent.ConcurrentHashMap<Long, Long>()
+
+        private fun buildArguments(
+            select: Boolean,
+            selectedItem: ProxyEntity?,
+            titleRes: Int,
+        ): Bundle = Bundle().apply {
+            putBoolean(ARG_SELECT, select)
+            if (selectedItem != null) {
+                putParcelable(ARG_SELECTED_ITEM, selectedItem)
+            }
+            putInt(ARG_TITLE_RES, titleRes)
+        }
+
+        fun newInstance(
+            select: Boolean = false,
+            selectedItem: ProxyEntity? = null,
+            titleRes: Int = 0,
+        ): ConfigurationFragment = ConfigurationFragment().apply {
+            arguments = buildArguments(select, selectedItem, titleRes)
+        }
     }
 
     private var ipInfoJob: Job? = null
@@ -309,7 +365,9 @@ class ConfigurationFragment @JvmOverloads constructor(
             toolbar.setOnMenuItemClickListener(this)
             updatePrivacyMaskMenuItem()
         } else {
-            toolbar.setTitle(titleRes)
+            if (titleRes != 0) {
+                toolbar.setTitle(titleRes)
+            }
             toolbar.setNavigationIcon(R.drawable.ic_navigation_close)
             toolbar.setNavigationOnClickListener {
                 requireActivity().finish()
@@ -509,6 +567,14 @@ class ConfigurationFragment @JvmOverloads constructor(
     }
 
     override fun onDestroyView() {
+        DataStore.profileCacheStore.unregisterChangeListener(this)
+        if (::groupPager.isInitialized && !select) {
+            groupPager.unregisterOnPageChangeCallback(updateSelectedCallback)
+        }
+        if (::adapter.isInitialized) {
+            GroupManager.removeListener(adapter)
+            ProfileManager.removeListener(adapter)
+        }
         runCatching { ipInfoDialog?.dismiss() }.onFailure { Logs.w(it) }
         ipInfoDialog = null
         // Dismiss active test dialog to prevent WindowLeaked when view detaches.
@@ -2755,6 +2821,8 @@ class ConfigurationFragment @JvmOverloads constructor(
     class GroupFragment : Fragment() {
 
         lateinit var proxyGroup: ProxyGroup
+        @Volatile
+        private var pendingGroupOrder: Int? = null
         var selected = false
 
         fun isGroupInitialized(): Boolean = ::proxyGroup.isInitialized
@@ -2851,7 +2919,7 @@ class ConfigurationFragment @JvmOverloads constructor(
             val byDelay = menu.findItem(R.id.action_order_by_delay)
             val byDownload = menu.findItem(R.id.action_order_by_download_speed)
             val byUpload = menu.findItem(R.id.action_order_by_upload_speed)
-            when (proxyGroup.order) {
+            when (pendingGroupOrder ?: proxyGroup.order) {
                 GroupOrder.ORIGIN -> {
                     origin?.isChecked = true
                 }
@@ -2882,10 +2950,28 @@ class ConfigurationFragment @JvmOverloads constructor(
             }
 
             fun updateTo(order: Int) {
-                if (proxyGroup.order == order) return
+                val currentOrder = pendingGroupOrder ?: proxyGroup.order
+                if (currentOrder == order) return
+                pendingGroupOrder = order
+                proxyGroup.order = order
+                val groupId = proxyGroup.id
                 runOnDefaultDispatcher {
-                    proxyGroup.order = order
-                    GroupManager.updateGroup(proxyGroup)
+                    dbWriteMutex.withLock {
+                        val targetOrder = pendingGroupOrder ?: return@withLock
+                        val freshGroup = SagerDatabase.groupDao.getById(groupId)?.apply {
+                            this.order = targetOrder
+                        } ?: proxyGroup.apply {
+                            this.order = targetOrder
+                        }
+                        proxyGroup = freshGroup
+                        try {
+                            GroupManager.updateGroup(freshGroup)
+                        } finally {
+                            if (pendingGroupOrder == targetOrder) {
+                                pendingGroupOrder = null
+                            }
+                        }
+                    }
                 }
             }
 
@@ -2970,7 +3056,7 @@ class ConfigurationFragment @JvmOverloads constructor(
                     ): Int {
                         val canDrag = isEnabled &&
                             ::proxyGroup.isInitialized &&
-                            proxyGroup.order == GroupOrder.ORIGIN &&
+                            (pendingGroupOrder ?: proxyGroup.order) == GroupOrder.ORIGIN &&
                             adapter?.isFilterActive != true
                         return if (canDrag) super.getDragDirs(recyclerView, viewHolder) else 0
                     }
@@ -2983,7 +3069,7 @@ class ConfigurationFragment @JvmOverloads constructor(
                         viewHolder: RecyclerView.ViewHolder, target: RecyclerView.ViewHolder,
                     ): Boolean {
                         if (!::proxyGroup.isInitialized ||
-                            proxyGroup.order != GroupOrder.ORIGIN ||
+                            (pendingGroupOrder ?: proxyGroup.order) != GroupOrder.ORIGIN ||
                             adapter?.isFilterActive == true
                         ) {
                             return false
@@ -3161,7 +3247,7 @@ class ConfigurationFragment @JvmOverloads constructor(
             }
 
             fun move(from: Int, to: Int) {
-                if (isFilterActive || !::proxyGroup.isInitialized || proxyGroup.order != GroupOrder.ORIGIN) {
+                if (isFilterActive || !::proxyGroup.isInitialized || (pendingGroupOrder ?: proxyGroup.order) != GroupOrder.ORIGIN) {
                     return
                 }
                 val moved = synchronized(updatedOrders) {
@@ -3181,14 +3267,22 @@ class ConfigurationFragment @JvmOverloads constructor(
                 }
             }
 
+            private val pendingUndoDeleteIds = java.util.Collections.synchronizedSet(HashSet<Long>())
+
+            fun markPendingUndoDelete(profileId: Long) {
+                pendingUndoDeleteIds.add(profileId)
+            }
+
             fun commitMove() = runOnDefaultDispatcher {
-                val toSave = synchronized(updatedOrders) {
-                    if (updatedOrders.isEmpty()) return@runOnDefaultDispatcher
-                    LinkedHashMap(updatedOrders).also { updatedOrders.clear() }
-                }
-                SagerDatabase.instance.runInTransaction {
-                    toSave.forEach { (proxyId, order) ->
-                        SagerDatabase.proxyDao.updateUserOrder(proxyId, order)
+                dbWriteMutex.withLock {
+                    val toSave = synchronized(updatedOrders) {
+                        if (updatedOrders.isEmpty()) return@withLock
+                        LinkedHashMap(updatedOrders).also { updatedOrders.clear() }
+                    }
+                    SagerDatabase.instance.runInTransaction {
+                        toSave.forEach { (proxyId, order) ->
+                            SagerDatabase.proxyDao.updateUserOrder(proxyId, order)
+                        }
                     }
                 }
             }
@@ -3200,8 +3294,11 @@ class ConfigurationFragment @JvmOverloads constructor(
             }
 
             override fun undo(actions: List<Pair<Int, ProxyEntity>>) {
+                val restoredIds = actions.map { it.second.id }
+                pendingUndoDeleteIds.removeAll(restoredIds)
                 for ((index, item) in actions) {
                     configurationListView.post {
+                        if (item.id in configurationIdList) return@post
                         configurationList[item.id] = item
                         val safeIndex = index.coerceIn(0, configurationIdList.size)
                         configurationIdList.add(safeIndex, item.id)
@@ -3212,9 +3309,14 @@ class ConfigurationFragment @JvmOverloads constructor(
 
             override fun commit(actions: List<Pair<Int, ProxyEntity>>) {
                 val profiles = actions.map { it.second }
+                val deletedIds = profiles.map { it.id }
                 runOnDefaultDispatcher {
-                    profiles.groupBy { it.groupId }.forEach { (gid, groupProfiles) ->
-                        ProfileManager.deleteProfiles(gid, groupProfiles.map { it.id })
+                    try {
+                        profiles.groupBy { it.groupId }.forEach { (gid, groupProfiles) ->
+                            ProfileManager.deleteProfiles(gid, groupProfiles.map { it.id })
+                        }
+                    } finally {
+                        pendingUndoDeleteIds.removeAll(deletedIds)
                     }
                 }
             }
@@ -3309,7 +3411,9 @@ class ConfigurationFragment @JvmOverloads constructor(
             }
 
             fun reloadProfiles() {
+                val pendingDeletes = synchronized(pendingUndoDeleteIds) { HashSet(pendingUndoDeleteIds) }
                 var newProfiles = SagerDatabase.proxyDao.getByGroup(proxyGroup.id)
+                    .filterNot { it.id in pendingDeletes }
                 when (proxyGroup.order) {
                     GroupOrder.BY_NAME -> {
                         newProfiles = newProfiles.sortedBy { it.displayName() }
@@ -3359,8 +3463,7 @@ class ConfigurationFragment @JvmOverloads constructor(
 
         }
 
-        val profileAccess = Mutex()
-        val reloadAccess = Mutex()
+        private val dbWriteMutex = Mutex()
 
         inner class ConfigurationHolder(val view: View) : RecyclerView.ViewHolder(view),
             PopupMenu.OnMenuItemClickListener {
@@ -3418,7 +3521,7 @@ class ConfigurationFragment @JvmOverloads constructor(
                         runOnDefaultDispatcher {
                             var update: Boolean
                             var deselectedIds: List<Long>
-                            profileAccess.withLock {
+                            pf.profileAccess.withLock {
                                 val previousInStore = DataStore.selectedProxy
                                 val refreshIds = UiSelectedProfileTracker.onProfileSelected(
                                     proxyEntity.id,
@@ -3441,9 +3544,8 @@ class ConfigurationFragment @JvmOverloads constructor(
                                 deselectedIds.forEach { oldId ->
                                     ProfileManager.postUpdate(oldId, true)
                                 }
-                                if (DataStore.serviceState.canStop && reloadAccess.tryLock()) {
-                                    SagerNet.reloadService(io.nekohasekai.sagernet.bg.ReloadReason.SelectorOnly(proxyEntity.id))
-                                    reloadAccess.unlock()
+                                if (DataStore.serviceState.canStop) {
+                                    pf.requestSelectedProfileReload(proxyEntity.id)
                                 }
                             } else if (SagerNet.isTv) {
                                 if (DataStore.serviceState.started) {
@@ -3581,6 +3683,7 @@ class ConfigurationFragment @JvmOverloads constructor(
                     adapter?.let { listAdapter ->
                         val index = listAdapter.configurationIdList.indexOf(proxyEntity.id)
                         if (index >= 0) {
+                            listAdapter.markPendingUndoDelete(proxyEntity.id)
                             listAdapter.remove(index)
                             undoManager.remove(index to proxyEntity)
                         }
@@ -3916,4 +4019,48 @@ internal fun recordBoundedProbeFailure(
         .take(excess)
         .map { it.key }
         .forEach(cache::remove)
+}
+
+internal class CoalescingProfileReloadCoordinator {
+    private val stateLock = Any()
+    private var pendingProfileId: Long? = null
+    private var inFlight = false
+
+    suspend fun requestReload(
+        profileId: Long,
+        reloadAction: suspend (Long) -> Unit,
+    ) {
+        val shouldStart = synchronized(stateLock) {
+            pendingProfileId = profileId
+            if (inFlight) {
+                false
+            } else {
+                inFlight = true
+                true
+            }
+        }
+        if (!shouldStart) return
+
+        try {
+            while (true) {
+                val nextId = synchronized(stateLock) {
+                    val candidate = pendingProfileId
+                    if (candidate == null) {
+                        inFlight = false
+                        null
+                    } else {
+                        pendingProfileId = null
+                        candidate
+                    }
+                } ?: return
+                reloadAction(nextId)
+            }
+        } finally {
+            synchronized(stateLock) {
+                if (inFlight) {
+                    inFlight = false
+                }
+            }
+        }
+    }
 }

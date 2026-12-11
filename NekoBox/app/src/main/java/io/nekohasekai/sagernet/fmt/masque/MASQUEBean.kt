@@ -19,6 +19,7 @@ class MASQUEBean : AbstractBean() {
     @JvmField var allowInsecure: Boolean? = null
     @JvmField var remoteDnsResolve: Boolean? = null
     @JvmField var udp: Boolean? = null
+    @JvmField var dns: String? = null
 
     override fun network(): String =
         if (udp == false || network.equals("h3-l4proxy", ignoreCase = true)) "tcp" else "tcp,udp"
@@ -39,10 +40,11 @@ class MASQUEBean : AbstractBean() {
         if (allowInsecure == null) allowInsecure = false
         if (remoteDnsResolve == null) remoteDnsResolve = false
         if (udp == null) udp = true
+        if (dns == null) dns = ""
     }
 
     override fun serialize(output: ByteBufferOutput) {
-        output.writeInt(2)
+        output.writeInt(3)
         super.serialize(output)
         output.writeString(privateKey)
         output.writeString(publicKey)
@@ -56,6 +58,7 @@ class MASQUEBean : AbstractBean() {
         output.writeBoolean(allowInsecure == true)
         output.writeBoolean(remoteDnsResolve == true)
         output.writeBoolean(udp != false)
+        output.writeString(dns)
     }
 
     override fun deserialize(input: ByteBufferInput) {
@@ -75,6 +78,9 @@ class MASQUEBean : AbstractBean() {
             remoteDnsResolve = input.readBoolean()
         }
         udp = if (version >= 2) input.readBoolean() else true
+        if (version >= 3) {
+            dns = input.readString()
+        }
     }
 
     override fun clone(): MASQUEBean =

@@ -577,6 +577,7 @@ class GroupSettingsActivity(
                         entity.init()
                     }
                     DataStore.profileCacheStore.putString(CACHE_SESSION_TOKEN_KEY, editorSessionToken)
+                    DataStore.dirty = false
                 } finally {
                     initDone.complete(Unit)
                 }
@@ -589,7 +590,6 @@ class GroupSettingsActivity(
                         .replace(R.id.settings, MyPreferenceFragmentCompat())
                         .commit()
 
-                    DataStore.dirty = false
                     DataStore.profileCacheStore.registerChangeListener(this@GroupSettingsActivity)
                 }
             }

@@ -16,12 +16,14 @@ class SwitchActivity : ThemedActivity(R.layout.layout_empty),
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        supportFragmentManager.beginTransaction()
-            .replace(
-                R.id.fragment_holder,
-                ConfigurationFragment(true, null, R.string.action_switch)
-            )
-            .commitAllowingStateLoss()
+        if (savedInstanceState == null) {
+            supportFragmentManager.beginTransaction()
+                .replace(
+                    R.id.fragment_holder,
+                    ConfigurationFragment.newInstance(true, null, R.string.action_switch)
+                )
+                .commitAllowingStateLoss()
+        }
     }
 
     override fun returnProfile(profileId: Long) {

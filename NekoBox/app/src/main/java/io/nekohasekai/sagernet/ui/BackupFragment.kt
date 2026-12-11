@@ -12,6 +12,8 @@ import androidx.appcompat.app.AlertDialog
 import androidx.core.content.FileProvider
 import androidx.core.view.isVisible
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.gson.stream.JsonReader
+import com.google.gson.stream.JsonToken
 import com.jakewharton.processphoenix.ProcessPhoenix
 import io.nekohasekai.sagernet.BuildConfig
 import io.nekohasekai.sagernet.R
@@ -24,11 +26,16 @@ import io.nekohasekai.sagernet.databinding.LayoutBackupBinding
 import io.nekohasekai.sagernet.databinding.LayoutImportBinding
 import io.nekohasekai.sagernet.databinding.LayoutProgressBinding
 import io.nekohasekai.sagernet.ktx.*
+import io.nekohasekai.sagernet.utils.atomicReplaceFile
 import kotlinx.coroutines.delay
 import moe.matsuri.nb4a.utils.Util
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedReader
 import java.io.File
+import java.io.FilterInputStream
+import java.io.InputStream
+import java.io.InputStreamReader
 import java.text.SimpleDateFormat
 import java.util.*
 
@@ -47,15 +54,11 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
 
     private fun stagePendingExport(payload: String) {
         content = payload
-        val file = pendingExportFile()
-        if (!file.exists()) {
-            runCatching { file.createNewFile() }
-        }
-        file.setReadable(false, false)
-        file.setWritable(false, false)
-        file.setReadable(true, true)
-        file.setWritable(true, true)
-        file.writeText(payload, Charsets.UTF_8)
+        atomicReplaceFile(
+            target = pendingExportFile(),
+            bytes = payload.toByteArray(Charsets.UTF_8),
+            ownerOnly = true,
+        )
     }
 
     private val exportSettings =
@@ -141,7 +144,7 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
             val backupRules = binding.backupRules.isChecked
             val backupSettings = binding.backupSettings.isChecked
             runOnDefaultDispatcher {
-                content = doBackup(backupConfigurations, backupRules, backupSettings)
+                val sharePayload = doBackup(backupConfigurations, backupRules, backupSettings)
                 val shareDir = File(app.cacheDir, "share_backup").apply { mkdirs() }
                 shareDir.listFiles()?.forEach { it.delete() }
                 // Clean any legacy backup files left in root cacheDir from earlier versions.
@@ -149,7 +152,11 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
                     f.isFile && f.name.startsWith("nekobox_backup_") && f.name.endsWith(".json")
                 }?.forEach { it.delete() }
                 val cacheFile = File(shareDir, backupFileName())
-                cacheFile.writeText(content)
+                atomicReplaceFile(
+                    target = cacheFile,
+                    bytes = sharePayload.toByteArray(Charsets.UTF_8),
+                    ownerOnly = true,
+                )
                 onMainDispatcher {
                     if (!isAdded) {
                         runCatching { cacheFile.delete() }
@@ -217,7 +224,7 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
                 })
             }
         }
-        return out.toStringPretty()
+        return out.toString()
     }
 
     val importFile = registerForActivityResult(ActivityResultContracts.GetContent()) { file ->
@@ -250,17 +257,26 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
             if (isAdded) snackbar(getString(R.string.invalid_backup_file)).show()
         }
 
-        val content = try {
-            val rawText = (resolver.openInputStream(file) ?: return).use { input ->
-                readBoundedBackupText(input, MAX_BACKUP_IMPORT_BYTES)
+        val parsed = try {
+            (resolver.openInputStream(file) ?: return).use { input ->
+                parseBackupJsonStreaming(input)
             }
-            JSONObject(rawText)
+        } catch (e: IllegalArgumentException) {
+            Logs.w(e)
+            onMainDispatcher {
+                if (isAdded) {
+                    val message = e.message?.takeIf { it.isNotBlank() }
+                        ?: getString(R.string.invalid_backup_file)
+                    snackbar(message).show()
+                }
+            }
+            return
         } catch (e: Exception) {
             Logs.w(e)
             invalid()
             return
         }
-        val version = content.optInt("version", 0)
+        val version = parsed.version
         if (version < 1 || version > 1) {
             invalid()
             return
@@ -270,13 +286,13 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
             val ctx = context ?: return@onMainDispatcher
             if (!isAdded) return@onMainDispatcher
             val import = LayoutImportBinding.inflate(layoutInflater)
-            if (!content.has("profiles")) {
+            if (parsed.profiles == null) {
                 import.backupConfigurations.isVisible = false
             }
-            if (!content.has("rules")) {
+            if (parsed.rules == null) {
                 import.backupRules.isVisible = false
             }
-            if (!content.has("settings")) {
+            if (parsed.settings == null) {
                 import.backupSettings.isVisible = false
             }
             val appCtx = ctx.applicationContext
@@ -298,7 +314,7 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
                     runOnDefaultDispatcher {
                         runCatching {
                             finishImport(
-                                content,
+                                parsed,
                                 importProfiles,
                                 importRules,
                                 importSettings,
@@ -321,13 +337,13 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
         }
     }
 
-    private inline fun <T> decodeParcelArray(
-        array: JSONArray,
+    private inline fun <T> decodeParcelEntries(
+        entries: List<String>,
         creator: (Parcel) -> T
     ): List<T> {
-        val result = ArrayList<T>(array.length())
-        for (i in 0 until array.length()) {
-            val encodedEntry = array.optString(i, "")
+        val result = ArrayList<T>(entries.size)
+        for (i in entries.indices) {
+            val encodedEntry = entries[i]
             require(encodedEntry.isNotEmpty()) { "Backup contains empty entry at index $i" }
             val data = Util.b64Decode(encodedEntry)
             val parcel = Parcel.obtain()
@@ -377,44 +393,46 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
     }
 
     /**
-     * Imports selected sections from a parsed backup JSON object into Room databases atomically.
+     * Imports selected sections from a streamed backup payload into Room databases atomically.
      *
      * All selected sections are strictly decoded and validated in memory before any table is
      * cleared so a corrupt, truncated, or future-version backup never wipes existing user data.
      *
-     * @param content Parsed backup JSON payload (`version == 1`).
+     * @param parsed Streamed backup payload (`version == 1`).
      * @param profile Whether to restore profiles and groups.
      * @param rule Whether to restore routing rules.
      * @param setting Whether to restore app settings.
      * @throws IllegalArgumentException When any entry fails strict validation.
      * @throws com.esotericsoftware.kryo.KryoException When any Kryo payload is corrupted.
      */
-    suspend fun finishImport(
-        content: JSONObject, profile: Boolean, rule: Boolean, setting: Boolean
+    internal suspend fun finishImport(
+        parsed: ParsedBackupJson, profile: Boolean, rule: Boolean, setting: Boolean
     ) {
-        val formatVersion = content.optInt("version", 0)
+        val formatVersion = parsed.version
         require(formatVersion == 1) { "Unsupported backup format version: $formatVersion" }
 
         // Parse and strictly validate all selected sections before mutating any database so a
         // malformed entry never leaves existing user data wiped or in a startup crash loop.
         var profiles: List<ProxyEntity>? = null
         var groups: List<ProxyGroup>? = null
-        if (profile && content.has("profiles")) {
-            require(content.has("groups")) { "Backup with profiles is missing required groups section" }
-            profiles = decodeParcelArray(content.getJSONArray("profiles")) { parcel ->
+        if (profile && parsed.profiles != null) {
+            val rawGroups = requireNotNull(parsed.groups) {
+                "Backup with profiles is missing required groups section"
+            }
+            profiles = decodeParcelEntries(parsed.profiles) { parcel ->
                 decodeProxyEntityStrict(parcel)
             }
-            groups = decodeParcelArray(content.getJSONArray("groups")) { parcel ->
+            groups = decodeParcelEntries(rawGroups) { parcel ->
                 decodeProxyGroupStrict(parcel)
             }
         }
-        val rules = if (rule && content.has("rules")) {
-            decodeParcelArray(content.getJSONArray("rules")) { parcel ->
+        val rules = if (rule && parsed.rules != null) {
+            decodeParcelEntries(parsed.rules) { parcel ->
                 ParcelizeBridge.createRule(parcel)
             }
         } else null
-        val settings = if (setting && content.has("settings")) {
-            decodeParcelArray(content.getJSONArray("settings")) { parcel ->
+        val settings = if (setting && parsed.settings != null) {
+            decodeParcelEntries(parsed.settings) { parcel ->
                 KeyValuePair.CREATOR.createFromParcel(parcel)
             }
         } else null
@@ -456,27 +474,116 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
     }
 
     companion object {
-        internal const val MAX_BACKUP_IMPORT_BYTES = 32 * 1024 * 1024
+        internal const val MAX_BACKUP_ENTRY_BYTES = 4 * 1024 * 1024
+        internal const val MAX_BACKUP_IMPORT_TOTAL_BYTES = 256L * 1024L * 1024L
     }
 
 }
 
-internal fun readBoundedBackupText(
-    input: java.io.InputStream,
-    maxBytes: Int = BackupFragment.MAX_BACKUP_IMPORT_BYTES,
-): String {
-    val out = java.io.ByteArrayOutputStream()
-    val buffer = ByteArray(16 * 1024)
-    var total = 0
-    while (true) {
-        val n = input.read(buffer)
-        if (n < 0) break
-        if (n == 0) continue
-        total += n
-        if (total > maxBytes) {
-            throw IllegalArgumentException("Backup file exceeds maximum allowed size (${maxBytes / (1024 * 1024)} MiB)")
+internal data class ParsedBackupJson(
+    val version: Int,
+    val profiles: List<String>?,
+    val groups: List<String>?,
+    val rules: List<String>?,
+    val settings: List<String>?,
+)
+
+private class BoundedBackupInputStream(
+    input: InputStream,
+    private val maxTotalBytes: Long,
+) : FilterInputStream(input) {
+    private var totalRead = 0L
+
+    private fun recordRead(bytesRead: Int) {
+        if (bytesRead <= 0) return
+        totalRead += bytesRead.toLong()
+        if (totalRead > maxTotalBytes) {
+            val limitMiB = (maxTotalBytes / (1024L * 1024L)).coerceAtLeast(1L)
+            throw IllegalArgumentException("Backup file exceeds maximum allowed size ($limitMiB MiB)")
         }
-        out.write(buffer, 0, n)
     }
-    return out.toString(Charsets.UTF_8.name())
+
+    override fun read(): Int {
+        val value = super.read()
+        if (value >= 0) recordRead(1)
+        return value
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        val count = super.read(b, off, len)
+        recordRead(count)
+        return count
+    }
+}
+
+private fun readBoundedBackupStringArray(
+    reader: JsonReader,
+    sectionName: String,
+    maxEntryBytes: Int,
+): List<String> {
+    if (reader.peek() != JsonToken.BEGIN_ARRAY) {
+        throw IllegalArgumentException("Backup section '$sectionName' must be a JSON array")
+    }
+    reader.beginArray()
+    val entries = ArrayList<String>()
+    while (reader.hasNext()) {
+        if (reader.peek() != JsonToken.STRING) {
+            throw IllegalArgumentException("Backup section '$sectionName' contains an invalid non-string entry")
+        }
+        val entry = reader.nextString()
+        val exceedsLimit = entry.length > maxEntryBytes ||
+            (entry.length * 4L > maxEntryBytes.toLong() && entry.toByteArray(Charsets.UTF_8).size > maxEntryBytes)
+        if (exceedsLimit) {
+            val limitMiB = (maxEntryBytes / (1024 * 1024)).coerceAtLeast(1)
+            throw IllegalArgumentException("Backup entry in '$sectionName' exceeds maximum allowed size ($limitMiB MiB)")
+        }
+        entries.add(entry)
+    }
+    reader.endArray()
+    return entries
+}
+
+internal fun parseBackupJsonStreaming(
+    input: InputStream,
+    maxEntryBytes: Int = BackupFragment.MAX_BACKUP_ENTRY_BYTES,
+    maxTotalBytes: Long = BackupFragment.MAX_BACKUP_IMPORT_TOTAL_BYTES,
+): ParsedBackupJson {
+    val bounded = BoundedBackupInputStream(input, maxTotalBytes)
+    val reader = JsonReader(BufferedReader(InputStreamReader(bounded, Charsets.UTF_8), 16 * 1024))
+    var version = 0
+    var profiles: List<String>? = null
+    var groups: List<String>? = null
+    var rules: List<String>? = null
+    var settings: List<String>? = null
+
+    if (reader.peek() != JsonToken.BEGIN_OBJECT) {
+        throw IllegalArgumentException("Invalid backup file: expected top-level JSON object")
+    }
+    reader.beginObject()
+    while (reader.hasNext()) {
+        when (reader.nextName()) {
+            "version" -> {
+                if (reader.peek() != JsonToken.NUMBER) {
+                    throw IllegalArgumentException("Invalid backup file: version must be an integer")
+                }
+                version = reader.nextInt()
+            }
+            "profiles" -> profiles = readBoundedBackupStringArray(reader, "profiles", maxEntryBytes)
+            "groups" -> groups = readBoundedBackupStringArray(reader, "groups", maxEntryBytes)
+            "rules" -> rules = readBoundedBackupStringArray(reader, "rules", maxEntryBytes)
+            "settings" -> settings = readBoundedBackupStringArray(reader, "settings", maxEntryBytes)
+            else -> reader.skipValue()
+        }
+    }
+    reader.endObject()
+    if (reader.peek() != JsonToken.END_DOCUMENT) {
+        throw IllegalArgumentException("Invalid backup file: unexpected trailing JSON tokens")
+    }
+    return ParsedBackupJson(
+        version = version,
+        profiles = profiles,
+        groups = groups,
+        rules = rules,
+        settings = settings,
+    )
 }

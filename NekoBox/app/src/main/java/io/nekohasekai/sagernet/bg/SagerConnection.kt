@@ -16,10 +16,24 @@ import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.ktx.Logs
 import io.nekohasekai.sagernet.ktx.runOnMainDispatcher
 
-class SagerConnection(
+class SagerConnection internal constructor(
     private var connectionId: Int,
-    private var listenForDeath: Boolean = false
+    private var listenForDeath: Boolean,
+    private val serviceResolver: (IBinder) -> ISagerNetService?,
+    private val callbackFactory: (SagerConnection) -> ISagerNetServiceCallback,
+    private val mainDispatcher: (() -> Unit) -> Unit,
 ) : ServiceConnection, IBinder.DeathRecipient {
+
+    constructor(
+        connectionId: Int,
+        listenForDeath: Boolean = false,
+    ) : this(
+        connectionId = connectionId,
+        listenForDeath = listenForDeath,
+        serviceResolver = { ISagerNetService.Stub.asInterface(it) },
+        callbackFactory = { conn -> conn.createDefaultServiceCallback() },
+        mainDispatcher = { block -> runOnMainDispatcher { block() } },
+    )
 
     companion object {
         val serviceClass
@@ -35,6 +49,7 @@ class SagerConnection(
         const val CONNECTION_ID_MAIN_ACTIVITY_BACKGROUND = 3
         const val CONNECTION_ID_RESTART_BG = 4
 
+        @Volatile
         var restartingApp = false
     }
 
@@ -58,54 +73,76 @@ class SagerConnection(
         fun onBinderDied() {}
     }
 
+    @Volatile
     private var connectionActive = false
+    @Volatile
     private var callbackRegistered = false
+    @Volatile
     private var callback: Callback? = null
-    private val serviceCallback = object : ISagerNetServiceCallback.Stub() {
 
-        override fun stateChanged(state: Int, profileName: String?, msg: String?) {
-            if (state < 0) return // skip private
-            val s = BaseService.State.values().getOrNull(state) ?: return
-            DataStore.serviceState = s
-            val callback = callback ?: return
-            runOnMainDispatcher {
-                callback.stateChanged(s, profileName, msg)
+    private fun createDefaultServiceCallback(): ISagerNetServiceCallback =
+        object : ISagerNetServiceCallback.Stub() {
+
+            override fun stateChanged(state: Int, profileName: String?, msg: String?) {
+                if (state < 0) return // skip private
+                val s = BaseService.State.values().getOrNull(state) ?: return
+                DataStore.serviceState = s
+                val callback = callback ?: return
+                mainDispatcher {
+                    callback.stateChanged(s, profileName, msg)
+                }
             }
+
+            override fun cbSpeedUpdate(stats: SpeedDisplayData) {
+                val callback = callback ?: return
+                mainDispatcher {
+                    callback.cbSpeedUpdate(stats)
+                }
+            }
+
+            override fun cbTrafficUpdate(stats: TrafficData) {
+                val callback = callback ?: return
+                mainDispatcher {
+                    callback.cbTrafficUpdate(stats)
+                }
+            }
+
+            override fun cbSelectorUpdate(id: Long) {
+                val callback = callback ?: return
+                mainDispatcher {
+                    callback.cbSelectorUpdate(id)
+                }
+            }
+
+            override fun missingPlugin(profileName: String, pluginName: String) {
+                val callback = callback ?: return
+                mainDispatcher {
+                    callback.missingPlugin(profileName, pluginName)
+                }
+            }
+
         }
 
-        override fun cbSpeedUpdate(stats: SpeedDisplayData) {
-            val callback = callback ?: return
-            runOnMainDispatcher {
-                callback.cbSpeedUpdate(stats)
-            }
-        }
+    private val serviceCallback: ISagerNetServiceCallback by lazy { callbackFactory(this) }
 
-        override fun cbTrafficUpdate(stats: TrafficData) {
-            val callback = callback ?: return
-            runOnMainDispatcher {
-                callback.cbTrafficUpdate(stats)
-            }
-        }
-
-        override fun cbSelectorUpdate(id: Long) {
-            val callback = callback ?: return
-            runOnMainDispatcher {
-                callback.cbSelectorUpdate(id)
-            }
-        }
-
-        override fun missingPlugin(profileName: String, pluginName: String) {
-            val callback = callback ?: return
-            runOnMainDispatcher {
-                callback.missingPlugin(profileName, pluginName)
-            }
-        }
-
-    }
-
+    @Volatile
     private var binder: IBinder? = null
 
+    @Volatile
+    private var deathRecipient: IBinder.DeathRecipient? = null
+
+    @Volatile
     var service: ISagerNetService? = null
+
+    internal fun attachCallbackForTest(callback: Callback?) {
+        this.callback = callback
+    }
+
+    private fun unlinkDeathRecipient(targetBinder: IBinder?, recipient: IBinder.DeathRecipient?) {
+        if (targetBinder != null && recipient != null) {
+            runCatching { targetBinder.unlinkToDeath(recipient, 0) }
+        }
+    }
 
     fun updateConnectionId(id: Int) {
         connectionId = id
@@ -119,19 +156,46 @@ class SagerConnection(
     }
 
     override fun onServiceConnected(name: ComponentName?, binder: IBinder) {
+        val service = serviceResolver(binder) ?: return
+        onServiceConnectedInternal(binder, service) { it is RemoteException }
+    }
+
+    internal fun onServiceConnectedInternal(
+        binder: IBinder,
+        service: ISagerNetService,
+        isRemoteError: (Throwable) -> Boolean = { it is RemoteException },
+    ) {
+        // Unlink any stale death recipient from a prior bind before rebinding.
+        unlinkDeathRecipient(this.binder, this.deathRecipient)
+        this.deathRecipient = null
+
         this.binder = binder
-        val service = ISagerNetService.Stub.asInterface(binder) ?: return
         this.service = service
+        var linkedRecipient: IBinder.DeathRecipient? = null
         try {
-            if (listenForDeath) binder.linkToDeath(this, 0)
+            if (listenForDeath) {
+                val recipient = IBinder.DeathRecipient { onBinderDied(binder) }
+                binder.linkToDeath(recipient, 0)
+                linkedRecipient = recipient
+                this.deathRecipient = recipient
+            }
             check(!callbackRegistered)
             service.registerCallback(serviceCallback, connectionId)
             callbackRegistered = true
-        } catch (e: RemoteException) {
-            Logs.w(e)
+        } catch (t: Throwable) {
+            if (!isRemoteError(t)) throw t
+            unlinkDeathRecipient(binder, linkedRecipient)
+            this.deathRecipient = null
             this.service = null
             this.binder = null
             callbackRegistered = false
+            if (connectionId == CONNECTION_ID_RESTART_BG) {
+                // BaseService.Binder.registerCallback synchronously exits :bg for CONNECTION_ID_RESTART_BG,
+                // intentionally triggering DeadObjectException. Still notify RestartCallback to rebirth the app.
+                callback?.onServiceConnected(service)
+                return
+            }
+            Logs.w(t)
             return
         }
         callback?.onServiceConnected(service)
@@ -139,16 +203,27 @@ class SagerConnection(
 
     override fun onServiceDisconnected(name: ComponentName?) {
         unregisterCallback()
+        unlinkDeathRecipient(binder, deathRecipient)
+        deathRecipient = null
         callback?.onServiceDisconnected()
         service = null
         binder = null
     }
 
     override fun binderDied() {
+        val currentBinder = binder ?: return
+        onBinderDied(currentBinder)
+    }
+
+    internal fun onBinderDied(deadBinder: IBinder) {
+        if (this.binder !== deadBinder) return
+        unlinkDeathRecipient(deadBinder, deathRecipient)
+        deathRecipient = null
+        this.binder = null
         service = null
         callbackRegistered = false
         if (!restartingApp) {
-            callback?.also { runOnMainDispatcher { it.onBinderDied() } }
+            callback?.also { mainDispatcher { it.onBinderDied() } }
         }
     }
 
@@ -177,10 +252,8 @@ class SagerConnection(
         } catch (_: IllegalArgumentException) {
         }   // ignore
         connectionActive = false
-        if (listenForDeath) try {
-            binder?.unlinkToDeath(this, 0)
-        } catch (_: NoSuchElementException) {
-        }
+        unlinkDeathRecipient(binder, deathRecipient)
+        deathRecipient = null
         binder = null
         service = null
         callback = null

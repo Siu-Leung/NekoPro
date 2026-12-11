@@ -6,6 +6,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Serializes per-group subscription commits across network refreshes, local YAML edits,
@@ -68,75 +69,84 @@ internal class SubscriptionCommitCoordinator {
         commitRoomAndDisk: suspend (commitDisk: () -> Unit) -> R,
     ): R? {
         suspend fun executeUnlocked(): R? {
-            val crossProcessLock = if (groupId > 0L) {
-                withContext(Dispatchers.IO) { store.acquireCrossProcessLock(groupId) }
-            } else {
-                null
-            }
-            var staged: SubscriptionConfigFileStore.StagedSnapshot? = null
-            try {
-                if (!allowOverwriteLocalEdit &&
-                    (preDownloadToken?.isLocalEdit == true || (groupId > 0L && store.isLocalEdit(groupId)))
-                ) {
-                    return null
-                }
-                if (groupId > 0L && preDownloadToken != null && !store.matchesToken(groupId, preDownloadToken)) {
-                    return null
-                }
-                val backup = if (groupId > 0L) {
-                    withContext(Dispatchers.IO) { store.captureBackup(groupId) }
-                } else {
-                    null
-                }
-                if (groupId > 0L && preDownloadToken != null && !rawContent.isNullOrEmpty() && store.canPreStage()) {
-                    staged = withContext(Dispatchers.IO) {
-                        store.preStageSnapshot(
-                            groupId = groupId,
-                            content = rawContent,
-                            userAgent = userAgent,
-                            expectedToken = preDownloadToken,
-                        )
+            val lockOwner = Any()
+            return withContext(SubscriptionConfigFileStore.commitLockContext(lockOwner)) {
+                val crossProcessLockRef = AtomicReference<SubscriptionConfigFileStore.HeldCrossProcessLock?>(null)
+                val stagedRef = AtomicReference<SubscriptionConfigFileStore.StagedSnapshot?>(null)
+                try {
+                    if (groupId > 0L) {
+                        withContext(Dispatchers.IO) {
+                            crossProcessLockRef.set(store.acquireCrossProcessLock(groupId, lockOwner))
+                        }
                     }
-                }
-                var diskTouchStarted = false
-                return try {
-                    commitRoomAndDisk {
-                        if (groupId > 0L && preDownloadToken != null) {
-                            if (!rawContent.isNullOrEmpty()) {
-                                diskTouchStarted = true
-                                val saved = if (staged != null) {
-                                    store.commitStagedSnapshot(staged!!)
-                                } else {
-                                    store.saveIfUnchanged(
-                                        groupId = groupId,
-                                        expectedToken = preDownloadToken,
-                                        content = rawContent,
-                                        userAgent = userAgent,
-                                    )
-                                }
-                                if (!saved) {
-                                    diskTouchStarted = false
-                                    error("Concurrent subscription config modification detected for group $groupId")
-                                }
-                            } else {
-                                check(store.matchesToken(groupId, preDownloadToken)) {
-                                    "Concurrent subscription config modification detected for group $groupId"
+                    if (!allowOverwriteLocalEdit &&
+                        (preDownloadToken?.isLocalEdit == true || (groupId > 0L && store.isLocalEdit(groupId)))
+                    ) {
+                        return@withContext null
+                    }
+                    if (groupId > 0L && preDownloadToken != null && !store.matchesToken(groupId, preDownloadToken)) {
+                        return@withContext null
+                    }
+                    val backup = if (groupId > 0L) {
+                        withContext(Dispatchers.IO) { store.captureBackup(groupId) }
+                    } else {
+                        null
+                    }
+                    if (groupId > 0L && preDownloadToken != null && !rawContent.isNullOrEmpty() && store.canPreStage()) {
+                        withContext(Dispatchers.IO) {
+                            stagedRef.set(
+                                store.preStageSnapshot(
+                                    groupId = groupId,
+                                    content = rawContent,
+                                    userAgent = userAgent,
+                                    expectedToken = preDownloadToken,
+                                )
+                            )
+                        }
+                    }
+                    var diskTouchStarted = false
+                    return@withContext try {
+                        commitRoomAndDisk {
+                            SubscriptionConfigFileStore.withActiveLockOwner(lockOwner) {
+                                if (groupId > 0L && preDownloadToken != null) {
+                                    if (!rawContent.isNullOrEmpty()) {
+                                        diskTouchStarted = true
+                                        val stagedSnapshot = stagedRef.get()
+                                        val saved = if (stagedSnapshot != null) {
+                                            store.commitStagedSnapshot(stagedSnapshot)
+                                        } else {
+                                            store.saveIfUnchanged(
+                                                groupId = groupId,
+                                                expectedToken = preDownloadToken,
+                                                content = rawContent,
+                                                userAgent = userAgent,
+                                            )
+                                        }
+                                        if (!saved) {
+                                            diskTouchStarted = false
+                                            error("Concurrent subscription config modification detected for group $groupId")
+                                        }
+                                    } else {
+                                        check(store.matchesToken(groupId, preDownloadToken)) {
+                                            "Concurrent subscription config modification detected for group $groupId"
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
-                } catch (t: Throwable) {
-                    if (diskTouchStarted && groupId > 0L && backup != null) {
-                        withContext(NonCancellable + Dispatchers.IO) {
-                            runCatching { store.restoreBackup(groupId, backup) }
+                    } catch (t: Throwable) {
+                        if (diskTouchStarted && groupId > 0L && backup != null) {
+                            withContext(NonCancellable + Dispatchers.IO) {
+                                runCatching { store.restoreBackup(groupId, backup) }
+                            }
                         }
+                        throw t
                     }
-                    throw t
-                }
-            } finally {
-                withContext(NonCancellable + Dispatchers.IO) {
-                    store.discardStagedSnapshot(staged)
-                    crossProcessLock?.close()
+                } finally {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        runCatching { store.discardStagedSnapshot(stagedRef.get()) }
+                        runCatching { crossProcessLockRef.get()?.close() }
+                    }
                 }
             }
         }
@@ -161,55 +171,64 @@ internal class SubscriptionCommitCoordinator {
         commitRoomAndDisk: suspend (commitDisk: () -> Unit) -> R,
     ): R {
         suspend fun executeUnlocked(): R {
-            val crossProcessLock = if (groupId > 0L) {
-                withContext(Dispatchers.IO) { store.acquireCrossProcessLock(groupId) }
-            } else {
-                null
-            }
-            var staged: SubscriptionConfigFileStore.StagedSnapshot? = null
-            try {
-                val backup = if (groupId > 0L) {
-                    withContext(Dispatchers.IO) { store.captureBackup(groupId) }
-                } else {
-                    null
-                }
-                if (groupId > 0L && store.canPreStage()) {
-                    staged = withContext(Dispatchers.IO) {
-                        store.preStageSnapshot(
-                            groupId = groupId,
-                            content = editedText,
-                            userAgent = SubscriptionConfigFileStore.LOCAL_EDIT_USER_AGENT,
-                        )
+            val lockOwner = Any()
+            return withContext(SubscriptionConfigFileStore.commitLockContext(lockOwner)) {
+                val crossProcessLockRef = AtomicReference<SubscriptionConfigFileStore.HeldCrossProcessLock?>(null)
+                val stagedRef = AtomicReference<SubscriptionConfigFileStore.StagedSnapshot?>(null)
+                try {
+                    if (groupId > 0L) {
+                        withContext(Dispatchers.IO) {
+                            crossProcessLockRef.set(store.acquireCrossProcessLock(groupId, lockOwner))
+                        }
                     }
-                }
-                var diskTouchStarted = false
-                return try {
-                    commitRoomAndDisk {
-                        if (groupId > 0L) {
-                            diskTouchStarted = true
-                            if (staged != null) {
-                                store.commitStagedSnapshot(staged!!)
-                            } else {
-                                store.save(
+                    val backup = if (groupId > 0L) {
+                        withContext(Dispatchers.IO) { store.captureBackup(groupId) }
+                    } else {
+                        null
+                    }
+                    if (groupId > 0L && store.canPreStage()) {
+                        withContext(Dispatchers.IO) {
+                            stagedRef.set(
+                                store.preStageSnapshot(
                                     groupId = groupId,
                                     content = editedText,
                                     userAgent = SubscriptionConfigFileStore.LOCAL_EDIT_USER_AGENT,
                                 )
+                            )
+                        }
+                    }
+                    var diskTouchStarted = false
+                    return@withContext try {
+                        commitRoomAndDisk {
+                            SubscriptionConfigFileStore.withActiveLockOwner(lockOwner) {
+                                if (groupId > 0L) {
+                                    diskTouchStarted = true
+                                    val stagedSnapshot = stagedRef.get()
+                                    if (stagedSnapshot != null) {
+                                        store.commitStagedSnapshot(stagedSnapshot)
+                                    } else {
+                                        store.save(
+                                            groupId = groupId,
+                                            content = editedText,
+                                            userAgent = SubscriptionConfigFileStore.LOCAL_EDIT_USER_AGENT,
+                                        )
+                                    }
+                                }
                             }
                         }
-                    }
-                } catch (t: Throwable) {
-                    if (diskTouchStarted && groupId > 0L && backup != null) {
-                        withContext(NonCancellable + Dispatchers.IO) {
-                            runCatching { store.restoreBackup(groupId, backup) }
+                    } catch (t: Throwable) {
+                        if (diskTouchStarted && groupId > 0L && backup != null) {
+                            withContext(NonCancellable + Dispatchers.IO) {
+                                runCatching { store.restoreBackup(groupId, backup) }
+                            }
                         }
+                        throw t
                     }
-                    throw t
-                }
-            } finally {
-                withContext(NonCancellable + Dispatchers.IO) {
-                    store.discardStagedSnapshot(staged)
-                    crossProcessLock?.close()
+                } finally {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        runCatching { store.discardStagedSnapshot(stagedRef.get()) }
+                        runCatching { crossProcessLockRef.get()?.close() }
+                    }
                 }
             }
         }

@@ -16,14 +16,16 @@ class ProfileSelectActivity : ThemedActivity(R.layout.layout_empty),
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val selected = intent.getParcelableExtra<ProxyEntity>(EXTRA_SELECTED)
+        if (savedInstanceState == null) {
+            val selected = intent.getParcelableExtra<ProxyEntity>(EXTRA_SELECTED)
 
-        supportFragmentManager.beginTransaction()
-            .replace(
-                R.id.fragment_holder,
-                ConfigurationFragment(true, selected, R.string.select_profile)
-            )
-            .commitAllowingStateLoss()
+            supportFragmentManager.beginTransaction()
+                .replace(
+                    R.id.fragment_holder,
+                    ConfigurationFragment.newInstance(true, selected, R.string.select_profile)
+                )
+                .commitAllowingStateLoss()
+        }
     }
 
     override fun returnProfile(profileId: Long) {

@@ -48,11 +48,13 @@ const (
 	DefaultCloudflareUploadURL      = "https://speed.cloudflare.com/__up"
 	DefaultCloudflareLatencyURL     = "https://speed.cloudflare.com/__down?bytes=0"
 	speedTestBrowserUserAgent       = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-	speedTestDownloadImageSize      = 1000
-	speedTestUploadPayloadBytes     = int64(999490)
-	speedTestSampleInterval         = 100 * time.Millisecond
-	speedTestMaximumServerListBytes = 4 * 1024 * 1024
-	speedTestMaxControlDrainBytes   = 64 << 10
+	speedTestDownloadImageSize       = 1000
+	speedTestUploadPayloadBytes      = int64(999490)
+	speedTestUploadInitialChunkBytes = int64(64 << 10)
+	speedTestUploadMediumChunkBytes  = int64(256 << 10)
+	speedTestSampleInterval          = 100 * time.Millisecond
+	speedTestMaximumServerListBytes  = 4 * 1024 * 1024
+	speedTestMaxControlDrainBytes    = 64 << 10
 )
 
 // SpeedTestResult is an immutable snapshot returned to Android. All rates use
@@ -127,9 +129,13 @@ type SpeedTestSession struct {
 	config speedTestConfig
 	result SpeedTestResult
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	done   chan struct{}
+	ctx      context.Context
+	cancel   context.CancelFunc
+	done     chan struct{}
+	doneOnce sync.Once
+
+	closeOnce sync.Once
+	closeErr  error
 
 	runOverride func() (*speedTestOutcome, error)
 	started     bool
@@ -241,6 +247,9 @@ func validateSpeedTestURL(value string) error {
 
 // Start starts the box synchronously, then runs network work asynchronously.
 func (s *SpeedTestSession) Start() error {
+	if s == nil {
+		return errors.New("speed-test session is nil")
+	}
 	s.access.Lock()
 	if s.closed {
 		s.access.Unlock()
@@ -253,9 +262,28 @@ func (s *SpeedTestSession) Start() error {
 	s.started = true
 	s.access.Unlock()
 
+	s.access.Lock()
+	closed := s.closed
+	s.access.Unlock()
+	if closed || (s.ctx != nil && s.ctx.Err() != nil) {
+		err := errors.New("speed-test session is closed")
+		if !closed {
+			err = s.ctx.Err()
+		}
+		defer s.signalDone()
+		s.finish(nil, err)
+		if s.box != nil {
+			_ = s.box.Close()
+		}
+		return err
+	}
+
 	if err := s.box.Start(); err != nil {
+		defer s.signalDone()
 		s.finish(nil, fmt.Errorf("start speed-test box: %w", err))
-		_ = s.box.Close()
+		if s.box != nil {
+			_ = s.box.Close()
+		}
 		return err
 	}
 
@@ -264,6 +292,7 @@ func (s *SpeedTestSession) Start() error {
 }
 
 func (s *SpeedTestSession) run() {
+	defer s.signalDone()
 	defer func() {
 		if r := recover(); r != nil {
 			s.finish(nil, fmt.Errorf("speed-test session panic: %v", r))
@@ -389,8 +418,15 @@ func (s *SpeedTestSession) finish(outcome *speedTestOutcome, runErr error) {
 		s.result.Error = runErr.Error()
 	}
 	s.result.Done = true
-	close(s.done)
 	s.access.Unlock()
+}
+
+func (s *SpeedTestSession) signalDone() {
+	s.doneOnce.Do(func() {
+		if s.done != nil {
+			close(s.done)
+		}
+	})
 }
 
 // GetResult returns a copy so callers cannot mutate live session state.
@@ -403,28 +439,34 @@ func (s *SpeedTestSession) GetResult() *SpeedTestResult {
 
 // Cancel stops the current request and all remaining phase work.
 func (s *SpeedTestSession) Cancel() {
+	if s == nil || s.cancel == nil {
+		return
+	}
 	s.cancel()
 }
 
 // Close cancels the session, waits for an active run and releases its box.
 func (s *SpeedTestSession) Close() error {
-	s.access.Lock()
-	if s.closed {
+	if s == nil {
+		return nil
+	}
+	s.closeOnce.Do(func() {
+		s.access.Lock()
+		s.closed = true
+		started := s.started
 		s.access.Unlock()
-		return nil
-	}
-	s.closed = true
-	started := s.started
-	s.access.Unlock()
 
-	s.cancel()
-	if started {
-		<-s.done
-	}
-	if s.box == nil {
-		return nil
-	}
-	return s.box.Close()
+		if s.cancel != nil {
+			s.cancel()
+		}
+		if started && s.done != nil {
+			<-s.done
+		}
+		if s.box != nil {
+			s.closeErr = s.box.Close()
+		}
+	})
+	return s.closeErr
 }
 
 func wrapSpeedTestDialer(dialer speedTestDialer, config speedTestConfig) speedTestDialer {
@@ -579,6 +621,7 @@ func executeSpeedTest(
 	})
 
 	if config.mode == SpeedTestModeDownloadUpload || config.mode == SpeedTestModeDownload {
+		progress(speedTestProgress{stage: SpeedTestStageDownload})
 		downloadURL, err := deriveSpeedTestDownloadURL(selected.URL, config.downloadImageSize)
 		if err != nil {
 			return outcome, fmt.Errorf("derive speed-test download URL: %w", err)
@@ -590,7 +633,7 @@ func executeSpeedTest(
 			SpeedTestStageDownload,
 			config.timeout,
 			config.connections,
-			func(requestCtx context.Context, total *atomic.Int64) error {
+			func(requestCtx context.Context, _ int, total *atomic.Int64, _ *atomic.Int64) error {
 				return downloadSpeedTestPayload(requestCtx, client, downloadURL, total)
 			},
 			func(rate int64, total int64) {
@@ -610,6 +653,11 @@ func executeSpeedTest(
 	}
 
 	if config.mode == SpeedTestModeDownloadUpload || config.mode == SpeedTestModeUpload {
+		progress(speedTestProgress{
+			stage:                 SpeedTestStageUpload,
+			downloadBitsPerSecond: outcome.downloadBitsPerSecond,
+			downloadBytes:         outcome.downloadBytes,
+		})
 		finishProbe := watchLoadedLatency(candidateCtx, client, config.measureLoadedLatency, latencyURL, http.MethodGet)
 		rate, transferred, err := runTransferPhase(
 			candidateCtx,
@@ -617,8 +665,9 @@ func executeSpeedTest(
 			SpeedTestStageUpload,
 			config.timeout,
 			config.connections,
-			func(requestCtx context.Context, total *atomic.Int64) error {
-				return uploadSpeedTestPayload(requestCtx, client, selected.URL, config.uploadPayloadBytes, total)
+			func(requestCtx context.Context, attempt int, total *atomic.Int64, completed *atomic.Int64) error {
+				chunkBytes := uploadChunkBytesForAttempt(attempt, config.uploadPayloadBytes)
+				return uploadSpeedTestPayload(requestCtx, client, selected.URL, chunkBytes, total, completed)
 			},
 			func(rate int64, total int64) {
 				progress(speedTestProgress{
@@ -689,6 +738,7 @@ func executeCloudflareFallback(
 	})
 
 	if config.mode == SpeedTestModeDownloadUpload || config.mode == SpeedTestModeDownload {
+		progress(speedTestProgress{stage: SpeedTestStageDownload})
 		finishProbe := watchLoadedLatency(ctx, client, config.measureLoadedLatency, config.simpleDownloadURL, http.MethodHead)
 		rate, transferred, err := runSimpleDownload(ctx, client, config.simpleDownloadURL, config.timeout, progress)
 		outcome.downloadLatencyMs = finishProbe()
@@ -700,6 +750,11 @@ func executeCloudflareFallback(
 	}
 
 	if config.mode == SpeedTestModeDownloadUpload || config.mode == SpeedTestModeUpload {
+		progress(speedTestProgress{
+			stage:                 SpeedTestStageUpload,
+			downloadBitsPerSecond: outcome.downloadBitsPerSecond,
+			downloadBytes:         outcome.downloadBytes,
+		})
 		finishProbe := watchLoadedLatency(ctx, client, config.measureLoadedLatency, cfLatencyURL, http.MethodGet)
 		rate, transferred, err := runTransferPhase(
 			ctx,
@@ -707,8 +762,9 @@ func executeCloudflareFallback(
 			SpeedTestStageUpload,
 			config.timeout,
 			min(config.connections, 4),
-			func(requestCtx context.Context, total *atomic.Int64) error {
-				return uploadSpeedTestPayload(requestCtx, client, cfUploadURL, config.uploadPayloadBytes, total)
+			func(requestCtx context.Context, attempt int, total *atomic.Int64, completed *atomic.Int64) error {
+				chunkBytes := uploadChunkBytesForAttempt(attempt, config.uploadPayloadBytes)
+				return uploadSpeedTestPayload(requestCtx, client, cfUploadURL, chunkBytes, total, completed)
 			},
 			func(rate int64, total int64) {
 				progress(speedTestProgress{
@@ -988,11 +1044,25 @@ func isBenignTransferError(err error) bool {
 	if err == nil {
 		return true
 	}
-	if errors.Is(err, io.EOF) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "context canceled") || strings.Contains(msg, "deadline exceeded")
+}
+
+func uploadChunkBytesForAttempt(attempt int, maxPayloadBytes int64) int64 {
+	if maxPayloadBytes <= 0 {
+		return maxPayloadBytes
+	}
+	switch attempt {
+	case 0:
+		return min(speedTestUploadInitialChunkBytes, maxPayloadBytes)
+	case 1:
+		return min(speedTestUploadMediumChunkBytes, maxPayloadBytes)
+	default:
+		return maxPayloadBytes
+	}
 }
 
 func runTransferPhase(
@@ -1001,7 +1071,7 @@ func runTransferPhase(
 	stage string,
 	duration time.Duration,
 	connections int,
-	request func(context.Context, *atomic.Int64) error,
+	request func(context.Context, int, *atomic.Int64, *atomic.Int64) error,
 	progress func(rate int64, transferred int64),
 ) (int64, int64, error) {
 	if connections <= 0 {
@@ -1011,6 +1081,23 @@ func runTransferPhase(
 	defer cancel()
 	started := time.Now()
 	var transferred atomic.Int64
+	var completedRequests atomic.Int64
+	var (
+		softErrMu sync.Mutex
+		softErr   error
+	)
+	recordSoftErr := func(err error) {
+		softErrMu.Lock()
+		if softErr == nil {
+			softErr = err
+		}
+		softErrMu.Unlock()
+	}
+	getSoftErr := func() error {
+		softErrMu.Lock()
+		defer softErrMu.Unlock()
+		return softErr
+	}
 	errorChannel := make(chan error, 1)
 	var waitGroup sync.WaitGroup
 
@@ -1018,9 +1105,16 @@ func runTransferPhase(
 		waitGroup.Add(1)
 		go func() {
 			defer waitGroup.Done()
-			for phaseCtx.Err() == nil {
-				if err := request(phaseCtx, &transferred); err != nil {
-					if phaseCtx.Err() != nil || isBenignTransferError(err) {
+			for attempt := 0; phaseCtx.Err() == nil; attempt++ {
+				if err := request(phaseCtx, attempt, &transferred, &completedRequests); err != nil {
+					if phaseCtx.Err() != nil {
+						return
+					}
+					if errors.Is(err, io.EOF) {
+						// Do not abort sibling workers on a single worker's EOF; if
+						// other workers make verified progress the phase succeeds,
+						// otherwise the recorded EOF fails the phase once all workers exit.
+						recordSoftErr(err)
 						return
 					}
 					select {
@@ -1047,33 +1141,49 @@ func runTransferPhase(
 			<-done
 			total := transferred.Load()
 			rate := calculateSpeedTestRate(total, time.Since(started))
-			if total > 0 && isBenignTransferError(err) {
-				return rate, total, nil
+			if stage == SpeedTestStageUpload && completedRequests.Load() == 0 {
+				return 0, 0, err
 			}
 			return rate, total, err
 		case <-ticker.C:
-			progress(calculateSpeedTestRate(transferred.Load(), time.Since(started)), transferred.Load())
+			if stage == SpeedTestStageUpload && completedRequests.Load() == 0 {
+				continue
+			}
+			total := transferred.Load()
+			progress(calculateSpeedTestRate(total, time.Since(started)), total)
 		case <-done:
 			total := transferred.Load()
 			rate := calculateSpeedTestRate(total, time.Since(started))
-			progress(rate, total)
 			select {
 			case err := <-errorChannel:
-				if total > 0 && isBenignTransferError(err) {
-					return rate, total, nil
+				if stage == SpeedTestStageUpload && completedRequests.Load() == 0 {
+					return 0, 0, err
 				}
 				return rate, total, err
 			default:
 			}
 			if err := ctx.Err(); err != nil {
+				if stage == SpeedTestStageUpload && completedRequests.Load() == 0 {
+					return 0, 0, err
+				}
 				return rate, total, err
 			}
+			if stage == SpeedTestStageUpload && completedRequests.Load() == 0 {
+				if err := getSoftErr(); err != nil {
+					return 0, 0, err
+				}
+				return 0, 0, errors.New("upload speed test received no HTTP response")
+			}
 			if total == 0 {
+				if err := getSoftErr(); err != nil {
+					return 0, 0, err
+				}
 				if err := phaseCtx.Err(); err != nil {
 					return rate, total, err
 				}
 				return rate, total, fmt.Errorf("%s speed test transferred no data", stage)
 			}
+			progress(rate, total)
 			return rate, total, nil
 		}
 	}
@@ -1111,6 +1221,7 @@ func uploadSpeedTestPayload(
 	uploadURL string,
 	payloadBytes int64,
 	transferred *atomic.Int64,
+	completedRequests *atomic.Int64,
 ) error {
 	if payloadBytes <= 0 {
 		return errors.New("upload payload size must be positive")
@@ -1137,6 +1248,9 @@ func uploadSpeedTestPayload(
 	defer resp.Body.Close()
 	if err := requireSuccessfulStatus(resp); err != nil {
 		return err
+	}
+	if completedRequests != nil {
+		completedRequests.Add(1)
 	}
 	_, err = io.Copy(io.Discard, io.LimitReader(resp.Body, speedTestMaxControlDrainBytes))
 	return err

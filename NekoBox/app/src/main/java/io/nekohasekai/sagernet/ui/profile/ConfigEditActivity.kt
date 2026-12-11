@@ -24,6 +24,7 @@ import io.nekohasekai.sagernet.databinding.LayoutEditConfigBinding
 import io.nekohasekai.sagernet.ktx.getColorAttr
 import io.nekohasekai.sagernet.ktx.getColour
 import io.nekohasekai.sagernet.ui.ThemedActivity
+import io.nekohasekai.sagernet.utils.atomicReplaceFile
 import io.nekohasekai.sagernet.widget.ListListener
 import moe.matsuri.nb4a.ui.ExtendedKeyboard
 import com.google.gson.GsonBuilder
@@ -46,7 +47,7 @@ class ConfigEditActivity : ThemedActivity() {
     private var suppressDirtyTracking = false
 
     private fun draftFile(): java.io.File {
-        val dir = java.io.File(cacheDir, "config_edit_drafts").apply { mkdirs() }
+        val dir = java.io.File(cacheDir, "config_edit_drafts")
         return java.io.File(dir, "draft_$draftId.json")
     }
 
@@ -79,7 +80,13 @@ class ConfigEditActivity : ThemedActivity() {
         outState.putBoolean(STATE_USE_CONFIG_STORE, useConfigStore)
         outState.putString(STATE_DRAFT_ID, draftId)
         if (::binding.isInitialized && dirty) {
-            runCatching { draftFile().writeText(binding.editor.text?.toString().orEmpty()) }
+            runCatching {
+                atomicReplaceFile(
+                    target = draftFile(),
+                    bytes = binding.editor.text?.toString().orEmpty().toByteArray(Charsets.UTF_8),
+                    ownerOnly = true,
+                )
+            }
         }
     }
 
@@ -135,7 +142,6 @@ class ConfigEditActivity : ThemedActivity() {
             addTextChangedListener {
                 if (!suppressDirtyTracking && !dirty) {
                     dirty = true
-                    DataStore.dirty = true
                 }
             }
         }
@@ -242,6 +248,7 @@ class ConfigEditActivity : ThemedActivity() {
             DataStore.configurationStore.putString(key, formatted)
         } else {
             DataStore.profileCacheStore.putString(key, formatted)
+            DataStore.dirty = true
         }
         dirty = false
         deleteDraftFile()

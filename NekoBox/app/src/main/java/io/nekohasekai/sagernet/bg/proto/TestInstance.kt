@@ -10,6 +10,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.GlobalScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.plus
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -66,13 +67,22 @@ class TestInstance(profile: ProxyEntity, val link: String, private val timeout: 
      */
     suspend fun doTest(): Int {
         return suspendCancellableCoroutine { continuation ->
+            var workerJob: Job? = null
             synchronized(lifecycleLock) {
                 processes = GuardedProcessPool { error ->
                     Logs.w(error)
+                    val jobToCancel = synchronized(lifecycleLock) {
+                        isClosed = true
+                        workerJob
+                    }
+                    jobToCancel?.cancel()
+                    runOnIoDispatcher {
+                        closeResources()
+                    }
                     if (continuation.isActive) continuation.resumeWithException(error)
                 }
             }
-            val workerJob = runOnIoDispatcher {
+            val launchedJob = runOnIoDispatcher {
                 try {
                     if (synchronized(lifecycleLock) { isClosed }) {
                         throw CancellationException("TestInstance cancelled before init")
@@ -97,11 +107,18 @@ class TestInstance(profile: ProxyEntity, val link: String, private val timeout: 
                     closeResources()
                 }
             }
+            val alreadyClosed = synchronized(lifecycleLock) {
+                workerJob = launchedJob
+                isClosed
+            }
+            if (alreadyClosed) {
+                launchedJob.cancel()
+            }
             continuation.invokeOnCancellation {
                 synchronized(lifecycleLock) {
                     isClosed = true
                 }
-                workerJob.cancel()
+                launchedJob.cancel()
                 runOnIoDispatcher {
                     closeResources()
                 }

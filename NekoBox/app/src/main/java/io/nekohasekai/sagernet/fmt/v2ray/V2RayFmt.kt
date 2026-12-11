@@ -49,6 +49,21 @@ internal fun normalizeVlessEncryption(value: String?): String {
 internal fun StandardV2RayBean.vlessEncryptionTransportSupported(): Boolean =
     type == "tcp" || type == "xhttp" || type == "splithttp"
 
+/**
+ * Vision (`xtls-rprx-vision`) over XHTTP is rejected by Mihomo unless VLESS Encryption wraps the
+ * underlying `*xhttp.Conn` in `*encryption.CommonConn`.
+ */
+internal fun isVlessVisionFlowCompatible(
+    transport: String?,
+    vlessEncryption: String?,
+): Boolean {
+    val normalized = transport?.trim()?.lowercase().orEmpty()
+    if (normalized == "xhttp" || normalized == "splithttp") {
+        return normalizeVlessEncryption(vlessEncryption).isNotEmpty()
+    }
+    return true
+}
+
 private val SING_BOX_UTLS_FINGERPRINTS = setOf(
     "chrome",
     "chrome_psk",
@@ -412,9 +427,10 @@ fun parseV2RayN(link: String): VMessBean {
     val bean = VMessBean()
     val vmessQRCode = Gson().fromJson(result, VmessQRCode::class.java)
 
-    // Although VmessQRCode fields are non null, looks like Gson may still create null fields
+    val parsedPort = vmessQRCode.port?.trim()?.toIntOrNull()
     if (vmessQRCode.add.isNullOrEmpty()
-        || vmessQRCode.port.isNullOrEmpty()
+        || parsedPort == null
+        || parsedPort !in 1..65535
         || vmessQRCode.id.isNullOrEmpty()
         || vmessQRCode.net.isNullOrEmpty()
     ) {
@@ -423,7 +439,7 @@ fun parseV2RayN(link: String): VMessBean {
 
     bean.name = vmessQRCode.ps
     bean.serverAddress = vmessQRCode.add
-    bean.serverPort = vmessQRCode.port.toIntOrNull()
+    bean.serverPort = parsedPort
     bean.encryption = vmessQRCode.scy
     bean.uuid = vmessQRCode.id
     bean.alterId = vmessQRCode.aid.toIntOrNull()
@@ -511,17 +527,16 @@ fun VMessBean.toV2rayN(): String {
             }
         }
 
+        scy = bean.encryption!!
         if (isTLS()) {
             tls = "tls"
             if (bean.realityPubKey!!.isNotBlank()) {
                 tls = "reality"
             }
+            sni = bean.sni!!
+            alpn = bean.alpn!!.replace("\n", ",")
+            fp = bean.utlsFingerprint!!
         }
-
-        scy = bean.encryption!!
-        sni = bean.sni!!
-        alpn = bean.alpn!!.replace("\n", ",")
-        fp = bean.utlsFingerprint!!
     }.let {
         Util.b64EncodeOneLine(Gson().toJson(it).toByteArray(Charsets.UTF_8))
     }
@@ -827,7 +842,10 @@ fun buildSingBoxOutboundStandardV2RayBean(
                         server = bean.serverAddress
                         server_port = bean.serverPort
                         uuid = bean.uuid
-                        if (bean.encryption!!.isNotBlank() && bean.encryption != "auto") {
+                        if (bean.encryption!!.isNotBlank() &&
+                            bean.encryption != "auto" &&
+                            isVlessVisionFlowCompatible(bean.type, vlessEncryption)
+                        ) {
                             flow = bean.encryption
                         }
                         if (vlessEncryption.isNotEmpty()) {
@@ -839,38 +857,42 @@ fun buildSingBoxOutboundStandardV2RayBean(
                             2 -> packet_encoding = "xudp"
                         }
                         tls = bean.isTLS()
-                        server_name = bean.sni
-                        val rawFp = bean.utlsFingerprint?.trim().orEmpty()
-                        if (!bean.realityPubKey.isNullOrBlank()) {
-                            reality_public_key = bean.realityPubKey
-                            reality_short_id = bean.realityShortId
-                        }
-                        if (isCertSha256Fingerprint(rawFp)) {
-                            fingerprint = rawFp
+                        if (bean.isTLS()) {
+                            if (!bean.sni.isNullOrBlank()) {
+                                server_name = bean.sni
+                            }
+                            val rawFp = bean.utlsFingerprint?.trim().orEmpty()
                             if (!bean.realityPubKey.isNullOrBlank()) {
-                                client_fingerprint = "chrome"
+                                reality_public_key = bean.realityPubKey
+                                reality_short_id = bean.realityShortId
                             }
-                        } else {
-                            val normalizedFp = normalizeUtlsFingerprint(rawFp)
-                            if (normalizedFp.isNotEmpty()) {
-                                client_fingerprint = normalizedFp
-                            } else if (!bean.realityPubKey.isNullOrBlank()) {
-                                client_fingerprint = "chrome"
+                            if (isCertSha256Fingerprint(rawFp)) {
+                                fingerprint = rawFp
+                                if (!bean.realityPubKey.isNullOrBlank()) {
+                                    client_fingerprint = "chrome"
+                                }
+                            } else {
+                                val normalizedFp = normalizeUtlsFingerprint(rawFp)
+                                if (normalizedFp.isNotEmpty()) {
+                                    client_fingerprint = normalizedFp
+                                } else if (!bean.realityPubKey.isNullOrBlank()) {
+                                    client_fingerprint = "chrome"
+                                }
                             }
-                        }
-                        if (!bean.alpn.isNullOrBlank()) {
-                            alpn = bean.alpn!!.listByLineOrComma()
-                        }
-                        if (!bean.certificates.isNullOrBlank()) {
-                            certificate = bean.certificates
-                        }
-                        if (bean.enableECH == true) {
-                            ech_enabled = true
-                            if (!bean.echConfig.isNullOrBlank()) {
-                                ech_config = bean.echConfig
+                            if (!bean.alpn.isNullOrBlank()) {
+                                alpn = bean.alpn!!.listByLineOrComma()
                             }
+                            if (!bean.certificates.isNullOrBlank()) {
+                                certificate = bean.certificates
+                            }
+                            if (bean.enableECH == true) {
+                                ech_enabled = true
+                                if (!bean.echConfig.isNullOrBlank()) {
+                                    ech_config = bean.echConfig
+                                }
+                            }
+                            skip_cert_verify = bean.allowInsecure == true || globalAllowInsecure
                         }
-                        skip_cert_verify = bean.allowInsecure == true || globalAllowInsecure
                         if (isXHTTP) {
                             xhttp_path = bean.path
                             xhttp_host = bean.host

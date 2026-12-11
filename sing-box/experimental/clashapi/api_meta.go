@@ -3,7 +3,6 @@ package clashapi
 import (
 	"bytes"
 	"context"
-	"net"
 	"net/http"
 	"runtime"
 	"runtime/debug"
@@ -68,20 +67,20 @@ func inuseMemory() uint64 {
 func memory(ctx context.Context) func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var (
-			conn       net.Conn
+			wsWriter   *wsConnWriter
 			clientDone <-chan struct{}
 		)
 		if isWebSocketUpgrade(r) {
-			var err error
-			conn, _, _, err = ws.UpgradeHTTP(r, w)
+			conn, _, _, err := ws.UpgradeHTTP(r, w)
 			if err != nil {
 				return
 			}
 			defer conn.Close()
-			clientDone = monitorWebSocketClient(conn)
+			wsWriter = newWSConnWriter(conn)
+			clientDone = monitorWebSocketClient(wsWriter)
 		}
 
-		if conn == nil {
+		if wsWriter == nil {
 			w.Header().Set("Content-Type", "application/json")
 			render.Status(r, http.StatusOK)
 		}
@@ -117,13 +116,13 @@ func memory(ctx context.Context) func(w http.ResponseWriter, r *http.Request) {
 			}); err != nil {
 				break
 			}
-			if conn == nil {
+			if wsWriter == nil {
 				_, err = w.Write(buf.Bytes())
 				if flusher, ok := w.(http.Flusher); ok {
 					flusher.Flush()
 				}
 			} else {
-				err = writeWebSocketServerText(conn, buf.Bytes())
+				err = writeWebSocketServerText(wsWriter, buf.Bytes())
 			}
 			if err != nil {
 				break

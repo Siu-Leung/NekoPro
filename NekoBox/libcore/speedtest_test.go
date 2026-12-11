@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	box "github.com/sagernet/sing-box"
 )
 
 type speedTestRequestLog struct {
@@ -256,7 +258,7 @@ func TestTransferPhaseStopsAtConfiguredTimeout(t *testing.T) {
 		SpeedTestStageDownload,
 		30*time.Millisecond,
 		2,
-		func(ctx context.Context, total *atomic.Int64) error {
+		func(ctx context.Context, _ int, total *atomic.Int64, _ *atomic.Int64) error {
 			total.Add(128)
 			select {
 			case <-ctx.Done():
@@ -355,9 +357,12 @@ func TestNewSpeedTestConfigDefaultsAndValidation(t *testing.T) {
 }
 
 func TestIsBenignTransferError(t *testing.T) {
-	if !isBenignTransferError(nil) || !isBenignTransferError(io.EOF) ||
+	if !isBenignTransferError(nil) ||
 		!isBenignTransferError(context.Canceled) || !isBenignTransferError(context.DeadlineExceeded) {
-		t.Fatal("expected nil/EOF/canceled/deadline to be benign")
+		t.Fatal("expected nil/canceled/deadline to be benign")
+	}
+	if isBenignTransferError(io.EOF) {
+		t.Fatal("expected io.EOF not to be masked as benign")
 	}
 	if isBenignTransferError(io.ErrUnexpectedEOF) {
 		t.Fatal("expected io.ErrUnexpectedEOF not to be masked as benign")
@@ -404,4 +409,586 @@ func TestSimpleDownloadSamplesLatencyWhileTransferring(t *testing.T) {
 	if outcome.downloadBytes != int64(len("startfinish")) || outcome.downloadLatencyMs <= 0 {
 		t.Fatalf("download bytes and latency under load were not reported: %+v", outcome)
 	}
+}
+
+func TestUploadSpeedTestRejectsEOFAndStallWithoutHTTPResponse(t *testing.T) {
+	t.Run("peer reads 64 bytes then closes without HTTP response (EOF)", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+
+		go func() {
+			for {
+				conn, acceptErr := ln.Accept()
+				if acceptErr != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					// Read HTTP headers plus 64 bytes of upload body, then hang up without replying.
+					buf := make([]byte, 4096)
+					headerEnd := -1
+					var received []byte
+					for headerEnd < 0 {
+						n, readErr := c.Read(buf)
+						if n > 0 {
+							received = append(received, buf[:n]...)
+							if idx := strings.Index(string(received), "\r\n\r\n"); idx >= 0 {
+								headerEnd = idx + 4
+								break
+							}
+						}
+						if readErr != nil {
+							return
+						}
+					}
+					bodyRead := len(received) - headerEnd
+					for bodyRead < 64 {
+						n, readErr := c.Read(buf[:64-bodyRead])
+						bodyRead += n
+						if readErr != nil {
+							return
+						}
+					}
+				}(conn)
+			}
+		}()
+
+		client := &http.Client{
+			Transport: &http.Transport{
+				DisableKeepAlives: true,
+			},
+		}
+		defer client.CloseIdleConnections()
+		uploadURL := "http://" + ln.Addr().String() + "/speedtest/upload.php"
+
+		var progressCalled atomic.Int64
+		rate, transferred, err := runTransferPhase(
+			context.Background(),
+			client,
+			SpeedTestStageUpload,
+			400*time.Millisecond,
+			2,
+			func(requestCtx context.Context, attempt int, total *atomic.Int64, completed *atomic.Int64) error {
+				return uploadSpeedTestPayload(requestCtx, client, uploadURL, uploadChunkBytesForAttempt(attempt, 256<<10), total, completed)
+			},
+			func(rate int64, total int64) {
+				if rate > 0 || total > 0 {
+					progressCalled.Add(1)
+				}
+			},
+		)
+		if err == nil {
+			t.Fatalf("expected upload error when peer closes without HTTP response, got rate=%d bytes=%d", rate, transferred)
+		}
+		if rate != 0 || transferred != 0 {
+			t.Fatalf("failed unacknowledged upload must report zero rate/bytes, got rate=%d bytes=%d", rate, transferred)
+		}
+		if progressCalled.Load() != 0 {
+			t.Fatalf("unacknowledged upload must not emit positive progress samples, got %d", progressCalled.Load())
+		}
+	})
+
+	t.Run("peer reads 64 bytes then stalls until deadline with no HTTP response", func(t *testing.T) {
+		release := make(chan struct{})
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			buf := make([]byte, 64)
+			_, _ = io.ReadFull(r.Body, buf)
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		}))
+		defer server.Close()
+		defer close(release)
+
+		client := server.Client()
+		var progressCalled atomic.Int64
+		rate, transferred, err := runTransferPhase(
+			context.Background(),
+			client,
+			SpeedTestStageUpload,
+			150*time.Millisecond,
+			2,
+			func(requestCtx context.Context, attempt int, total *atomic.Int64, completed *atomic.Int64) error {
+				return uploadSpeedTestPayload(requestCtx, client, server.URL, uploadChunkBytesForAttempt(attempt, 256<<10), total, completed)
+			},
+			func(rate int64, total int64) {
+				if rate > 0 || total > 0 {
+					progressCalled.Add(1)
+				}
+			},
+		)
+		if err == nil || !strings.Contains(err.Error(), "no HTTP response") {
+			t.Fatalf("expected 'no HTTP response' error on stalled upload peer, got rate=%d bytes=%d err=%v", rate, transferred, err)
+		}
+		if rate != 0 || transferred != 0 {
+			t.Fatalf("stalled unacknowledged upload must report zero rate/bytes, got rate=%d bytes=%d", rate, transferred)
+		}
+		if progressCalled.Load() != 0 {
+			t.Fatalf("stalled unacknowledged upload must not emit positive progress samples, got %d", progressCalled.Load())
+		}
+	})
+
+	t.Run("peer returns non-2xx after reading body", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		}))
+		defer server.Close()
+
+		client := server.Client()
+		rate, transferred, err := runTransferPhase(
+			context.Background(),
+			client,
+			SpeedTestStageUpload,
+			300*time.Millisecond,
+			2,
+			func(requestCtx context.Context, attempt int, total *atomic.Int64, completed *atomic.Int64) error {
+				return uploadSpeedTestPayload(requestCtx, client, server.URL, uploadChunkBytesForAttempt(attempt, 16<<10), total, completed)
+			},
+			func(int64, int64) {},
+		)
+		if err == nil || !strings.Contains(err.Error(), "503 Service Unavailable") {
+			t.Fatalf("expected 503 error on non-2xx upload response, got rate=%d bytes=%d err=%v", rate, transferred, err)
+		}
+		if rate != 0 || transferred != 0 {
+			t.Fatalf("non-2xx upload must report zero rate/bytes, got rate=%d bytes=%d", rate, transferred)
+		}
+	})
+
+	t.Run("peer returns 200 OK after reading upload body and ramps chunk size", func(t *testing.T) {
+		var mu sync.Mutex
+		var observedLengths []int64
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n, _ := io.Copy(io.Discard, r.Body)
+			mu.Lock()
+			observedLengths = append(observedLengths, n)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+		}))
+		defer server.Close()
+
+		if speedTestUploadInitialChunkBytes != 64<<10 {
+			t.Fatalf("speedTestUploadInitialChunkBytes = %d, want %d", speedTestUploadInitialChunkBytes, 64<<10)
+		}
+		if speedTestUploadMediumChunkBytes != 256<<10 {
+			t.Fatalf("speedTestUploadMediumChunkBytes = %d, want %d", speedTestUploadMediumChunkBytes, 256<<10)
+		}
+		const configuredMax = int64(2 << 20) // 2 MiB
+		if got := uploadChunkBytesForAttempt(0, configuredMax); got != speedTestUploadInitialChunkBytes {
+			t.Fatalf("attempt 0 chunk = %d, want %d", got, speedTestUploadInitialChunkBytes)
+		}
+		if got := uploadChunkBytesForAttempt(1, configuredMax); got != speedTestUploadMediumChunkBytes {
+			t.Fatalf("attempt 1 chunk = %d, want %d", got, speedTestUploadMediumChunkBytes)
+		}
+		if got := uploadChunkBytesForAttempt(2, configuredMax); got != configuredMax {
+			t.Fatalf("attempt 2 chunk = %d, want %d", got, configuredMax)
+		}
+		if got := uploadChunkBytesForAttempt(0, 1024); got != 1024 {
+			t.Fatalf("attempt 0 chunk with small cap = %d, want 1024", got)
+		}
+
+		client := server.Client()
+		rate, transferred, err := runTransferPhase(
+			context.Background(),
+			client,
+			SpeedTestStageUpload,
+			250*time.Millisecond,
+			1,
+			func(requestCtx context.Context, attempt int, total *atomic.Int64, completed *atomic.Int64) error {
+				return uploadSpeedTestPayload(requestCtx, client, server.URL, uploadChunkBytesForAttempt(attempt, configuredMax), total, completed)
+			},
+			func(int64, int64) {},
+		)
+		if err != nil {
+			t.Fatalf("expected 200 OK upload to succeed, got %v", err)
+		}
+		if rate <= 0 || transferred <= 0 {
+			t.Fatalf("expected positive upload rate and bytes, got rate=%d bytes=%d", rate, transferred)
+		}
+
+		mu.Lock()
+		lengths := append([]int64(nil), observedLengths...)
+		mu.Unlock()
+		if len(lengths) == 0 || lengths[0] != speedTestUploadInitialChunkBytes {
+			t.Fatalf("expected first upload payload to start at %d bytes, observed=%v", speedTestUploadInitialChunkBytes, lengths)
+		}
+		if len(lengths) >= 2 && lengths[1] != speedTestUploadMediumChunkBytes {
+			t.Fatalf("expected second upload payload to ramp to %d bytes, observed=%v", speedTestUploadMediumChunkBytes, lengths)
+		}
+		if len(lengths) >= 3 && lengths[2] != configuredMax {
+			t.Fatalf("expected third upload payload to ramp to %d bytes, observed=%v", configuredMax, lengths)
+		}
+	})
+}
+
+func TestSpeedTestSessionCloseWaitsForFullTeardownAndPropagatesError(t *testing.T) {
+	t.Run("concurrent Close waits for run and box.Close before returning error", func(t *testing.T) {
+		wantErr := errors.New("simulated speedtest box close error")
+		runEntered := make(chan struct{})
+		closeEntered := make(chan struct{})
+		releaseClose := make(chan struct{})
+		var boxCloseCalls atomic.Int32
+
+		ctx, cancel := context.WithCancel(context.Background())
+		session := &SpeedTestSession{
+			box: &BoxInstance{
+				closeRawBox: func(*box.Box) error {
+					boxCloseCalls.Add(1)
+					close(closeEntered)
+					<-releaseClose
+					return wantErr
+				},
+			},
+			result: SpeedTestResult{
+				ProfileKey: "teardown-node",
+				Mode:       SpeedTestModeUpload,
+				Stage:      SpeedTestStageUpload,
+			},
+			ctx:     ctx,
+			cancel:  cancel,
+			done:    make(chan struct{}),
+			started: true,
+			runOverride: func() (*speedTestOutcome, error) {
+				close(runEntered)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		}
+
+		go session.run()
+		<-runEntered
+
+		const callers = 3
+		errCh := make(chan error, callers)
+		for i := 0; i < callers; i++ {
+			go func() {
+				errCh <- session.Close()
+			}()
+		}
+
+		select {
+		case <-closeEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for s.box.Close to start")
+		}
+
+		// While s.box.Close is still blocked, neither s.done nor any Close() caller may complete!
+		select {
+		case <-session.done:
+			t.Fatal("s.done closed before s.box.Close completed")
+		default:
+		}
+		select {
+		case err := <-errCh:
+			t.Fatalf("Close returned early while s.box.Close was still running: %v", err)
+		case <-time.After(40 * time.Millisecond):
+		}
+
+		close(releaseClose)
+
+		for i := 0; i < callers; i++ {
+			select {
+			case err := <-errCh:
+				if !errors.Is(err, wantErr) {
+					t.Fatalf("caller %d Close err = %v, want %v", i, err, wantErr)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for Close caller %d", i)
+			}
+		}
+
+		select {
+		case <-session.done:
+		default:
+			t.Fatal("expected s.done to be closed after Close returned")
+		}
+		if got := boxCloseCalls.Load(); got != 1 {
+			t.Fatalf("box close calls = %d, want 1", got)
+		}
+		if err := session.Close(); !errors.Is(err, wantErr) {
+			t.Fatalf("subsequent Close err = %v, want %v", err, wantErr)
+		}
+	})
+
+	t.Run("Start failure closes box before closing done", func(t *testing.T) {
+		wantErr := errors.New("simulated start-failure box close error")
+		closeEntered := make(chan struct{})
+		releaseClose := make(chan struct{})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		session := &SpeedTestSession{
+			box: &BoxInstance{
+				// nil Box causes box.Start() to fail synchronously
+				closeRawBox: func(*box.Box) error {
+					close(closeEntered)
+					<-releaseClose
+					return wantErr
+				},
+			},
+			result: SpeedTestResult{
+				ProfileKey: "start-fail-node",
+				Mode:       SpeedTestModeDownload,
+				Stage:      SpeedTestStagePending,
+			},
+			ctx:    ctx,
+			cancel: cancel,
+			done:   make(chan struct{}),
+		}
+
+		startErrCh := make(chan error, 1)
+		go func() {
+			startErrCh <- session.Start()
+		}()
+
+		select {
+		case <-closeEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for box.Close on Start failure")
+		}
+
+		closeErrCh := make(chan error, 1)
+		go func() {
+			closeErrCh <- session.Close()
+		}()
+
+		// s.done must remain open and Close must stay blocked until box.Close finishes.
+		select {
+		case <-session.done:
+			t.Fatal("s.done closed before box.Close completed on Start failure")
+		default:
+		}
+		select {
+		case err := <-closeErrCh:
+			t.Fatalf("Close returned early before box.Close completed: %v", err)
+		case <-time.After(40 * time.Millisecond):
+		}
+
+		close(releaseClose)
+
+		if startErr := <-startErrCh; startErr == nil {
+			t.Fatal("expected Start to fail on nil box")
+		}
+		if closeErr := <-closeErrCh; !errors.Is(closeErr, wantErr) {
+			t.Fatalf("Close err = %v, want %v", closeErr, wantErr)
+		}
+		select {
+		case <-session.done:
+		default:
+			t.Fatal("expected s.done to be closed after Start failure teardown")
+		}
+	})
+}
+
+func TestSpeedTestUploadFailureZeroCompletedRecordsUploadFailureStage(t *testing.T) {
+	var serverURL string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/servers-primary":
+			w.WriteHeader(http.StatusOK)
+		case "/servers-fallback":
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = fmt.Fprintf(w, `<?xml version="1.0"?><settings><servers><server url="%s/speedtest/upload.php" lat="0" lon="0" name="Fixture" country="Testland" sponsor="Throne" id="42" host="fixture.invalid" /></servers></settings>`, serverURL)
+		case "/speedtest/latency.txt", "/cf-latency":
+			_, _ = w.Write([]byte("ok"))
+		case "/speedtest/random1000x1000.jpg", "/simple.bin":
+			_, _ = w.Write([]byte(strings.Repeat("d", 4096)))
+		case "/speedtest/upload.php", "/cf-upload":
+			_, _ = io.Copy(io.Discard, r.Body)
+			http.Error(w, "upload failed", http.StatusServiceUnavailable)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	serverURL = server.URL
+	defer server.Close()
+
+	for _, mode := range []string{SpeedTestModeDownloadUpload, SpeedTestModeUpload} {
+		t.Run("ookla_"+mode, func(t *testing.T) {
+			cfg, err := newSpeedTestConfig(mode, 150, server.URL+"/servers-primary", server.URL+"/servers-fallback", server.URL+"/simple.bin")
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.connections = 2
+			cfg.uploadPayloadBytes = 1024
+
+			session := &SpeedTestSession{
+				result: SpeedTestResult{
+					ProfileKey: "upload-fail",
+					Mode:       mode,
+					Stage:      SpeedTestStagePending,
+				},
+				done: make(chan struct{}),
+			}
+			outcome, runErr := executeSpeedTest(context.Background(), cfg, (&net.Dialer{}).DialContext, session.updateProgress)
+			if runErr == nil {
+				t.Fatal("expected upload failure")
+			}
+			session.finish(outcome, runErr)
+			res := session.GetResult()
+			if res.Stage != SpeedTestStageError {
+				t.Fatalf("Stage = %q, want %q", res.Stage, SpeedTestStageError)
+			}
+			if res.FailureStage != SpeedTestStageUpload {
+				t.Fatalf("FailureStage = %q, want %q", res.FailureStage, SpeedTestStageUpload)
+			}
+			if res.UploadBitsPerSecond != 0 || res.UploadBytes != 0 {
+				t.Fatalf("failed zero-completion upload must keep zero upload metrics, got rate=%d bytes=%d", res.UploadBitsPerSecond, res.UploadBytes)
+			}
+			if mode == SpeedTestModeDownloadUpload && (res.DownloadBitsPerSecond <= 0 || res.DownloadBytes <= 0) {
+				t.Fatalf("expected download metrics to be preserved on upload failure, got rate=%d bytes=%d", res.DownloadBitsPerSecond, res.DownloadBytes)
+			}
+		})
+	}
+
+	t.Run("cloudflare_fallback_upload_failure_stage", func(t *testing.T) {
+		cfg, err := newSpeedTestConfig(SpeedTestModeDownloadUpload, 150, "", "", server.URL+"/simple.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.connections = 2
+		cfg.uploadPayloadBytes = 1024
+		cfg.cloudflareLatencyURL = server.URL + "/cf-latency"
+		cfg.cloudflareUploadURL = server.URL + "/cf-upload"
+
+		session := &SpeedTestSession{
+			result: SpeedTestResult{
+				ProfileKey: "cf-upload-fail",
+				Mode:       SpeedTestModeDownloadUpload,
+				Stage:      SpeedTestStagePending,
+			},
+			done: make(chan struct{}),
+		}
+		outcome, runErr := executeCloudflareFallback(context.Background(), cfg, server.Client(), session.updateProgress)
+		if runErr == nil {
+			t.Fatal("expected cloudflare fallback upload failure")
+		}
+		session.finish(outcome, runErr)
+		res := session.GetResult()
+		if res.FailureStage != SpeedTestStageUpload {
+			t.Fatalf("cloudflare fallback FailureStage = %q, want %q", res.FailureStage, SpeedTestStageUpload)
+		}
+		if res.DownloadBitsPerSecond <= 0 || res.DownloadBytes <= 0 {
+			t.Fatalf("expected download metrics preserved on cloudflare upload failure, got rate=%d bytes=%d", res.DownloadBitsPerSecond, res.DownloadBytes)
+		}
+	})
+}
+
+func TestTransferPhaseSingleWorkerEOFDoesNotAbortHealthyPhase(t *testing.T) {
+	t.Run("upload phase survives single-worker mid-phase io.EOF", func(t *testing.T) {
+		var workerAssign atomic.Int32
+		rate, transferred, err := runTransferPhase(
+			context.Background(),
+			&http.Client{},
+			SpeedTestStageUpload,
+			120*time.Millisecond,
+			2,
+			func(ctx context.Context, attempt int, total *atomic.Int64, completed *atomic.Int64) error {
+				id := workerAssign.Add(1)
+				if id == 1 && attempt == 0 {
+					// First worker succeeds once, then simulates a mid-phase EOF on next request.
+					total.Add(4096)
+					completed.Add(1)
+					return nil
+				}
+				if id == 3 {
+					return fmt.Errorf("simulated peer close: %w", io.EOF)
+				}
+				total.Add(4096)
+				completed.Add(1)
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(10 * time.Millisecond):
+					return nil
+				}
+			},
+			func(int64, int64) {},
+		)
+		if err != nil {
+			t.Fatalf("expected healthy upload phase to survive single-worker io.EOF, got %v", err)
+		}
+		if rate <= 0 || transferred <= 0 {
+			t.Fatalf("expected positive upload metrics, got rate=%d bytes=%d", rate, transferred)
+		}
+	})
+
+	t.Run("download phase survives single-worker io.EOF while sibling succeeds", func(t *testing.T) {
+		var calls atomic.Int32
+		rate, transferred, err := runTransferPhase(
+			context.Background(),
+			&http.Client{},
+			SpeedTestStageDownload,
+			120*time.Millisecond,
+			2,
+			func(ctx context.Context, attempt int, total *atomic.Int64, _ *atomic.Int64) error {
+				if calls.Add(1) == 1 {
+					return io.EOF
+				}
+				total.Add(2048)
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(10 * time.Millisecond):
+					return nil
+				}
+			},
+			func(int64, int64) {},
+		)
+		if err != nil {
+			t.Fatalf("expected healthy download phase to survive single-worker io.EOF, got %v", err)
+		}
+		if rate <= 0 || transferred <= 0 {
+			t.Fatalf("expected positive download metrics, got rate=%d bytes=%d", rate, transferred)
+		}
+	})
+}
+
+func TestSpeedTestSessionStartNilAndPreCancelledHardening(t *testing.T) {
+	t.Run("nil receiver returns error without panicking", func(t *testing.T) {
+		var s *SpeedTestSession
+		if err := s.Start(); err == nil {
+			t.Fatal("expected error from nil SpeedTestSession.Start()")
+		}
+	})
+
+	t.Run("cancelled before Start does not start box and closes done", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		var boxClosed atomic.Int32
+		session := &SpeedTestSession{
+			box: &BoxInstance{
+				closeRawBox: func(*box.Box) error {
+					boxClosed.Add(1)
+					return nil
+				},
+			},
+			ctx:    ctx,
+			cancel: cancel,
+			done:   make(chan struct{}),
+		}
+
+		err := session.Start()
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Start() err = %v, want context.Canceled", err)
+		}
+		select {
+		case <-session.done:
+		default:
+			t.Fatal("expected s.done to be closed when Start aborts on pre-cancelled session")
+		}
+		if got := boxClosed.Load(); got != 1 {
+			t.Fatalf("expected box.Close called once, got %d", got)
+		}
+		if res := session.GetResult(); !res.Done || !res.Cancelled || res.Stage != SpeedTestStageCancelled {
+			t.Fatalf("unexpected result after pre-cancelled Start: %+v", res)
+		}
+		if err := session.Close(); err != nil {
+			t.Fatalf("Close() err = %v", err)
+		}
+	})
 }

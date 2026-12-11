@@ -437,7 +437,14 @@ class BaseService {
         }
 
         fun persistStats() {
-            // TODO NEW save app stats?
+            val activeProxy = data.proxy ?: return
+            runCatching {
+                runBlocking(Dispatchers.IO) {
+                    withTimeoutOrNull(2000L) {
+                        activeProxy.persistTrafficNow()
+                    }
+                }
+            }.onFailure { Logs.w(it) }
         }
 
         // networks

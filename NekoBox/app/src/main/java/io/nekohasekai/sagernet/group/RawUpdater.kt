@@ -15,6 +15,7 @@ import io.nekohasekai.sagernet.fmt.trojan_go.parseTrojanGo
 import io.nekohasekai.sagernet.fmt.tuic.TuicBean
 import io.nekohasekai.sagernet.fmt.v2ray.StandardV2RayBean
 import io.nekohasekai.sagernet.fmt.v2ray.VMessBean
+import io.nekohasekai.sagernet.fmt.v2ray.isCertSha256Fingerprint
 import io.nekohasekai.sagernet.fmt.v2ray.isTLS
 import io.nekohasekai.sagernet.fmt.v2ray.normalizeUtlsFingerprint
 import io.nekohasekai.sagernet.fmt.v2ray.normalizeVlessEncryption
@@ -26,6 +27,7 @@ import moe.matsuri.nb4a.Protocols
 import moe.matsuri.nb4a.proxy.anytls.AnyTLSBean
 import moe.matsuri.nb4a.proxy.config.ConfigBean
 import moe.matsuri.nb4a.utils.Util
+import moe.matsuri.nb4a.utils.listByLineOrComma
 import org.ini4j.Ini
 import org.json.JSONArray
 import org.json.JSONObject
@@ -911,7 +913,14 @@ object RawUpdater : GroupUpdater() {
                     is Number -> v.toInt() != 0
                     else -> v?.toString()?.let { it.equals("true", ignoreCase = true) || it == "1" } == true
                 }
+                fun Map<*, *>.hasCertSha256Pin(key: String = "fingerprint"): Boolean = when (val v = this[key]) {
+                    is List<*> -> v.any { isCertSha256Fingerprint(it?.toString()) }
+                    else -> isCertSha256Fingerprint(v?.toString())
+                }
 
+                val explicitClientFpBeans = java.util.Collections.newSetFromMap(
+                    java.util.IdentityHashMap<StandardV2RayBean, Boolean>()
+                )
                 var skippedKnownUnsupported = 0
                 for (rawEntry in rawProxies) {
                     val proxy = rawEntry as? Map<*, *> ?: continue
@@ -920,7 +929,13 @@ object RawUpdater : GroupUpdater() {
                         val proxyType = proxy.optStr("type")?.lowercase()
                         when (proxyType) {
                             "socks5" -> {
-                                val server = proxy.optStr("server") ?: return@runCatching
+                                if (proxy.optBool("tls")) {
+                                    // SOCKS5 over TLS is unsupported; skip rather than silently downgrading to plaintext.
+                                    skippedKnownUnsupported++
+                                    return@runCatching
+                                }
+                                val server = proxy.optStr("server")?.trim()?.removeSurrounding("[", "]")
+                                    ?.takeIf { it.isNotEmpty() } ?: return@runCatching
                                 val port = proxy.optInt("port") ?: return@runCatching
                                 proxies.add(SOCKSBean().apply {
                                     serverAddress = server
@@ -932,8 +947,10 @@ object RawUpdater : GroupUpdater() {
                             }
 
                             "http" -> {
-                                val server = proxy.optStr("server") ?: return@runCatching
+                                val server = proxy.optStr("server")?.trim()?.removeSurrounding("[", "]")
+                                    ?.takeIf { it.isNotEmpty() } ?: return@runCatching
                                 val port = proxy.optInt("port") ?: return@runCatching
+                                val hasDroppedCertPin = proxy.hasCertSha256Pin()
                                 proxies.add(HttpBean().apply {
                                     serverAddress = server
                                     serverPort = port
@@ -942,12 +959,13 @@ object RawUpdater : GroupUpdater() {
                                     setTLS(proxy.optBool("tls"))
                                     sni = proxy.optStr("sni") ?: proxy.optStr("servername")
                                     name = proxy.optStr("name")
-                                    allowInsecure = proxy.optBool("skip-cert-verify")
+                                    allowInsecure = !hasDroppedCertPin && proxy.optBool("skip-cert-verify")
                                 })
                             }
 
                             "ss" -> {
-                                val server = proxy.optStr("server") ?: return@runCatching
+                                val server = proxy.optStr("server")?.trim()?.removeSurrounding("[", "]")
+                                    ?.takeIf { it.isNotEmpty() } ?: return@runCatching
                                 val port = proxy.optInt("port") ?: return@runCatching
                                 val cipher = proxy.optStr("cipher") ?: return@runCatching
                                 val ssPlugin = mutableListOf<String>()
@@ -1026,6 +1044,7 @@ object RawUpdater : GroupUpdater() {
                                 var sawPacketEncoding = false
                                 var legacyPacketAddr: Boolean? = null
                                 var legacyXudp: Boolean? = null
+                                var explicitClientFpSpecified = false
                                 // Pass 1: parse core scalar options before transport/reality sub-maps
                                 // so field ordering in YAML cannot overwrite derived settings.
                                 for ((rawKey, rawVal) in proxy) {
@@ -1090,7 +1109,10 @@ object RawUpdater : GroupUpdater() {
                                             proxy.optBool("skip-cert-verify")
 
                                         "client-fingerprint" -> rawVal?.toString()?.trim()?.let { fp ->
-                                            bean.utlsFingerprint = if (fp.equals("none", ignoreCase = true)) "" else fp
+                                            if (fp.isNotEmpty()) {
+                                                explicitClientFpSpecified = true
+                                                bean.utlsFingerprint = if (fp.equals("none", ignoreCase = true)) "" else fp
+                                            }
                                         }
 
                                         "network" -> {
@@ -1098,7 +1120,18 @@ object RawUpdater : GroupUpdater() {
                                             when (rawNetwork) {
                                                 "h2", "http" -> bean.type = "http"
                                                 "ws", "grpc", "httpupgrade", "quic", "tcp" -> bean.type = rawNetwork
-                                                "xhttp", "splithttp" -> bean.type = "xhttp"
+                                                "xhttp", "splithttp" -> {
+                                                    if (bean is VMessBean && bean.isVLESS) {
+                                                        bean.type = "xhttp"
+                                                    } else {
+                                                        skippedKnownUnsupported++
+                                                        return@runCatching
+                                                    }
+                                                }
+                                                else -> {
+                                                    skippedKnownUnsupported++
+                                                    return@runCatching
+                                                }
                                             }
                                         }
 
@@ -1264,6 +1297,12 @@ object RawUpdater : GroupUpdater() {
                                     }
                                 }
 
+                                if (proxy.hasCertSha256Pin()) {
+                                    bean.allowInsecure = false
+                                }
+                                if (explicitClientFpSpecified) {
+                                    explicitClientFpBeans.add(bean)
+                                }
                                 proxies.add(bean)
                             }
 
@@ -1363,6 +1402,12 @@ object RawUpdater : GroupUpdater() {
                                         "congestion-controller", "congestion-control" -> bean.congestionController = rawVal.toString()
                                         "skip-cert-verify" -> bean.allowInsecure = proxy.optBool(rawKey.toString())
                                         "remote-dns-resolve" -> bean.remoteDnsResolve = proxy.optBool(rawKey.toString())
+                                        "dns" -> bean.dns = when (rawVal) {
+                                            is List<*> -> rawVal.mapNotNull { it?.toString()?.trim()?.takeIf(String::isNotEmpty) }
+                                                .joinToString("\n")
+                                            is String -> rawVal.listByLineOrComma().joinToString("\n")
+                                            else -> bean.dns
+                                        }
                                     }
                                 }
                                 if (bean.serverAddress.isNullOrBlank()) return@runCatching
@@ -1400,10 +1445,14 @@ object RawUpdater : GroupUpdater() {
                                         }
 
                                         "ech-opts" -> (rawVal as? Map<*, *>)?.also { ech ->
-                                            if (ech.optBool("enable")) {
+                                            val enabled = ech.optBool("enable")
+                                            bean.enableECH = enabled
+                                            if (enabled) {
                                                 ech.optStr("config")?.trim()?.takeIf { it.isNotEmpty() }?.let { cfg ->
                                                     bean.echConfig = normalizeEchConfigPem(cfg)
                                                 }
+                                            } else {
+                                                bean.echConfig = ""
                                             }
                                         }
 
@@ -1424,6 +1473,8 @@ object RawUpdater : GroupUpdater() {
                                         "min-idle-session" -> rawVal.toString().trim().toIntOrNull()?.let {
                                             bean.minIdleSession = it
                                         }
+
+                                        "client-metadata" -> bean.clientMetadata = rawVal.toString().trim()
                                     }
                                 }
                                 if (bean.serverAddress.isNullOrBlank()) return@runCatching
@@ -1437,22 +1488,33 @@ object RawUpdater : GroupUpdater() {
                                 val bean = HysteriaBean()
                                 bean.protocolVersion = 1
                                 var hopPorts = ""
+                                var authBase64: String? = null
+                                var authString: String? = null
                                 for ((rawKey, rawVal) in proxy) {
                                     if (rawVal == null) continue
                                     when (rawKey?.toString()?.replace("_", "-")) {
                                         "name" -> bean.name = rawVal.toString()
-                                        "server" -> bean.serverAddress = rawVal.toString()
+                                        "server" -> bean.serverAddress = rawVal.toString().trim().removeSurrounding("[", "]")
                                         "port" -> bean.serverPorts = rawVal.toString()
                                         "ports" -> hopPorts = rawVal.toString()
                                         "hop-interval" -> rawVal.toString().trim().removeSuffix("s").removeSuffix("S").trim().toIntOrNull()?.takeIf { it > 0 }?.let {
                                             bean.hopInterval = it
                                         }
 
+                                        "protocol" -> when (rawVal.toString().trim().lowercase()) {
+                                            "wechat-video" -> bean.protocol = HysteriaBean.PROTOCOL_WECHAT_VIDEO
+                                            "faketcp" -> bean.protocol = HysteriaBean.PROTOCOL_FAKETCP
+                                            "udp" -> bean.protocol = HysteriaBean.PROTOCOL_UDP
+                                        }
+
                                         "obfs" -> bean.obfuscation = rawVal.toString()
 
-                                        "auth-str" -> {
-                                            bean.authPayloadType = HysteriaBean.TYPE_STRING
-                                            bean.authPayload = rawVal.toString()
+                                        "auth" -> rawVal.toString().trim().takeIf { it.isNotEmpty() }?.let {
+                                            authBase64 = it
+                                        }
+
+                                        "auth-str" -> rawVal.toString().takeIf { it.isNotEmpty() }?.let {
+                                            authString = it
                                         }
 
                                         "sni" -> bean.sni = rawVal.toString()
@@ -1486,6 +1548,16 @@ object RawUpdater : GroupUpdater() {
                                     }
                                 }
                                 if (bean.serverAddress.isNullOrBlank()) return@runCatching
+                                if (!authBase64.isNullOrEmpty()) {
+                                    bean.authPayloadType = HysteriaBean.TYPE_BASE64
+                                    bean.authPayload = authBase64
+                                } else if (!authString.isNullOrEmpty()) {
+                                    bean.authPayloadType = HysteriaBean.TYPE_STRING
+                                    bean.authPayload = authString
+                                }
+                                if (proxy.hasCertSha256Pin()) {
+                                    bean.allowInsecure = false
+                                }
                                 if (hopPorts.isNotBlank()) {
                                     bean.serverPorts = hopPorts
                                 }
@@ -1500,7 +1572,7 @@ object RawUpdater : GroupUpdater() {
                                     if (rawVal == null) continue
                                     when (rawKey?.toString()?.replace("_", "-")) {
                                         "name" -> bean.name = rawVal.toString()
-                                        "server" -> bean.serverAddress = rawVal.toString()
+                                        "server" -> bean.serverAddress = rawVal.toString().trim().removeSurrounding("[", "]")
                                         "port" -> bean.serverPorts = rawVal.toString()
                                         "ports" -> hopPorts = rawVal.toString()
                                         "hop-interval" -> rawVal.toString().trim().removeSuffix("s").removeSuffix("S").trim().toIntOrNull()?.takeIf { it > 0 }?.let {
@@ -1524,6 +1596,9 @@ object RawUpdater : GroupUpdater() {
                                     }
                                 }
                                 if (bean.serverAddress.isNullOrBlank()) return@runCatching
+                                if (proxy.hasCertSha256Pin()) {
+                                    bean.allowInsecure = false
+                                }
                                 if (hopPorts.isNotBlank()) {
                                     bean.serverPorts = hopPorts
                                 }
@@ -1540,8 +1615,8 @@ object RawUpdater : GroupUpdater() {
                                     if (rawVal == null) continue
                                     when (rawKey?.toString()?.replace("_", "-")) {
                                         "name" -> bean.name = rawVal.toString()
-                                        "server" -> bean.serverAddress = rawVal.toString()
-                                        "ip" -> ip = rawVal.toString()
+                                        "server" -> bean.serverAddress = rawVal.toString().trim().removeSurrounding("[", "]")
+                                        "ip" -> ip = rawVal.toString().trim().removeSurrounding("[", "]")
                                         "port" -> bean.serverPort = rawVal.toString().toIntOrNull() ?: return@runCatching
                                         "version" -> explicitVersion = rawVal.toString().trim().toIntOrNull()
 
@@ -1596,6 +1671,9 @@ object RawUpdater : GroupUpdater() {
                                         bean.sni = bean.serverAddress
                                     }
                                     bean.serverAddress = ip
+                                }
+                                if (proxy.hasCertSha256Pin()) {
+                                    bean.allowInsecure = false
                                 }
                                 if (bean.serverAddress.isNullOrBlank()) return@runCatching
                                 proxies.add(bean)
@@ -1684,7 +1762,7 @@ object RawUpdater : GroupUpdater() {
                             }
                         }
                         // 2. globalClientFingerprint
-                        if (it.utlsFingerprint.isNullOrBlank()) {
+                        if (it !in explicitClientFpBeans && it.utlsFingerprint.isNullOrBlank()) {
                             val globalFp = globalClientFingerprint.trim()
                             if (!it.realityPubKey.isNullOrBlank()) {
                                 it.utlsFingerprint = normalizeUtlsFingerprint(globalFp).ifEmpty { "chrome" }
@@ -1739,6 +1817,7 @@ object RawUpdater : GroupUpdater() {
                 trimmedLower.startsWith("vless://") ||
                 trimmedLower.startsWith("ss://") ||
                 trimmedLower.startsWith("ssr://") ||
+                trimmedLower.startsWith("brook://") ||
                 trimmedLower.startsWith("trojan://") ||
                 trimmedLower.startsWith("trojan-go://") ||
                 trimmedLower.startsWith("naive+") ||

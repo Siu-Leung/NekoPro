@@ -28,6 +28,7 @@ import io.nekohasekai.sagernet.database.SagerDatabase
 import io.nekohasekai.sagernet.group.ClashDnsCandidates
 import io.nekohasekai.sagernet.group.RawUpdater
 import io.nekohasekai.sagernet.group.SubscriptionConfigStore
+import io.nekohasekai.sagernet.ktx.Logs
 import io.nekohasekai.sagernet.ktx.dp2px
 import io.nekohasekai.sagernet.ktx.getColour
 import io.nekohasekai.sagernet.ktx.onMainDispatcher
@@ -280,15 +281,27 @@ object PrivateDnsDialogHelper {
         autoAdoptSwitch.setOnCheckedChangeListener { _, _ -> refreshStatusLabel() }
         refreshStatusLabel()
 
+        var isSaving = false
+        var isDetecting = false
+        var extractBtnRef: MaterialButton? = null
+
         val triggerDetectSubscriptionDns: (Boolean) -> Unit = { isAuto ->
-            loadAndPickSubscriptionDns(
-                activity = activity,
-                group = group,
-                currentManual = manualInput.text.toString(),
-                isAutoTrigger = isAuto,
-            ) { chosen ->
-                manualInput.setText(chosen)
-                refreshStatusLabel()
+            if (!isDetecting && !isSaving) {
+                isDetecting = true
+                extractBtnRef?.isEnabled = false
+                loadAndPickSubscriptionDns(
+                    activity = activity,
+                    group = group,
+                    currentManual = manualInput.text.toString(),
+                    isAutoTrigger = isAuto,
+                    onFinished = {
+                        isDetecting = false
+                        extractBtnRef?.isEnabled = !isSaving
+                    },
+                ) { chosen ->
+                    manualInput.setText(chosen)
+                    refreshStatusLabel()
+                }
             }
         }
 
@@ -307,6 +320,7 @@ object PrivateDnsDialogHelper {
                 isAllCaps = false
                 textSize = 12f
             }
+            extractBtnRef = extractBtn
             val viewConfigBtn = MaterialButton(
                 activity,
                 null,
@@ -371,18 +385,40 @@ object PrivateDnsDialogHelper {
             triggerDetectSubscriptionDns(true)
         }
 
-        dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
+        val positiveButton = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+        val neutralButton = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
+        neutralButton?.setOnClickListener {
+            if (isSaving) return@setOnClickListener
             manualInput.setText("")
             refreshStatusLabel()
         }
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+        positiveButton?.setOnClickListener {
+            if (isSaving) return@setOnClickListener
             val rawManual = manualInput.text.toString()
             if (!validateManualDnsLines(activity, rawManual)) return@setOnClickListener
+            isSaving = true
+            positiveButton.isEnabled = false
+            neutralButton?.isEnabled = false
+            extractBtnRef?.isEnabled = false
             val autoAdoptChecked = isSubscription && autoAdoptSwitch.isChecked
-            savePrivateDnsSettings(activity, group.id, rawManual, autoAdoptChecked) {
-                dialog.dismiss()
-                onSaved?.invoke()
-            }
+            savePrivateDnsSettings(
+                activity = activity,
+                groupId = group.id,
+                rawManualDns = rawManual,
+                autoAdoptEnabled = autoAdoptChecked,
+                onComplete = {
+                    dialog.dismiss()
+                    onSaved?.invoke()
+                },
+                onFinally = {
+                    isSaving = false
+                    if (dialog.isShowing) {
+                        positiveButton.isEnabled = true
+                        neutralButton?.isEnabled = true
+                        extractBtnRef?.isEnabled = !isDetecting
+                    }
+                },
+            )
         }
     }
 
@@ -407,31 +443,44 @@ object PrivateDnsDialogHelper {
         rawManualDns: String,
         autoAdoptEnabled: Boolean,
         onComplete: () -> Unit,
+        onFinally: () -> Unit,
     ) {
         runOnDefaultDispatcher {
-            val latestGroup = SagerDatabase.groupDao.getById(groupId) ?: return@runOnDefaultDispatcher
-            latestGroup.saveManualNodeDns(rawManualDns)
-            if (latestGroup.type == GroupType.SUBSCRIPTION) {
-                latestGroup.subscription?.let { sub ->
-                    sub.autoAdoptNodeDns = autoAdoptEnabled
-                    if (autoAdoptEnabled && sub.adoptedNodeDns.isNullOrBlank()) {
-                        SubscriptionConfigStore.read(groupId)?.let { cached ->
-                            val autoCandidates = RawUpdater.extractClashProxyServerNameservers(cached.content)
-                            if (autoCandidates.isNotEmpty()) {
-                                sub.adoptedNodeDns = autoCandidates.joinToString("\n")
+            var saved = false
+            try {
+                val latestGroup = SagerDatabase.groupDao.getById(groupId) ?: return@runOnDefaultDispatcher
+                latestGroup.saveManualNodeDns(rawManualDns)
+                if (latestGroup.type == GroupType.SUBSCRIPTION) {
+                    latestGroup.subscription?.let { sub ->
+                        sub.autoAdoptNodeDns = autoAdoptEnabled
+                        if (autoAdoptEnabled && sub.adoptedNodeDns.isNullOrBlank()) {
+                            SubscriptionConfigStore.read(groupId)?.let { cached ->
+                                val autoCandidates = RawUpdater.extractClashProxyServerNameservers(cached.content)
+                                if (autoCandidates.isNotEmpty()) {
+                                    sub.adoptedNodeDns = autoCandidates.joinToString("\n")
+                                }
                             }
                         }
                     }
                 }
-            }
-            GroupManager.updateGroup(latestGroup)
-            onMainDispatcher {
-                if (DataStore.serviceState.connected) {
-                    SagerNet.reloadService()
-                }
-                if (!activity.isFinishing && !activity.isDestroyed) {
-                    Toast.makeText(activity, R.string.private_dns_saved_toast, Toast.LENGTH_SHORT).show()
-                    onComplete()
+                GroupManager.updateGroup(latestGroup)
+                saved = true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Logs.w(e)
+            } finally {
+                onMainDispatcher {
+                    if (saved) {
+                        if (DataStore.serviceState.connected) {
+                            SagerNet.reloadService()
+                        }
+                        if (!activity.isFinishing && !activity.isDestroyed) {
+                            Toast.makeText(activity, R.string.private_dns_saved_toast, Toast.LENGTH_SHORT).show()
+                            onComplete()
+                        }
+                    }
+                    onFinally()
                 }
             }
         }
@@ -442,48 +491,65 @@ object PrivateDnsDialogHelper {
         group: ProxyGroup,
         currentManual: String,
         isAutoTrigger: Boolean = false,
+        onFinished: () -> Unit,
         onPicked: (String) -> Unit,
     ) {
         val link = group.subscription?.link.orEmpty()
         val updateWhenConnectedOnly = group.subscription?.updateWhenConnectedOnly == true
         activity.lifecycleScope.launch {
-            val hasCache = withContext(Dispatchers.IO) { SubscriptionConfigStore.exists(group.id) }
-            if (activity.isFinishing || activity.isDestroyed) return@launch
-            if (link.isBlank() && !hasCache) {
-                Toast.makeText(activity, R.string.group_dns_candidates_failed, Toast.LENGTH_SHORT).show()
-                return@launch
-            }
-            val needsNetworkFetch = !hasCache && link.isNotBlank() && !link.trim().startsWith("content://", ignoreCase = true)
-            val connected = DataStore.serviceState.connected
-            if (needsNetworkFetch && requiresSubscriptionFetchConfirmation(link, updateWhenConnectedOnly, connected)) {
-                if (isAutoTrigger) {
-                    // Never auto-fetch offline when updateWhenConnectedOnly is enabled or over plaintext http://.
+            var delegated = false
+            try {
+                val hasCache = withContext(Dispatchers.IO) { SubscriptionConfigStore.exists(group.id) }
+                if (activity.isFinishing || activity.isDestroyed) return@launch
+                if (link.isBlank() && !hasCache) {
+                    Toast.makeText(activity, R.string.group_dns_candidates_failed, Toast.LENGTH_SHORT).show()
                     return@launch
                 }
-                MaterialAlertDialogBuilder(activity)
-                    .setMessage(R.string.update_subscription_warning)
-                    .setPositiveButton(R.string.group_dns_candidates_load) { _, _ ->
-                        executeSubscriptionDnsInspection(
-                            activity = activity,
-                            group = group,
-                            link = link,
-                            currentManual = currentManual,
-                            forceProxy = DataStore.serviceState.connected,
-                            onPicked = onPicked,
-                        )
+                val needsNetworkFetch = !hasCache && link.isNotBlank() && !link.trim().startsWith("content://", ignoreCase = true)
+                val connected = DataStore.serviceState.connected
+                if (needsNetworkFetch && requiresSubscriptionFetchConfirmation(link, updateWhenConnectedOnly, connected)) {
+                    if (isAutoTrigger) {
+                        // Never auto-fetch offline when updateWhenConnectedOnly is enabled or over plaintext http://.
+                        return@launch
                     }
-                    .setNegativeButton(android.R.string.cancel, null)
-                    .show()
-                return@launch
+                    delegated = true
+                    var accepted = false
+                    MaterialAlertDialogBuilder(activity)
+                        .setMessage(R.string.update_subscription_warning)
+                        .setPositiveButton(R.string.group_dns_candidates_load) { _, _ ->
+                            accepted = true
+                            executeSubscriptionDnsInspection(
+                                activity = activity,
+                                group = group,
+                                link = link,
+                                currentManual = currentManual,
+                                forceProxy = DataStore.serviceState.connected,
+                                onFinished = onFinished,
+                                onPicked = onPicked,
+                            )
+                        }
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .setOnDismissListener {
+                            if (!accepted) onFinished()
+                        }
+                        .show()
+                    return@launch
+                }
+                delegated = true
+                executeSubscriptionDnsInspection(
+                    activity = activity,
+                    group = group,
+                    link = link,
+                    currentManual = currentManual,
+                    forceProxy = connected,
+                    onFinished = onFinished,
+                    onPicked = onPicked,
+                )
+            } finally {
+                if (!delegated) {
+                    onFinished()
+                }
             }
-            executeSubscriptionDnsInspection(
-                activity = activity,
-                group = group,
-                link = link,
-                currentManual = currentManual,
-                forceProxy = connected,
-                onPicked = onPicked,
-            )
         }
     }
 
@@ -493,39 +559,47 @@ object PrivateDnsDialogHelper {
         link: String,
         currentManual: String,
         forceProxy: Boolean,
+        onFinished: () -> Unit,
         onPicked: (String) -> Unit,
     ) {
-        if (activity.isFinishing || activity.isDestroyed) return
+        if (activity.isFinishing || activity.isDestroyed) {
+            onFinished()
+            return
+        }
         Toast.makeText(activity, R.string.group_dns_candidates_loading, Toast.LENGTH_SHORT).show()
         val customUa = group.subscription?.customUserAgent?.trim()?.takeIf { it.isNotEmpty() }
         activity.lifecycleScope.launch {
-            val profile = try {
-                withContext(Dispatchers.IO) {
-                    if (link.isNotBlank()) {
-                        RawUpdater.inspectSubscriptionDns(
-                            link = link,
-                            userAgents = RawUpdater.DNS_CANDIDATE_USER_AGENTS,
-                            forceProxy = forceProxy,
-                            customUserAgent = customUa,
-                            groupId = group.id,
-                            preferCached = true,
-                        )
-                    } else {
-                        val cached = SubscriptionConfigStore.read(group.id)?.content.orEmpty()
-                        ClashDnsCandidates.parseOrScanInteractive(cached)
+            try {
+                val profile = try {
+                    withContext(Dispatchers.IO) {
+                        if (link.isNotBlank()) {
+                            RawUpdater.inspectSubscriptionDns(
+                                link = link,
+                                userAgents = RawUpdater.DNS_CANDIDATE_USER_AGENTS,
+                                forceProxy = forceProxy,
+                                customUserAgent = customUa,
+                                groupId = group.id,
+                                preferCached = true,
+                            )
+                        } else {
+                            val cached = SubscriptionConfigStore.read(group.id)?.content.orEmpty()
+                            ClashDnsCandidates.parseOrScanInteractive(cached)
+                        }
                     }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                null
-            }
-            if (activity.isFinishing || activity.isDestroyed) return@launch
-            when {
-                profile == null -> Toast.makeText(activity, R.string.group_dns_candidates_failed, Toast.LENGTH_SHORT).show()
-                !profile.hasDns || profile.rows.isEmpty() ->
-                    Toast.makeText(activity, R.string.group_dns_candidates_no_dns_meta, Toast.LENGTH_LONG).show()
-                else -> showCandidatePickerDialog(activity, profile, currentManual, onPicked)
+                if (activity.isFinishing || activity.isDestroyed) return@launch
+                when {
+                    profile == null -> Toast.makeText(activity, R.string.group_dns_candidates_failed, Toast.LENGTH_SHORT).show()
+                    !profile.hasDns || profile.rows.isEmpty() ->
+                        Toast.makeText(activity, R.string.group_dns_candidates_no_dns_meta, Toast.LENGTH_LONG).show()
+                    else -> showCandidatePickerDialog(activity, profile, currentManual, onPicked)
+                }
+            } finally {
+                onFinished()
             }
         }
     }

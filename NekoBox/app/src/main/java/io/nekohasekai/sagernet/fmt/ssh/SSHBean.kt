@@ -29,7 +29,7 @@ class SSHBean : AbstractBean() {
         output.writeInt(1)
         super.serialize(output)
         output.writeString(username)
-        output.writeInt(authType!!)
+        output.writeInt(authType ?: AUTH_TYPE_NONE)
         output.writeString(password)
         output.writeString(privateKey)
         output.writeString(privateKeyPassphrase)

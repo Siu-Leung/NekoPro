@@ -94,5 +94,6 @@ func patchScript(w http.ResponseWriter, r *http.Request) {
 	}
 
 	tunnel.UpdateScript(fn)*/
-	render.NoContent(w, r)
+	render.Status(r, http.StatusNotImplemented)
+	render.JSON(w, r, newError("not implemented"))
 }

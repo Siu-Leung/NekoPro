@@ -50,7 +50,11 @@ class HysteriaSettingsActivity : ProfileSettingsActivity<HysteriaBean>() {
         serverPorts = DataStore.serverPorts
         obfuscation = DataStore.serverObfs
         authPayloadType = DataStore.serverAuthType
-        authPayload = DataStore.serverPassword
+        authPayload = if (protocolVersion == 1 && authPayloadType == HysteriaBean.TYPE_NONE) {
+            ""
+        } else {
+            DataStore.serverPassword
+        }
         protocol = normalizeHysteriaProtocolForVersion(DataStore.protocolVersion, DataStore.serverProtocolInt)
         sni = DataStore.serverSNI
         alpn = DataStore.serverALPN

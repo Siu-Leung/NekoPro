@@ -44,8 +44,15 @@ type Outbound struct {
 	clientMetadata string
 	sessionClient  *session.Client
 	closed         bool
+	closeState     *outboundCloseState
+	closeClient    func(*anytls.Client) error
 	uotClient      *uot.Client
 	logger         log.ContextLogger
+}
+
+type outboundCloseState struct {
+	done chan struct{}
+	err  error
 }
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.AnyTLSOutboundOptions) (adapter.Outbound, error) {
@@ -115,6 +122,7 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		h.sessionClient = sessionClientOf(client)
 	}
 	h.closed = false
+	h.closeState = nil
 	h.clientAccess.Unlock()
 	if scope != nil {
 		scope.Add(h.Close)
@@ -128,15 +136,33 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 
 func (h *Outbound) Close() error {
 	h.clientAccess.Lock()
+	if h.closed {
+		state := h.closeState
+		h.clientAccess.Unlock()
+		if state != nil {
+			<-state.done
+			return state.err
+		}
+		return nil
+	}
 	h.closed = true
+	state := &outboundCloseState{done: make(chan struct{})}
+	h.closeState = state
 	client := h.client
 	h.client = nil
 	h.sessionClient = nil
+	closeClient := h.closeClient
 	h.clientAccess.Unlock()
+
+	defer close(state.done)
 	if client != nil {
-		return client.Close()
+		if closeClient != nil {
+			state.err = closeClient(client)
+		} else {
+			state.err = client.Close()
+		}
 	}
-	return nil
+	return state.err
 }
 
 func (h *Outbound) InterfaceUpdated(ctx context.Context) {

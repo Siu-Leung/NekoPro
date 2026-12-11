@@ -35,8 +35,21 @@ import (
 )
 
 type masqueSession struct {
-	ipConn masque.IpConn
-	cancel context.CancelFunc
+	ipConn    masque.IpConn
+	cancel    context.CancelFunc
+	closeOnce sync.Once
+	closeFn   func()
+}
+
+func (s *masqueSession) close() {
+	s.closeOnce.Do(func() {
+		if s.cancel != nil {
+			s.cancel()
+		}
+		if s.closeFn != nil {
+			s.closeFn()
+		}
+	})
 }
 
 type Masque struct {
@@ -53,6 +66,7 @@ type Masque struct {
 	runCtx        context.Context
 	runCancel     context.CancelFunc
 	runLock       *semaphore.Weighted
+	closed        atomic.Bool
 	running       atomic.Bool
 	runDevice     atomic.Bool
 	activeSession atomic.Pointer[masqueSession]
@@ -322,7 +336,17 @@ func (w *Masque) dialQuic(ctx context.Context) (net.PacketConn, *quic.Conn, erro
 	return pc, quicConn, nil
 }
 
+func (w *Masque) closedErr() error {
+	if w.runCtx != nil && w.runCtx.Err() != nil {
+		return w.runCtx.Err()
+	}
+	return net.ErrClosed
+}
+
 func (w *Masque) run(ctx context.Context) error {
+	if w.closed.Load() || (w.runCtx != nil && w.runCtx.Err() != nil) {
+		return w.closedErr()
+	}
 	if w.running.Load() {
 		return nil
 	}
@@ -343,13 +367,13 @@ func (w *Masque) run(ctx context.Context) error {
 		}
 	}()
 
+	if w.closed.Load() || (w.runCtx != nil && w.runCtx.Err() != nil) {
+		return w.closedErr()
+	}
+
 	// double-check like sync.Once
 	if w.running.Load() {
 		return nil
-	}
-
-	if w.runCtx.Err() != nil {
-		return w.runCtx.Err()
 	}
 
 	if w.option.HandshakeTimeout > 0 {
@@ -424,6 +448,10 @@ func (w *Masque) startTunReaderOnce() {
 }
 
 func (w *Masque) startLocked(ctx context.Context) error {
+	if w.closed.Load() || (w.runCtx != nil && w.runCtx.Err() != nil) {
+		return w.closedErr()
+	}
+
 	if !w.runDevice.Load() {
 		err := w.tunDevice.Start()
 		if err != nil {
@@ -461,17 +489,7 @@ func (w *Masque) startLocked(ctx context.Context) error {
 		}
 	}
 
-	runCtx, runCancel := context.WithCancel(w.runCtx)
-	session := &masqueSession{
-		ipConn: ipConn,
-		cancel: runCancel,
-	}
-	w.activeSession.Store(session)
-	w.running.Store(true)
-
-	contextutils.AfterFunc(runCtx, func() {
-		w.activeSession.CompareAndSwap(session, nil)
-		w.running.Store(false)
+	if w.closed.Load() || (w.runCtx != nil && w.runCtx.Err() != nil) {
 		_ = ipConn.Close()
 		if closer != nil {
 			_ = closer.Close()
@@ -482,7 +500,33 @@ func (w *Masque) startLocked(ctx context.Context) error {
 		if pc != nil {
 			_ = pc.Close()
 		}
-	})
+		return w.closedErr()
+	}
+
+	runCtx, runCancel := context.WithCancel(w.runCtx)
+	var session *masqueSession
+	session = &masqueSession{
+		ipConn: ipConn,
+		cancel: runCancel,
+		closeFn: func() {
+			w.activeSession.CompareAndSwap(session, nil)
+			w.running.Store(false)
+			_ = ipConn.Close()
+			if closer != nil {
+				_ = closer.Close()
+			}
+			if quicConn != nil {
+				_ = quicConn.CloseWithError(0, "tunnel closed")
+			}
+			if pc != nil {
+				_ = pc.Close()
+			}
+		},
+	}
+	w.activeSession.Store(session)
+	w.running.Store(true)
+
+	contextutils.AfterFunc(runCtx, session.close)
 
 	w.startTunReaderOnce()
 
@@ -513,14 +557,28 @@ func (w *Masque) Close() error {
 	if w.runCancel != nil {
 		w.runCancel()
 	}
+	if w.runLock != nil {
+		_ = w.runLock.Acquire(context.Background(), 1)
+		defer w.runLock.Release(1)
+	}
+	if w.closed.Swap(true) {
+		return nil
+	}
+	if session := w.activeSession.Swap(nil); session != nil {
+		session.close()
+	}
+	w.running.Store(false)
 	if w.h2Transport != nil {
 		w.h2Transport.CloseIdleConnections()
 	}
 	if w.tunDevice != nil {
-		w.tunDevice.Close()
+		_ = w.tunDevice.Close()
 	}
 	if w.l4Client != nil {
-		w.l4Client.Close()
+		_ = w.l4Client.Close()
+	}
+	if w.resolver != nil {
+		w.resolver.ResetConnection()
 	}
 	return nil
 }

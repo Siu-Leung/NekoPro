@@ -145,8 +145,7 @@ func (t *Transport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg,
 			t.connection.Release(conn, true)
 			return nil, err
 		} else {
-			t.connection.Release(conn, true)
-			t.Reset()
+			t.connection.Invalidate(conn, err)
 			continue
 		}
 	}

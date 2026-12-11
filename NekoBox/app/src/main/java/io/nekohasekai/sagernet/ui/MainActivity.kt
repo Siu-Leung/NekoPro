@@ -237,7 +237,7 @@ class MainActivity : ThemedActivity(),
                 }
             } catch (e: Exception) {
                 onMainDispatcher {
-                    alert(e.readableMessage).show()
+                    if (!isFinishing && !isDestroyed) alert(e.readableMessage).show()
                 }
                 return
             }
@@ -249,7 +249,7 @@ class MainActivity : ThemedActivity(),
         )
         if (validatedDisplay == null) {
             onMainDispatcher {
-                alert(getString(R.string.action_import_err)).show()
+                if (!isFinishing && !isDestroyed) alert(getString(R.string.action_import_err)).show()
             }
             return
         }
@@ -258,6 +258,7 @@ class MainActivity : ThemedActivity(),
             ?: ("Subscription #" + System.currentTimeMillis())
 
         onMainDispatcher {
+            if (isFinishing || isDestroyed) return@onMainDispatcher
 
             displayFragmentWithId(R.id.nav_group)
 
@@ -286,7 +287,7 @@ class MainActivity : ThemedActivity(),
                 ?: error(getString(R.string.no_proxies_found))
         } catch (e: Exception) {
             onMainDispatcher {
-                alert(e.readableMessage).show()
+                if (!isFinishing && !isDestroyed) alert(e.readableMessage).show()
             }
             return
         }
@@ -325,6 +326,7 @@ class MainActivity : ThemedActivity(),
         profiles.forEach { ProfileManager.createProfile(targetId, it) }
 
         onMainDispatcher {
+            if (isFinishing || isDestroyed) return@onMainDispatcher
             displayFragmentWithId(R.id.nav_configuration)
 
             snackbar(resources.getQuantityString(R.plurals.added, profiles.size, profiles.size)).show()

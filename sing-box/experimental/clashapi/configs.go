@@ -1,6 +1,7 @@
 package clashapi
 
 import (
+	"encoding/json"
 	"net/http"
 
 	"github.com/sagernet/sing-box/log"
@@ -52,20 +53,36 @@ func getConfigs(server *Server, logFactory log.Factory) func(w http.ResponseWrit
 
 func patchConfigs(server *Server) func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var newConfig configSchema
-		err := render.DecodeJSON(r.Body, &newConfig)
-		if err != nil {
+		var payload map[string]json.RawMessage
+		err := render.DecodeJSON(r.Body, &payload)
+		if err != nil || payload == nil {
 			render.Status(r, http.StatusBadRequest)
 			render.JSON(w, r, ErrBadRequest)
 			return
 		}
-		if newConfig.Mode != "" {
-			server.clashMode.SetMode(newConfig.Mode)
+		for key := range payload {
+			if key != "mode" {
+				render.Status(r, http.StatusBadRequest)
+				render.JSON(w, r, newError("only mode can be updated at runtime"))
+				return
+			}
+		}
+		if rawMode, hasMode := payload["mode"]; hasMode {
+			var mode string
+			if err := json.Unmarshal(rawMode, &mode); err != nil {
+				render.Status(r, http.StatusBadRequest)
+				render.JSON(w, r, ErrBadRequest)
+				return
+			}
+			if mode != "" {
+				server.clashMode.SetMode(mode)
+			}
 		}
 		render.NoContent(w, r)
 	}
 }
 
 func updateConfigs(w http.ResponseWriter, r *http.Request) {
-	render.NoContent(w, r)
+	render.Status(r, http.StatusNotImplemented)
+	render.JSON(w, r, newError("not implemented"))
 }

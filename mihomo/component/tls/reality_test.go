@@ -6,8 +6,12 @@ import (
 	"crypto/rand"
 	"crypto/sha512"
 	"crypto/x509"
+	"io"
+	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	utls "github.com/metacubex/utls"
 )
@@ -81,4 +85,93 @@ func TestRealityVerifierInvalidSignatureRejectsUntrustedCert(t *testing.T) {
 	if verifier.verified {
 		t.Fatal("expected verifier.verified to remain false")
 	}
+}
+
+type trackingCloseConn struct {
+	net.Conn
+	closed atomic.Bool
+}
+
+func (c *trackingCloseConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+func TestRealityClientFallbackBoundedOnTarpitServer(t *testing.T) {
+	if realityFallbackTimeout != 10*time.Second {
+		t.Fatalf("realityFallbackTimeout = %v, want 10s", realityFallbackTimeout)
+	}
+
+	t.Run("silent TCP tarpit exits within timeout and closes socket", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer ln.Close()
+
+		serverDone := make(chan struct{})
+		go func() {
+			defer close(serverDone)
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			// Drain client bytes forever without ever sending a response (tarpit).
+			_, _ = io.Copy(io.Discard, conn)
+		}()
+
+		rawConn, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		tracked := &trackingCloseConn{Conn: rawConn}
+
+		done := make(chan struct{})
+		start := time.Now()
+		go func() {
+			defer close(done)
+			realityClientFallbackWithTimeout(tracked, "example.com", utls.HelloChrome_Auto, 150*time.Millisecond)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			_ = rawConn.Close()
+			t.Fatal("realityClientFallback leaked goroutine on silent TCP tarpit")
+		}
+		if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+			t.Fatalf("realityClientFallback took too long on tarpit: %v", elapsed)
+		}
+		if !tracked.closed.Load() {
+			t.Fatal("expected realityClientFallback to close uConn on timeout")
+		}
+		select {
+		case <-serverDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected server connection to observe EOF after uConn closed")
+		}
+	})
+
+	t.Run("blocked write tarpit exits within timeout and closes socket", func(t *testing.T) {
+		clientSide, serverSide := net.Pipe()
+		defer serverSide.Close()
+		tracked := &trackingCloseConn{Conn: clientSide}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			realityClientFallbackWithTimeout(tracked, "example.com", utls.HelloChrome_Auto, 150*time.Millisecond)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			_ = serverSide.Close()
+			t.Fatal("realityClientFallback leaked goroutine on blocked-write tarpit")
+		}
+		if !tracked.closed.Load() {
+			t.Fatal("expected realityClientFallback to close uConn on blocked-write timeout")
+		}
+	})
 }

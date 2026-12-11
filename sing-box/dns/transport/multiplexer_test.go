@@ -669,3 +669,228 @@ func TestMultiplexerEDNS0TCPKeepalive(t *testing.T) {
 		t.Fatalf("expected subsequent zero timeout response to disable further reuse, accepted %d", got)
 	}
 }
+
+func TestMultiplexerSingleQueryTimeoutDoesNotAbortConcurrentQuery(t *testing.T) {
+	t.Parallel()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	healthyArrived := make(chan struct{})
+	slowArrived := make(chan struct{})
+	releaseHealthy := make(chan struct{})
+	firstConnClosed := make(chan struct{})
+	var accepted atomic.Int32
+
+	go func() {
+		for {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			connNum := accepted.Add(1)
+			go func(c net.Conn, idx int32) {
+				defer c.Close()
+				if idx == 1 {
+					defer close(firstConnClosed)
+				}
+				for {
+					request, readErr := ReadMessage(c)
+					if readErr != nil {
+						return
+					}
+					switch request.Question[0].Name {
+					case "slow.example.com.":
+						close(slowArrived)
+						// Never reply to slow.example.com.
+					case "healthy.example.com.":
+						close(healthyArrived)
+						go func(req *mDNS.Msg) {
+							<-releaseHealthy
+							resp := new(mDNS.Msg)
+							resp.SetReply(req)
+							_ = WriteMessage(c, req.Id, resp)
+						}(request)
+					default:
+						resp := new(mDNS.Msg)
+						resp.SetReply(request)
+						_ = WriteMessage(c, request.Id, resp)
+					}
+				}
+			}(conn, connNum)
+		}
+	}()
+
+	multiplexer := newQueryMultiplexer(queryMultiplexerOptions{
+		dial: func(ctx context.Context) (net.Conn, error) {
+			return net.Dial("tcp", listener.Addr().String())
+		},
+		write: func(conn net.Conn, message *mDNS.Msg, queryId uint16) error {
+			return WriteMessage(conn, queryId, message)
+		},
+		readNext: func(conn net.Conn) (*mDNS.Msg, error) {
+			return ReadMessage(conn)
+		},
+		retryReadError: true,
+	})
+	defer multiplexer.Close()
+
+	// Start healthy query (long deadline) on conn1.
+	healthyMsg := new(mDNS.Msg)
+	healthyMsg.SetQuestion("healthy.example.com.", mDNS.TypeA)
+	healthyDone := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_, exErr := multiplexer.Exchange(ctx, healthyMsg)
+		healthyDone <- exErr
+	}()
+
+	select {
+	case <-healthyArrived:
+	case <-time.After(time.Second):
+		t.Fatal("healthy query did not reach server")
+	}
+
+	// Start slow query (short deadline) on the SAME conn1 (readEpoch == 0).
+	slowMsg := new(mDNS.Msg)
+	slowMsg.SetQuestion("slow.example.com.", mDNS.TypeA)
+	slowCtx, slowCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	_, slowErr := multiplexer.Exchange(slowCtx, slowMsg)
+	slowCancel()
+	if !errors.Is(slowErr, context.DeadlineExceeded) {
+		t.Fatalf("slow query err = %v, want context.DeadlineExceeded", slowErr)
+	}
+	<-slowArrived
+
+	if got := accepted.Load(); got != 1 {
+		t.Fatalf("expected slow and healthy queries to share conn1, accepted = %d", got)
+	}
+
+	// New query after slow timeout must dial a fresh conn2 because conn1 was retired.
+	freshMsg := new(mDNS.Msg)
+	freshMsg.SetQuestion("fresh.example.com.", mDNS.TypeA)
+	freshCtx, freshCancel := context.WithTimeout(context.Background(), time.Second)
+	_, freshErr := multiplexer.Exchange(freshCtx, freshMsg)
+	freshCancel()
+	if freshErr != nil {
+		t.Fatalf("fresh query failed: %v", freshErr)
+	}
+	if got := accepted.Load(); got != 2 {
+		t.Fatalf("expected fresh query to dial conn2, accepted = %d", got)
+	}
+
+	// Healthy query on conn1 must still be alive and succeed when server replies.
+	select {
+	case hErr := <-healthyDone:
+		t.Fatalf("healthy query finished prematurely with error: %v", hErr)
+	default:
+	}
+
+	close(releaseHealthy)
+	select {
+	case hErr := <-healthyDone:
+		if hErr != nil {
+			t.Fatalf("healthy query failed: %v", hErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("healthy query did not finish")
+	}
+
+	// Once the last in-flight query finishes on retired conn1, conn1 must be closed cleanly.
+	select {
+	case <-firstConnClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("retired conn1 was not closed after its last in-flight query completed")
+	}
+}
+
+func TestMultiplexerConnInvalidationRetriesHealthyQuery(t *testing.T) {
+	t.Parallel()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	firstQueryArrived := make(chan struct{})
+	var accepted atomic.Int32
+	go func() {
+		for {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			connNum := accepted.Add(1)
+			go func(c net.Conn, idx int32) {
+				defer c.Close()
+				for {
+					request, readErr := ReadMessage(c)
+					if readErr != nil {
+						return
+					}
+					if idx == 1 {
+						close(firstQueryArrived)
+						// Hold conn1 without replying until invalidated.
+						_, _ = io.Copy(io.Discard, c)
+						return
+					}
+					resp := new(mDNS.Msg)
+					resp.SetReply(request)
+					_ = WriteMessage(c, request.Id, resp)
+				}
+			}(conn, connNum)
+		}
+	}()
+
+	var firstConn atomic.Pointer[multiplexConn]
+	multiplexer := newQueryMultiplexer(queryMultiplexerOptions{
+		dial: func(ctx context.Context) (net.Conn, error) {
+			return net.Dial("tcp", listener.Addr().String())
+		},
+		write: func(conn net.Conn, message *mDNS.Msg, queryId uint16) error {
+			if mc, ok := conn.(*multiplexConn); ok {
+				firstConn.CompareAndSwap(nil, mc)
+			}
+			return WriteMessage(conn, queryId, message)
+		},
+		readNext: func(conn net.Conn) (*mDNS.Msg, error) {
+			return ReadMessage(conn)
+		},
+		retryReadError: false,
+	})
+	defer multiplexer.Close()
+
+	healthyMsg := new(mDNS.Msg)
+	healthyMsg.SetQuestion("retry-me.example.com.", mDNS.TypeA)
+	healthyDone := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_, exErr := multiplexer.Exchange(ctx, healthyMsg)
+		healthyDone <- exErr
+	}()
+
+	select {
+	case <-firstQueryArrived:
+	case <-time.After(time.Second):
+		t.Fatal("query did not arrive on conn1")
+	}
+
+	// Simulate conn1 being invalidated with another caller's DeadlineExceeded.
+	multiplexer.connection.Invalidate(firstConn.Load(), context.DeadlineExceeded)
+
+	select {
+	case hErr := <-healthyDone:
+		if hErr != nil {
+			t.Fatalf("healthy query failed instead of retrying on fresh conn: %v", hErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("healthy query did not complete after retry")
+	}
+	if got := accepted.Load(); got != 2 {
+		t.Fatalf("expected retry on fresh conn2, accepted = %d", got)
+	}
+}

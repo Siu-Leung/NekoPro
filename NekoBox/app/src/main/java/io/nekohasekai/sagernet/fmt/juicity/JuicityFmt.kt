@@ -28,12 +28,12 @@ fun parseJuicity(url: String): JuicityBean {
             sni = it
         }
         link.queryParameter("pinned_certchain_sha256")?.let {
-            normalizePinnedCertChainHash(it)?.let { hash ->
+            normalizePinnedCertChainHash(it.replace(' ', '+'))?.let { hash ->
                 pinnedCertchainSha256 = hash
             }
         }
-        link.queryParameter("allow_insecure")?.let {
-            if (it == "1" || it == "true") allowInsecure = true
+        (link.queryParameter("allow_insecure") ?: link.queryParameter("insecure"))?.let {
+            if (it == "1" || it.equals("true", ignoreCase = true)) allowInsecure = true
         }
         link.queryParameter("congestion_control")?.takeIf { it.isNotBlank() }?.let {
             congestionControl = it

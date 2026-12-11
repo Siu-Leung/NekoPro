@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -91,7 +92,7 @@ func TestWebSocketMonitorFrameLimitAndWriteDeadline(t *testing.T) {
 		serverConn, clientConn := net.Pipe()
 		defer clientConn.Close()
 
-		done := monitorWebSocketClient(serverConn)
+		done := monitorWebSocketClient(newWSConnWriter(serverConn))
 
 		oversized := bytes.Repeat([]byte("A"), int(maxWebSocketClientFrameBytes)+64)
 		go func() {
@@ -111,12 +112,13 @@ func TestWebSocketMonitorFrameLimitAndWriteDeadline(t *testing.T) {
 		defer clientConn.Close()
 
 		tracked := &deadlineTrackingConn{Conn: serverConn}
+		writer := newWSConnWriter(tracked)
 		go func() {
 			_, _, _ = wsutil.ReadServerData(clientConn)
 		}()
 
 		before := time.Now()
-		if err := writeWebSocketServerText(tracked, []byte(`{"ok":true}`)); err != nil {
+		if err := writeWebSocketServerText(writer, []byte(`{"ok":true}`)); err != nil {
 			t.Fatalf("writeWebSocketServerText: %v", err)
 		}
 		tracked.mu.Lock()
@@ -124,6 +126,86 @@ func TestWebSocketMonitorFrameLimitAndWriteDeadline(t *testing.T) {
 		tracked.mu.Unlock()
 		if wd.IsZero() || wd.Before(before.Add(5*time.Second)) {
 			t.Fatalf("unexpected write deadline %v (before=%v)", wd, before)
+		}
+	})
+
+	t.Run("concurrent server text and client ping frames never race or interleave", func(t *testing.T) {
+		serverConn, clientConn := net.Pipe()
+		defer clientConn.Close()
+
+		tracked := &deadlineTrackingConn{Conn: serverConn}
+		writer := newWSConnWriter(tracked)
+		done := monitorWebSocketClient(writer)
+
+		const messageCount = 64
+		const pingCount = 64
+		expectedText := bytes.Repeat([]byte("x"), 256)
+
+		readErrCh := make(chan error, 1)
+		var textSeen, pongSeen atomic.Int32
+		go func() {
+			for textSeen.Load() < messageCount || pongSeen.Load() < pingCount {
+				frame, err := ws.ReadFrame(clientConn)
+				if err != nil {
+					readErrCh <- err
+					return
+				}
+				switch frame.Header.OpCode {
+				case ws.OpText:
+					if !bytes.Equal(frame.Payload, expectedText) {
+						readErrCh <- newError("corrupted text frame")
+						return
+					}
+					textSeen.Add(1)
+				case ws.OpPong:
+					if string(frame.Payload) != "ping-payload" {
+						readErrCh <- newError("corrupted pong frame")
+						return
+					}
+					pongSeen.Add(1)
+				default:
+					readErrCh <- newError("unexpected opcode")
+					return
+				}
+			}
+			readErrCh <- nil
+		}()
+
+		var sendWG sync.WaitGroup
+		sendWG.Add(2)
+		go func() {
+			defer sendWG.Done()
+			for range messageCount {
+				if err := writeWebSocketServerText(writer, expectedText); err != nil {
+					t.Errorf("writeWebSocketServerText: %v", err)
+					return
+				}
+			}
+		}()
+		go func() {
+			defer sendWG.Done()
+			for range pingCount {
+				if err := wsutil.WriteClientMessage(clientConn, ws.OpPing, []byte("ping-payload")); err != nil {
+					t.Errorf("WriteClientMessage ping: %v", err)
+					return
+				}
+			}
+		}()
+
+		select {
+		case err := <-readErrCh:
+			if err != nil {
+				t.Fatalf("client read error: %v (text=%d, pong=%d)", err, textSeen.Load(), pongSeen.Load())
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for frames (text=%d, pong=%d)", textSeen.Load(), pongSeen.Load())
+		}
+		sendWG.Wait()
+		_ = clientConn.Close()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("monitorWebSocketClient did not exit after client close")
 		}
 	})
 }

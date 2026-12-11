@@ -71,6 +71,7 @@ class ConfigBuildResult(
     val tagToProfileId: Map<String, Long> = profileTagMap.entries.associate { (id, tag) -> tag to id },
     val selectorGroupMetaDigest: String = "",
     val referencedProfileIds: Set<Long> = emptySet(),
+    val selectorCandidateTags: Set<String>? = null,
 ) {
     data class IndexEntity(var chain: LinkedHashMap<Int, ProxyEntity>)
 }
@@ -95,8 +96,9 @@ fun buildConfig(
         }
     }
 
-    val trafficMap = HashMap<String, List<ProxyEntity>>()
+    val trafficMap = LinkedHashMap<String, List<ProxyEntity>>()
     val tagMap = HashMap<Long, String>()
+    val selectorCandidateTags = LinkedHashSet<String>()
     val profileConfigDigests = HashMap<Long, String>()
     val resolvedChainHops = HashMap<Long, List<ProxyEntity>>()
     val referencedProfileIds = LinkedHashSet<Long>().apply {
@@ -697,11 +699,13 @@ fun buildConfig(
                     profileConfigDigests[it.id] = computeProfileConfigDigest(it, resolvedChainHops[it.id].orEmpty())
                 }
             }
+            val selectorOutbounds = list.mapNotNull { tagMap[it.id] }
+            selectorCandidateTags.addAll(selectorOutbounds)
             outbounds.add(0, Outbound_SelectorOptions().apply {
                 type = "selector"
                 tag = TAG_PROXY
                 default_ = tagMap[proxy.id]
-                outbounds = list.mapNotNull { tagMap[it.id] }
+                outbounds = selectorOutbounds
             })
         } else {
             buildChain(0, proxy)
@@ -721,6 +725,8 @@ fun buildConfig(
                     .getOrNull()
             }
         }
+        // Any outbound explicitly targeted by a routing rule must stay active for traffic metering even if unselected in the selector.
+        extraProxies.keys.mapNotNull { tagMap[it] }.forEach { selectorCandidateTags.remove(it) }
 
         // apply user rules
         for (rule in extraRules) {
@@ -969,21 +975,7 @@ fun buildConfig(
             // built-in DNS rules (insert after sniff so protocol=["dns"] can match sniffed DNS)
             val hijackInsertIndex = if (needSniff) 1 else 0
             route.rules.addAll(hijackInsertIndex, buildHijackDnsRouteRules())
-            if (DataStore.bypassLanInCore) {
-                route.rules.add(Rule_DefaultOptions().apply {
-                    outbound = TAG_BYPASS
-                    ip_is_private = true
-                })
-            }
-            // block mcast (split into two rules so dst and src are OR'd rather than AND'd)
-            route.rules.add(Rule_DefaultOptions().apply {
-                ip_cidr = listOf("224.0.0.0/3", "ff00::/8")
-                action = "reject"
-            })
-            route.rules.add(Rule_DefaultOptions().apply {
-                source_ip_cidr = listOf("224.0.0.0/3", "ff00::/8")
-                action = "reject"
-            })
+            route.rules.addAll(buildLanAndMulticastRouteRules(DataStore.bypassLanInCore))
             // FakeDNS server (1.14 typed fakeip server format)
             if (useFakeDns) {
                 dns.servers.add(DNSServerOptions().apply {
@@ -1023,10 +1015,31 @@ fun buildConfig(
             tagToProfileId = tagMap.entries.associate { (id, tag) -> tag to id },
             selectorGroupMetaDigest = if (buildSelector) computeGroupMetaDigest(group) else "",
             referencedProfileIds = referencedProfileIds.toSet(),
+            selectorCandidateTags = if (buildSelector) selectorCandidateTags.toSet() else null,
         )
     }
 
 }
+
+internal fun buildLanAndMulticastRouteRules(bypassLanInCore: Boolean): List<Rule_DefaultOptions> =
+    buildList {
+        // block mcast (split into two rules so dst and src are OR'd rather than AND'd)
+        // Must precede bypassLanInCore (ip_is_private = true) so multicast packets are rejected rather than bypassed.
+        add(Rule_DefaultOptions().apply {
+            ip_cidr = listOf("224.0.0.0/3", "ff00::/8")
+            action = "reject"
+        })
+        add(Rule_DefaultOptions().apply {
+            source_ip_cidr = listOf("224.0.0.0/3", "ff00::/8")
+            action = "reject"
+        })
+        if (bypassLanInCore) {
+            add(Rule_DefaultOptions().apply {
+                outbound = TAG_BYPASS
+                ip_is_private = true
+            })
+        }
+    }
 
 internal val RESERVED_OUTBOUND_TAGS: Set<String> = setOf(
     TAG_PROXY,

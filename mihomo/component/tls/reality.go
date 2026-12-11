@@ -15,6 +15,7 @@ import (
 	"errors"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/log"
@@ -131,8 +132,16 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
 	}
 }
 
+const realityFallbackTimeout = 10 * time.Second
+
 func realityClientFallback(uConn net.Conn, serverName string, fingerprint utls.ClientHelloID) {
+	realityClientFallbackWithTimeout(uConn, serverName, fingerprint, realityFallbackTimeout)
+}
+
+func realityClientFallbackWithTimeout(uConn net.Conn, serverName string, fingerprint utls.ClientHelloID, timeout time.Duration) {
 	defer uConn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
 	// use h2c mode to disallow the net/http fallback to http1.1
 	//
 	// Note that this usage is only applicable to our own net/http fork.
@@ -140,15 +149,30 @@ func realityClientFallback(uConn net.Conn, serverName string, fingerprint utls.C
 	// see: https://github.com/golang/go/issues/79293#issuecomment-4426393534
 	protocols := new(http.Protocols)
 	protocols.SetUnencryptedHTTP2(true)
-	client := http.Client{
-		Transport: &http.Transport{
-			DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return uConn, nil
-			},
-			Protocols: protocols,
+	var dialOnce sync.Once
+	transport := &http.Transport{
+		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			var conn net.Conn
+			dialOnce.Do(func() {
+				conn = uConn
+			})
+			if conn == nil {
+				return nil, net.ErrClosed
+			}
+			return conn, nil
 		},
+		Protocols:             protocols,
+		ResponseHeaderTimeout: timeout,
 	}
-	request, err := http.NewRequest("GET", "https://"+serverName, nil)
+	client := http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+	}
+	defer func() {
+		client.CloseIdleConnections()
+		transport.CloseHttp2Connections()
+	}()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+serverName, nil)
 	if err != nil {
 		return
 	}
@@ -161,7 +185,6 @@ func realityClientFallback(uConn net.Conn, serverName string, fingerprint utls.C
 	//_, _ = io.Copy(io.Discard, response.Body)
 	time.Sleep(time.Duration(5+randv2.IntN(10)) * time.Second)
 	response.Body.Close()
-	client.CloseIdleConnections()
 }
 
 type realityVerifier struct {

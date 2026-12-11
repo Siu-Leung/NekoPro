@@ -260,13 +260,15 @@ fun Fragment.needRestart() {
 }
 
 fun triggerFullRestart(ctx: Context) {
+    val appCtx = ctx.applicationContext ?: ctx
     runOnDefaultDispatcher {
         SagerNet.stopService()
         delay(500)
         SagerConnection.restartingApp = true
         val connection = SagerConnection(SagerConnection.CONNECTION_ID_RESTART_BG)
-        connection.connect(ctx, RestartCallback {
-            ProcessPhoenix.triggerRebirth(ctx, Intent(ctx, MainActivity::class.java))
+        connection.connect(appCtx, RestartCallback {
+            connection.disconnect(appCtx)
+            ProcessPhoenix.triggerRebirth(appCtx, Intent(appCtx, MainActivity::class.java))
         })
     }
 }

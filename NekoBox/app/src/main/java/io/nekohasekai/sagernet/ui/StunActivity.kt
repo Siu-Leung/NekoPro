@@ -13,6 +13,7 @@ import libcore.Libcore
 class StunActivity : ThemedActivity() {
 
     private lateinit var binding: LayoutStunBinding
+    private var testing = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -31,10 +32,14 @@ class StunActivity : ThemedActivity() {
     }
 
     fun doTest() {
+        if (testing) return
+        val server = binding.natStunServer.text?.toString().orEmpty()
+        testing = true
+        binding.stunTest.isEnabled = false
         binding.waitLayout.isVisible = true
         runOnDefaultDispatcher {
             val result = try {
-                val _result = Libcore.stunTest(binding.natStunServer.text.toString())
+                val _result = Libcore.stunTest(server)
                 if (_result != null && _result.success) {
                     _result.text
                 } else {
@@ -42,23 +47,23 @@ class StunActivity : ThemedActivity() {
                 }
             } catch (e: Exception) {
                 onMainDispatcher {
+                    testing = false
                     if (isFinishing || isDestroyed) return@onMainDispatcher
+                    binding.waitLayout.isVisible = false
+                    binding.stunTest.isEnabled = true
                     AlertDialog.Builder(this@StunActivity)
                         .setTitle(R.string.error_title)
                         .setMessage(moe.matsuri.nb4a.Protocols.sanitizeErrorMessage(e.readableMessage))
-                        .setPositiveButton(android.R.string.ok) { _, _ ->
-                            finish()
-                        }
-                        .setOnCancelListener {
-                            finish()
-                        }
+                        .setPositiveButton(android.R.string.ok, null)
                         .runCatching { show() }
                 }
                 return@runOnDefaultDispatcher
             }
             onMainDispatcher {
+                testing = false
                 if (isFinishing || isDestroyed) return@onMainDispatcher
                 binding.waitLayout.isVisible = false
+                binding.stunTest.isEnabled = true
                 binding.natResult.text = result
             }
         }

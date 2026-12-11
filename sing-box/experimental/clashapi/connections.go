@@ -148,7 +148,8 @@ func getConnections(ctx context.Context, trafficManager *trafficcontrol.Manager)
 			return
 		}
 		defer conn.Close()
-		clientDone := monitorWebSocketClient(conn)
+		wsWriter := newWSConnWriter(conn)
+		clientDone := monitorWebSocketClient(wsWriter)
 
 		buf := &bytes.Buffer{}
 		sendSnapshot := func() error {
@@ -157,7 +158,7 @@ func getConnections(ctx context.Context, trafficManager *trafficcontrol.Manager)
 			if encodeErr != nil {
 				return encodeErr
 			}
-			return writeWebSocketServerText(conn, buf.Bytes())
+			return writeWebSocketServerText(wsWriter, buf.Bytes())
 		}
 
 		if err = sendSnapshot(); err != nil {

@@ -4,6 +4,7 @@ import io.nekohasekai.sagernet.SagerNet
 import io.nekohasekai.sagernet.utils.atomicReplaceFile
 import io.nekohasekai.sagernet.utils.posixAtomicRename
 import io.nekohasekai.sagernet.utils.posixChmodOwnerOnly
+import kotlinx.coroutines.asContextElement
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -13,6 +14,8 @@ import java.nio.channels.FileLock
 import java.util.Properties
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.coroutines.CoroutineContext
 
 /**
  * Metadata and raw body of a locally persisted subscription configuration snapshot,
@@ -414,21 +417,25 @@ class SubscriptionConfigFileStore internal constructor(
 
     internal class HeldCrossProcessLock internal constructor(
         private val lockState: ProcessFileLockState,
+        private val ownerToken: Any,
     ) : AutoCloseable {
         private val closed = AtomicBoolean(false)
         override fun close() {
             if (closed.compareAndSet(false, true)) {
-                lockState.release()
+                lockState.release(ownerToken)
             }
         }
     }
 
-    internal fun acquireCrossProcessLock(groupId: Long): HeldCrossProcessLock {
+    internal fun acquireCrossProcessLock(
+        groupId: Long,
+        ownerToken: Any = currentLockOwner(),
+    ): HeldCrossProcessLock {
         require(groupId > 0L) { "groupId must be positive" }
         ensureDirectory()
         val lf = lockFile(groupId)
         val lockState = lockStateFor(lf)
-        lockState.acquire {
+        lockState.acquire(ownerToken) {
             ensureDirectory()
             if (!lf.exists()) {
                 runCatching { lf.createNewFile() }
@@ -436,29 +443,26 @@ class SubscriptionConfigFileStore internal constructor(
             restrictToOwner(lf, allowExecute = false)
             lf
         }
-        return HeldCrossProcessLock(lockState)
+        return HeldCrossProcessLock(lockState, ownerToken)
     }
 
     private inline fun <T> withGroupLock(groupId: Long, block: () -> T): T {
         ensureDirectory()
         val lf = lockFile(groupId)
-        val lockKey = runCatching { lf.canonicalPath }.getOrDefault(lf.absolutePath)
-        val jvmMutex = JVM_GROUP_LOCKS.getOrPut(lockKey) { Any() }
-        val lockState = FILE_LOCK_STATES.getOrPut(lockKey) { ProcessFileLockState() }
-        return synchronized(jvmMutex) {
-            lockState.acquire {
-                ensureDirectory()
-                if (!lf.exists()) {
-                    runCatching { lf.createNewFile() }
-                }
-                restrictToOwner(lf, allowExecute = false)
-                lf
+        val lockState = lockStateFor(lf)
+        val ownerToken = currentLockOwner()
+        lockState.acquire(ownerToken) {
+            ensureDirectory()
+            if (!lf.exists()) {
+                runCatching { lf.createNewFile() }
             }
-            try {
-                block()
-            } finally {
-                lockState.release()
-            }
+            restrictToOwner(lf, allowExecute = false)
+            lf
+        }
+        return try {
+            block()
+        } finally {
+            lockState.release(ownerToken)
         }
     }
 
@@ -489,15 +493,26 @@ class SubscriptionConfigFileStore internal constructor(
     }
 
     internal class ProcessFileLockState {
-        private val guard = Any()
-        private var refCount = 0
+        private val guard = ReentrantLock()
+        private val released = guard.newCondition()
+        private var owner: Any? = null
+        private var depth = 0
         private var raf: RandomAccessFile? = null
         private var fileLock: FileLock? = null
 
-        fun acquire(prepareLockFile: () -> File) {
-            synchronized(guard) {
-                if (refCount > 0) {
-                    refCount++
+        fun acquire(ownerToken: Any = Thread.currentThread(), prepareLockFile: () -> File) {
+            var interrupted = false
+            guard.lock()
+            try {
+                while (owner != null && owner !== ownerToken) {
+                    try {
+                        released.await()
+                    } catch (_: InterruptedException) {
+                        interrupted = true
+                    }
+                }
+                if (owner === ownerToken) {
+                    depth++
                     return
                 }
                 val lf = prepareLockFile()
@@ -506,26 +521,38 @@ class SubscriptionConfigFileStore internal constructor(
                     openedRaf.channel.lock()
                 } catch (t: Throwable) {
                     runCatching { openedRaf.close() }
+                    released.signalAll()
                     throw t
                 }
                 raf = openedRaf
                 fileLock = acquiredLock
-                refCount = 1
+                owner = ownerToken
+                depth = 1
+            } finally {
+                guard.unlock()
+                if (interrupted) {
+                    Thread.currentThread().interrupt()
+                }
             }
         }
 
-        fun release() {
-            synchronized(guard) {
-                if (refCount <= 0) return
-                refCount--
-                if (refCount == 0) {
+        fun release(ownerToken: Any = Thread.currentThread()) {
+            guard.lock()
+            try {
+                if (owner !== ownerToken || depth <= 0) return
+                depth--
+                if (depth == 0) {
                     val fl = fileLock
                     val r = raf
                     fileLock = null
                     raf = null
+                    owner = null
                     runCatching { fl?.release() }
                     runCatching { r?.close() }
+                    released.signalAll()
                 }
+            } finally {
+                guard.unlock()
             }
         }
     }
@@ -533,8 +560,27 @@ class SubscriptionConfigFileStore internal constructor(
     companion object {
         const val MAX_CONFIG_BYTES = 8 * 1024 * 1024
         const val LOCAL_EDIT_USER_AGENT = "local-edit"
-        private val JVM_GROUP_LOCKS = ConcurrentHashMap<String, Any>()
         private val FILE_LOCK_STATES = ConcurrentHashMap<String, ProcessFileLockState>()
+        private val ACTIVE_LOCK_OWNER = ThreadLocal<Any?>()
+
+        internal fun currentLockOwner(): Any = ACTIVE_LOCK_OWNER.get() ?: Thread.currentThread()
+
+        internal fun commitLockContext(ownerToken: Any): CoroutineContext =
+            ACTIVE_LOCK_OWNER.asContextElement(ownerToken)
+
+        internal inline fun <T> withActiveLockOwner(ownerToken: Any, block: () -> T): T {
+            val prev = ACTIVE_LOCK_OWNER.get()
+            ACTIVE_LOCK_OWNER.set(ownerToken)
+            return try {
+                block()
+            } finally {
+                if (prev == null) {
+                    ACTIVE_LOCK_OWNER.remove()
+                } else {
+                    ACTIVE_LOCK_OWNER.set(prev)
+                }
+            }
+        }
     }
 }
 

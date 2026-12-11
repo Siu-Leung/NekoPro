@@ -39,6 +39,7 @@ import io.nekohasekai.sagernet.ui.profile.*
 import moe.matsuri.nb4a.SingBoxOptions.MultiplexOptions
 import moe.matsuri.nb4a.proxy.anytls.AnyTLSBean
 import moe.matsuri.nb4a.proxy.anytls.AnyTLSSettingsActivity
+import moe.matsuri.nb4a.proxy.anytls.canExportStandardUri
 import moe.matsuri.nb4a.proxy.anytls.toUri
 import moe.matsuri.nb4a.proxy.config.ConfigBean
 import moe.matsuri.nb4a.proxy.config.ConfigSettingActivity
@@ -331,7 +332,7 @@ data class ProxyEntity(
 
     fun haveStandardLink(): Boolean {
         return when (val bean = requireBean()) {
-            is AnyTLSBean -> bean.certificateSha256.isNullOrBlank()
+            is AnyTLSBean -> bean.canExportStandardUri()
             is SSHBean -> false
             is WireGuardBean -> false
             is ShadowTLSBean -> false

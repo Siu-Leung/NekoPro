@@ -61,6 +61,7 @@ jobs:
           set -euo pipefail
           tags='with_conntrack,with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,no_tailscale'
           go test -race -ldflags='-checklinkname=0' -tags="$tags" \
+            ./adapter/... \
             ./common/tls/... \
             ./protocol/anytls/... \
             ./protocol/group/... \
@@ -68,6 +69,10 @@ jobs:
             ./protocol/vless_xhttp/... \
             ./protocol/masque/... \
             ./protocol/mihomo_adapter/... \
+            ./transport/wireguard/... \
+            ./transport/v2raywebsocket/... \
+            ./transport/v2rayhttpupgrade/... \
+            ./transport/v2rayhttp/... \
             ./experimental/cachefile/... \
             ./experimental/clashapi/... \
             ./dns/... \
@@ -76,7 +81,7 @@ jobs:
           packages=()
           while IFS= read -r pkg; do
             case "$pkg" in
-              ""|*/common/netns|*/common/tls|*/common/tls/*|*/protocol/anytls*|*/protocol/group*|*/protocol/mieru*|*/protocol/vless_xhttp*|*/protocol/masque*|*/protocol/mihomo_adapter*|*/experimental/cachefile*|*/experimental/clashapi*|*/dns|*/dns/*|*/route|*/route/*)
+              ""|*/adapter|*/adapter/*|*/common/netns|*/common/tls|*/common/tls/*|*/protocol/anytls*|*/protocol/group*|*/protocol/mieru*|*/protocol/vless_xhttp*|*/protocol/masque*|*/protocol/mihomo_adapter*|*/transport/wireguard*|*/transport/v2raywebsocket*|*/transport/v2rayhttpupgrade*|*/transport/v2rayhttp|*/transport/v2rayhttp/*|*/experimental/cachefile*|*/experimental/clashapi*|*/dns|*/dns/*|*/route|*/route/*)
                 continue
                 ;;
             esac

@@ -290,8 +290,12 @@ func TestSpeedTestSimpleDownloadCancelClosesStalledBodyAndControlDrainsCapped(t 
 		}),
 	}
 	var uploaded atomic.Int64
-	if err := uploadSpeedTestPayload(context.Background(), capClient, "http://example.invalid/up", 1024, &uploaded); err != nil {
+	var completed atomic.Int64
+	if err := uploadSpeedTestPayload(context.Background(), capClient, "http://example.invalid/up", 1024, &uploaded, &completed); err != nil {
 		t.Fatalf("uploadSpeedTestPayload: %v", err)
+	}
+	if completed.Load() != 1 {
+		t.Fatalf("expected completedRequests=1, got %d", completed.Load())
 	}
 	if int64(reader.readBytes) > speedTestMaxControlDrainBytes {
 		t.Fatalf("upload control drain read %d bytes, exceeded cap %d", reader.readBytes, speedTestMaxControlDrainBytes)

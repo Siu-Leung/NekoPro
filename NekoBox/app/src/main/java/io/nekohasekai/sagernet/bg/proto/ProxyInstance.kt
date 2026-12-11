@@ -22,10 +22,12 @@ class ProxyInstance(profile: ProxyEntity, var service: BaseService.Interface? = 
     var displayProfileName = ServiceNotification.genTitle(profile)
 
     // for TrafficLooper
+    private val closeLock = Any()
     private val looperLock = Any()
     private val looperScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     @Volatile
     private var closed = false
+    private var closeCompleted = false
     var looper: TrafficLooper? = null
 
     override fun buildConfig() {
@@ -89,17 +91,37 @@ class ProxyInstance(profile: ProxyEntity, var service: BaseService.Interface? = 
         }
     }
 
+    suspend fun persistTrafficNow() {
+        val currentLooper = synchronized(looperLock) { looper }
+        currentLooper?.persistNow()
+    }
+
     override fun close() {
-        val runningLooper = synchronized(looperLock) {
-            closed = true
-            val current = looper
-            looper = null
-            current
+        synchronized(closeLock) {
+            if (closeCompleted) return
+            val runningLooper = synchronized(looperLock) {
+                closed = true
+                looper
+            }
+            try {
+                runBlocking {
+                    runningLooper?.stop()
+                }
+            } finally {
+                if (runningLooper != null) {
+                    synchronized(looperLock) {
+                        if (looper === runningLooper) {
+                            looper = null
+                        }
+                    }
+                }
+                looperScope.cancel()
+                try {
+                    super.close()
+                } finally {
+                    closeCompleted = true
+                }
+            }
         }
-        runBlocking {
-            runningLooper?.stop()
-        }
-        looperScope.cancel()
-        super.close()
     }
 }

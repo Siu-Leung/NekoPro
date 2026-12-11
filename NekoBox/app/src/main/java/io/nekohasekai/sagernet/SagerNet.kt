@@ -58,6 +58,7 @@ class SagerNet : Application(),
         Thread.setDefaultUncaughtExceptionHandler(CrashHandler)
 
         if (isMainProcess || isBgProcess) {
+            updateNotificationChannels()
             externalAssets.mkdirs()
             Seq.setContext(this)
             Libcore.initCore(
@@ -93,8 +94,6 @@ class SagerNet : Application(),
                 DefaultNetworkListener.start(this) {
                     underlyingNetwork = it
                 }
-
-                updateNotificationChannels()
             }
         }
 

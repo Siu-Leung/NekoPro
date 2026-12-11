@@ -8,11 +8,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/Mahdi-zarei/speedtest-go/speedtest"
 	mDNS "github.com/miekg/dns"
+	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/option"
 	"github.com/ulikunitz/xz"
 )
@@ -349,4 +352,123 @@ func TestBoxInstanceSelectedOutboundTagConcurrentRace(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestBoxInstanceCloseBlocksConcurrentCallersAndPropagatesError(t *testing.T) {
+	t.Run("concurrent Close blocks until inFlight drains and rawBox.Close finishes and propagates error", func(t *testing.T) {
+		wantErr := errors.New("simulated rawBox close failure")
+		ctx, cancel := context.WithCancel(context.Background())
+		closeEntered := make(chan struct{})
+		releaseClose := make(chan struct{})
+		var closeCalls atomic.Int32
+
+		inst := &BoxInstance{
+			ctx:    ctx,
+			cancel: cancel,
+			state:  boxStateStarted,
+			closeRawBox: func(*box.Box) error {
+				closeCalls.Add(1)
+				close(closeEntered)
+				<-releaseClose
+				return wantErr
+			},
+		}
+
+		// Simulate an active in-flight caller holding inFlight before Close starts.
+		inst.inFlight.Add(1)
+
+		const callers = 4
+		errCh := make(chan error, callers)
+		for i := 0; i < callers; i++ {
+			go func() {
+				errCh <- inst.Close()
+			}()
+		}
+
+		// Wait for Close to cancel instance context.
+		select {
+		case <-ctx.Done():
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for BoxInstance.Close to cancel context")
+		}
+
+		// While inFlight is held, rawBox.Close must NOT have started and NO Close caller may return!
+		select {
+		case <-closeEntered:
+			t.Fatal("rawBox.Close ran before inFlight drained")
+		case err := <-errCh:
+			t.Fatalf("Close returned early while inFlight was still active: %v", err)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		// Release inFlight -> rawBox.Close must now start.
+		inst.inFlight.Done()
+		select {
+		case <-closeEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for rawBox.Close to enter")
+		}
+
+		// While rawBox.Close is still running, NO concurrent Close caller may return early!
+		select {
+		case err := <-errCh:
+			t.Fatalf("concurrent Close returned early while rawBox.Close was still running: %v", err)
+		case <-time.After(40 * time.Millisecond):
+		}
+
+		// Unblock rawBox.Close -> ALL concurrent callers must receive wantErr!
+		close(releaseClose)
+		for i := 0; i < callers; i++ {
+			select {
+			case err := <-errCh:
+				if !errors.Is(err, wantErr) {
+					t.Fatalf("caller %d Close err = %v, want %v", i, err, wantErr)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for concurrent Close caller %d", i)
+			}
+		}
+
+		if got := closeCalls.Load(); got != 1 {
+			t.Fatalf("rawBox.Close call count = %d, want 1", got)
+		}
+		if err := inst.Close(); !errors.Is(err, wantErr) {
+			t.Fatalf("subsequent Close err = %v, want %v", err, wantErr)
+		}
+		if got := closeCalls.Load(); got != 1 {
+			t.Fatalf("subsequent Close re-invoked rawBox.Close (count=%d)", got)
+		}
+	})
+
+	t.Run("panic in rawBox.Close is recovered and returned to all callers", func(t *testing.T) {
+		closeEntered := make(chan struct{})
+		releaseClose := make(chan struct{})
+		inst := &BoxInstance{
+			state: boxStateStarted,
+			closeRawBox: func(*box.Box) error {
+				close(closeEntered)
+				<-releaseClose
+				panic("simulated rawBox.Close panic")
+			},
+		}
+
+		errCh := make(chan error, 2)
+		go func() { errCh <- inst.Close() }()
+		<-closeEntered
+		go func() { errCh <- inst.Close() }()
+
+		select {
+		case err := <-errCh:
+			t.Fatalf("second Close returned early before first finished: %v", err)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		close(releaseClose)
+		for i := 0; i < 2; i++ {
+			err := <-errCh
+			if err == nil || !strings.Contains(err.Error(), "simulated rawBox.Close panic") {
+				t.Fatalf("caller %d err = %v, want recovered panic error", i, err)
+			}
+		}
+	})
 }

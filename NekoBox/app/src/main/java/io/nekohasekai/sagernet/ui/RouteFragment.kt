@@ -20,6 +20,8 @@ import io.nekohasekai.sagernet.databinding.LayoutRouteItemBinding
 import io.nekohasekai.sagernet.ktx.*
 import io.nekohasekai.sagernet.widget.ListListener
 import io.nekohasekai.sagernet.widget.UndoSnackbarManager
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 class RouteFragment : ToolbarFragment(R.layout.layout_route), Toolbar.OnMenuItemClickListener {
 
@@ -27,6 +29,8 @@ class RouteFragment : ToolbarFragment(R.layout.layout_route), Toolbar.OnMenuItem
     lateinit var ruleListView: RecyclerView
     lateinit var ruleAdapter: RuleAdapter
     lateinit var undoManager: UndoSnackbarManager<RuleEntity>
+    private val dbWriteMutex = Mutex()
+    private val toggleQueue = SerializedRuleToggleQueue(dbWriteMutex)
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
@@ -98,6 +102,9 @@ class RouteFragment : ToolbarFragment(R.layout.layout_route), Toolbar.OnMenuItem
     }
 
     override fun onDestroyView() {
+        if (::ruleAdapter.isInitialized) {
+            ProfileManager.removeListener(ruleAdapter)
+        }
         if (::undoManager.isInitialized) {
             undoManager.flush()
         }
@@ -123,9 +130,14 @@ class RouteFragment : ToolbarFragment(R.layout.layout_route), Toolbar.OnMenuItem
                 MaterialAlertDialogBuilder(activity).setTitle(R.string.confirm)
                     .setMessage(R.string.reset_routes_message)
                     .setPositiveButton(R.string.yes) { _, _ ->
+                        if (::undoManager.isInitialized) {
+                            undoManager.flush()
+                        }
                         runOnDefaultDispatcher {
-                            SagerDatabase.rulesDao.reset()
-                            DataStore.rulesFirstCreate = false
+                            dbWriteMutex.withLock {
+                                SagerDatabase.rulesDao.reset()
+                                DataStore.rulesFirstCreate = false
+                            }
                             ruleAdapter.reload()
                         }
                     }
@@ -210,17 +222,23 @@ class RouteFragment : ToolbarFragment(R.layout.layout_route), Toolbar.OnMenuItem
         }
 
         fun commitMove() = runOnDefaultDispatcher {
-            val toSave = synchronized(updatedOrders) {
-                if (updatedOrders.isEmpty()) return@runOnDefaultDispatcher
-                LinkedHashMap(updatedOrders).also { updatedOrders.clear() }
-            }
-            SagerDatabase.instance.runInTransaction {
-                toSave.forEach { (ruleId, order) ->
-                    SagerDatabase.rulesDao.updateUserOrder(ruleId, order)
+            var committed = false
+            dbWriteMutex.withLock {
+                val toSave = synchronized(updatedOrders) {
+                    if (updatedOrders.isEmpty()) return@withLock
+                    LinkedHashMap(updatedOrders).also { updatedOrders.clear() }
                 }
+                SagerDatabase.instance.runInTransaction {
+                    toSave.forEach { (ruleId, order) ->
+                        SagerDatabase.rulesDao.updateUserOrder(ruleId, order)
+                    }
+                }
+                committed = true
             }
-            onMainDispatcher {
-                if (isAdded) needReload()
+            if (committed) {
+                onMainDispatcher {
+                    if (isAdded) needReload()
+                }
             }
         }
 
@@ -233,6 +251,7 @@ class RouteFragment : ToolbarFragment(R.layout.layout_route), Toolbar.OnMenuItem
 
         override fun undo(actions: List<Pair<Int, RuleEntity>>) {
             for ((index, item) in actions) {
+                if (ruleList.any { it.id == item.id }) continue
                 val listIndex = (index - 1).coerceIn(0, ruleList.size)
                 ruleList.add(listIndex, item)
                 notifyItemInserted(listIndex + 1)
@@ -318,10 +337,15 @@ class RouteFragment : ToolbarFragment(R.layout.layout_route), Toolbar.OnMenuItem
                 val targetRuleId = ruleEntity.id
                 enableSwitch.setOnCheckedChangeListener { _, isChecked ->
                     ruleEntity.enabled = isChecked
+                    val generation = toggleQueue.recordToggle(targetRuleId, isChecked)
                     runOnDefaultDispatcher {
-                        SagerDatabase.rulesDao.updateEnabled(targetRuleId, isChecked)
-                        onMainDispatcher {
-                            if (isAdded) needReload()
+                        val persisted = toggleQueue.persistIfLatest(targetRuleId, generation) { id, finalState ->
+                            SagerDatabase.rulesDao.updateEnabled(id, finalState)
+                        }
+                        if (persisted) {
+                            onMainDispatcher {
+                                if (isAdded) needReload()
+                            }
                         }
                     }
                 }
@@ -335,4 +359,34 @@ class RouteFragment : ToolbarFragment(R.layout.layout_route), Toolbar.OnMenuItem
 
     }
 
+}
+
+internal class SerializedRuleToggleQueue(
+    private val dbWriteMutex: Mutex = Mutex(),
+) {
+    private val stateLock = Any()
+    private val latestGenerationByRule = HashMap<Long, Long>()
+    private val latestStateByRule = HashMap<Long, Boolean>()
+
+    fun recordToggle(ruleId: Long, enabled: Boolean): Long = synchronized(stateLock) {
+        val nextGeneration = (latestGenerationByRule[ruleId] ?: 0L) + 1L
+        latestGenerationByRule[ruleId] = nextGeneration
+        latestStateByRule[ruleId] = enabled
+        nextGeneration
+    }
+
+    suspend fun persistIfLatest(
+        ruleId: Long,
+        generation: Long,
+        persist: suspend (ruleId: Long, enabled: Boolean) -> Unit,
+    ): Boolean = dbWriteMutex.withLock {
+        val finalState = synchronized(stateLock) {
+            if (latestGenerationByRule[ruleId] != generation) {
+                return@withLock false
+            }
+            latestStateByRule[ruleId] ?: return@withLock false
+        }
+        persist(ruleId, finalState)
+        true
+    }
 }

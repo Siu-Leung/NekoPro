@@ -38,6 +38,7 @@ import io.nekohasekai.sagernet.group.SubscriptionConfigStore
 import io.nekohasekai.sagernet.ktx.Logs
 import io.nekohasekai.sagernet.ktx.getColour
 import io.nekohasekai.sagernet.ktx.readableMessage
+import io.nekohasekai.sagernet.utils.atomicReplaceFile
 import io.nekohasekai.sagernet.widget.ListListener
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -87,19 +88,18 @@ class SubscriptionConfigActivity : ThemedActivity() {
     }
 
     private fun draftFile(): java.io.File {
-        val dir = java.io.File(cacheDir, "sub_config_drafts").apply { mkdirs() }
+        val dir = java.io.File(cacheDir, "sub_config_drafts")
         return java.io.File(dir, "draft_$groupId.tmp")
     }
 
     private fun persistDraftFile(content: String) {
         if (groupId > 0L) {
             runCatching {
-                val file = draftFile()
-                file.writeText(content)
-                file.setReadable(false, false)
-                file.setReadable(true, true)
-                file.setWritable(false, false)
-                file.setWritable(true, true)
+                atomicReplaceFile(
+                    target = draftFile(),
+                    bytes = content.toByteArray(Charsets.UTF_8),
+                    ownerOnly = true,
+                )
             }
         }
     }
@@ -200,17 +200,21 @@ class SubscriptionConfigActivity : ThemedActivity() {
         }
 
         binding.actionTab.setOnClickListener {
+            if (isBusy) return@setOnClickListener
             runCatching { binding.editor.insert("  ") }.onFailure { Logs.w(it) }
         }
         binding.actionUndo.setOnClickListener {
+            if (isBusy) return@setOnClickListener
             runCatching { binding.editor.undo() }.onFailure { Logs.w(it) }
         }
         binding.actionRedo.setOnClickListener {
+            if (isBusy) return@setOnClickListener
             runCatching { binding.editor.redo() }.onFailure { Logs.w(it) }
         }
 
         val extendedKeyboard = findViewById<ExtendedKeyboard>(R.id.extended_keyboard)
         extendedKeyboard.setKeyListener { symbol ->
+            if (isBusy) return@setKeyListener
             runCatching { binding.editor.insert(symbol) }.onFailure { Logs.w(it) }
         }
         extendedKeyboard.setHasFixedSize(true)
@@ -355,6 +359,7 @@ class SubscriptionConfigActivity : ThemedActivity() {
     }
 
     private fun extractPrivateDnsFromEditor() {
+        if (isBusy) return
         val currentText = binding.editor.text?.toString().orEmpty()
         if (currentText.isBlank()) {
             Toast.makeText(this, R.string.subscription_config_dns_not_found, Toast.LENGTH_SHORT).show()
@@ -567,6 +572,14 @@ class SubscriptionConfigActivity : ThemedActivity() {
             .show()
     }
 
+    private fun setEditorInputEnabled(enabled: Boolean) {
+        binding.editor.isEnabled = enabled
+        binding.actionTab.isEnabled = enabled
+        binding.actionUndo.isEnabled = enabled
+        binding.actionRedo.isEnabled = enabled
+        binding.extendedKeyboard.isEnabled = enabled
+    }
+
     fun saveAndApplyEditedConfig() {
         if (isBusy) return
         val editedText = binding.editor.text?.toString().orEmpty()
@@ -575,8 +588,11 @@ class SubscriptionConfigActivity : ThemedActivity() {
             return
         }
         isBusy = true
+        val saveGeneration = editorEditGeneration
+        setEditorInputEnabled(false)
         binding.configLoadingProgress.isVisible = true
         lifecycleScope.launch {
+            var shouldFinish = false
             try {
                 val (committedCount, updatedHasAdoptedDns) = withContext(Dispatchers.IO) {
                     val group = SagerDatabase.groupDao.getById(groupId)
@@ -588,18 +604,40 @@ class SubscriptionConfigActivity : ThemedActivity() {
                 adoptedDnsUpdated = true
                 hasAdoptedDns = updatedHasAdoptedDns
                 publishActivityResultIfNeeded()
-                hasUnsavedEdits = false
-                restoredUnsavedDraft = false
-                deleteDraftFile()
                 if (DataStore.serviceState.connected) {
                     SagerNet.reloadService()
                 }
-                Toast.makeText(
-                    this@SubscriptionConfigActivity,
-                    getString(R.string.subscription_config_applied_toast, committedCount),
-                    Toast.LENGTH_SHORT,
-                ).show()
-                finish()
+                val finalized = finalizeEditedConfigSave(
+                    saveGeneration = saveGeneration,
+                    currentEditGeneration = { editorEditGeneration },
+                    deleteDraft = {
+                        withContext(Dispatchers.IO) {
+                            deleteDraftFile()
+                        }
+                    },
+                    persistLatestDraft = {
+                        hasUnsavedEdits = true
+                        val latestText = binding.editor.text?.toString().orEmpty()
+                        withContext(Dispatchers.IO) {
+                            persistDraftFile(latestText)
+                        }
+                    },
+                )
+                if (finalized) {
+                    hasUnsavedEdits = false
+                    restoredUnsavedDraft = false
+                }
+                if (!isFinishing && !isDestroyed) {
+                    Toast.makeText(
+                        this@SubscriptionConfigActivity,
+                        getString(R.string.subscription_config_applied_toast, committedCount),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+                if (finalized) {
+                    shouldFinish = true
+                    finish()
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -616,7 +654,8 @@ class SubscriptionConfigActivity : ThemedActivity() {
                 }
             } finally {
                 isBusy = false
-                if (!isFinishing && !isDestroyed) {
+                if (!shouldFinish && !isFinishing && !isDestroyed) {
+                    setEditorInputEnabled(true)
                     binding.configLoadingProgress.isVisible = false
                 }
             }
@@ -698,6 +737,27 @@ internal fun requiresSubscriptionFetchConfirmation(
     if (trimmed.isEmpty() || trimmed.startsWith("content://", ignoreCase = true)) return false
     val isPlainHttp = trimmed.startsWith("http://", ignoreCase = true)
     return isPlainHttp || (!isConnected && updateWhenConnectedOnly)
+}
+
+internal fun shouldFinalizeEditedConfigSave(
+    saveGeneration: Long,
+    currentEditGeneration: Long,
+): Boolean = saveGeneration == currentEditGeneration
+
+internal suspend fun finalizeEditedConfigSave(
+    saveGeneration: Long,
+    currentEditGeneration: () -> Long,
+    deleteDraft: suspend () -> Unit,
+    persistLatestDraft: suspend () -> Unit,
+): Boolean {
+    if (shouldFinalizeEditedConfigSave(saveGeneration, currentEditGeneration())) {
+        deleteDraft()
+        if (shouldFinalizeEditedConfigSave(saveGeneration, currentEditGeneration())) {
+            return true
+        }
+    }
+    persistLatestDraft()
+    return false
 }
 
 internal fun shouldAutoFetchSubscriptionConfig(

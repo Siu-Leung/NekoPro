@@ -297,3 +297,265 @@ func TestMasqueReconnectSingleTunReaderNoPacketStealing(t *testing.T) {
 		t.Fatal("timed out waiting for TUN reader goroutine to exit after Close")
 	}
 }
+
+type trackingResolver struct {
+	resolver.Resolver
+	resetCalls atomic.Int32
+}
+
+func (r *trackingResolver) ResetConnection() {
+	r.resetCalls.Add(1)
+}
+
+type lifecycleTunStack struct {
+	*mockTunStack
+	mu                sync.Mutex
+	closed            bool
+	startCalls        int
+	closeCalls        int
+	startedAfterClose bool
+}
+
+func newLifecycleTunStack() *lifecycleTunStack {
+	return &lifecycleTunStack{
+		mockTunStack: newMockTunStack(),
+	}
+}
+
+func (l *lifecycleTunStack) Start() error {
+	l.mu.Lock()
+	l.startCalls++
+	if l.closed {
+		l.startedAfterClose = true
+	}
+	l.mu.Unlock()
+	return nil
+}
+
+func (l *lifecycleTunStack) Close() error {
+	l.mu.Lock()
+	l.closed = true
+	l.closeCalls++
+	l.mu.Unlock()
+	return l.mockTunStack.Close()
+}
+
+func TestMasqueCloseSynchronizesWithStartLockedAndResetsResolver(t *testing.T) {
+	t.Run("Close waits for in-flight startLocked and cleans up dialed session and resolver", func(t *testing.T) {
+		tun := newLifecycleTunStack()
+		res := &trackingResolver{}
+		ipConn := newMockIpConn()
+		dialEntered := make(chan struct{})
+		releaseDial := make(chan struct{})
+
+		runCtx, runCancel := context.WithCancel(context.Background())
+		m := &Masque{
+			Base: NewBase(BaseOption{
+				Name: "test-masque-close-race",
+				Type: C.Masque,
+			}),
+			tunDevice: tun,
+			resolver:  res,
+			runCtx:    runCtx,
+			runCancel: runCancel,
+			runLock:   semaphore.NewWeighted(1),
+			testDialTunnel: func(ctx context.Context) (io.Closer, masque.IpConn, error) {
+				close(dialEntered)
+				<-releaseDial
+				// Simulate a dial that completes right after Close canceled runCtx.
+				return io.NopCloser(nil), ipConn, nil
+			},
+		}
+
+		runDone := make(chan error, 1)
+		go func() {
+			runDone <- m.run(context.Background())
+		}()
+
+		select {
+		case <-dialEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for startLocked to enter dial")
+		}
+
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- m.Close()
+		}()
+
+		// Close must wait on runLock until startLocked finishes; tunDevice must not be closed yet.
+		select {
+		case err := <-closeDone:
+			t.Fatalf("Close returned prematurely while startLocked still held runLock: %v", err)
+		case <-time.After(40 * time.Millisecond):
+		}
+
+		close(releaseDial)
+
+		select {
+		case err := <-runDone:
+			if err == nil {
+				t.Fatal("expected run() to fail after Close() canceled runCtx")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for run() to return")
+		}
+
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Close failed: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Close() to return")
+		}
+
+		if !ipConn.closed.Load() {
+			t.Fatal("expected dialed ipConn to be closed when startLocked observed closed Masque")
+		}
+		if m.activeSession.Load() != nil {
+			t.Fatal("expected activeSession to be nil after Close")
+		}
+		if m.running.Load() {
+			t.Fatal("expected running to be false after Close")
+		}
+		if got := res.resetCalls.Load(); got != 1 {
+			t.Fatalf("expected resolver.ResetConnection() to be called once, got %d", got)
+		}
+
+		tun.mu.Lock()
+		startedAfterClose := tun.startedAfterClose
+		closeCalls := tun.closeCalls
+		tun.mu.Unlock()
+		if startedAfterClose {
+			t.Fatal("tunDevice.Start() was called after tunDevice.Close()")
+		}
+		if closeCalls != 1 {
+			t.Fatalf("expected tunDevice.Close() once, got %d", closeCalls)
+		}
+
+		// Second Close must be a safe no-op.
+		if err := m.Close(); err != nil {
+			t.Fatalf("second Close failed: %v", err)
+		}
+		if got := res.resetCalls.Load(); got != 1 {
+			t.Fatalf("expected resolver.ResetConnection() to remain 1 after second Close, got %d", got)
+		}
+	})
+
+	t.Run("Close before startLocked prevents tunDevice.Start", func(t *testing.T) {
+		tun := newLifecycleTunStack()
+		res := &trackingResolver{}
+
+		runCtx, runCancel := context.WithCancel(context.Background())
+		m := &Masque{
+			Base: NewBase(BaseOption{
+				Name: "test-masque-closed-before-start",
+				Type: C.Masque,
+			}),
+			tunDevice: tun,
+			resolver:  res,
+			runCtx:    runCtx,
+			runCancel: runCancel,
+			runLock:   semaphore.NewWeighted(1),
+			testDialTunnel: func(ctx context.Context) (io.Closer, masque.IpConn, error) {
+				t.Error("testDialTunnel must not be called after Close")
+				return io.NopCloser(nil), newMockIpConn(), nil
+			},
+		}
+
+		if err := m.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if err := m.run(context.Background()); err == nil {
+			t.Fatal("expected run() after Close() to fail")
+		}
+		if err := m.startLocked(context.Background()); err == nil {
+			t.Fatal("expected startLocked() after Close() to fail")
+		}
+
+		tun.mu.Lock()
+		startCalls := tun.startCalls
+		startedAfterClose := tun.startedAfterClose
+		tun.mu.Unlock()
+		if startCalls != 0 || startedAfterClose {
+			t.Fatalf("expected 0 tunDevice.Start() calls after Close, got startCalls=%d startedAfterClose=%v", startCalls, startedAfterClose)
+		}
+		if got := res.resetCalls.Load(); got != 1 {
+			t.Fatalf("expected resolver.ResetConnection() once, got %d", got)
+		}
+	})
+
+	t.Run("concurrent run and Close race stress", func(t *testing.T) {
+		for _, hsTimeout := range []int{0, 5} {
+			for iter := 0; iter < 20; iter++ {
+				tun := newLifecycleTunStack()
+				res := &trackingResolver{}
+				var dialedConn atomic.Pointer[mockIpConn]
+
+				runCtx, runCancel := context.WithCancel(context.Background())
+				m := &Masque{
+					Base: NewBase(BaseOption{
+						Name: "test-masque-race-stress",
+						Type: C.Masque,
+					}),
+					tunDevice: tun,
+					resolver:  res,
+					runCtx:    runCtx,
+					runCancel: runCancel,
+					runLock:   semaphore.NewWeighted(1),
+					option:    MasqueOption{HandshakeTimeout: hsTimeout},
+					testDialTunnel: func(ctx context.Context) (io.Closer, masque.IpConn, error) {
+						select {
+						case <-ctx.Done():
+							return nil, nil, ctx.Err()
+						case <-time.After(time.Millisecond):
+						}
+						c := newMockIpConn()
+						dialedConn.Store(c)
+						return io.NopCloser(nil), c, nil
+					},
+				}
+
+				start := make(chan struct{})
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					<-start
+					_ = m.run(context.Background())
+				}()
+				go func() {
+					defer wg.Done()
+					<-start
+					_ = m.Close()
+				}()
+				close(start)
+				wg.Wait()
+
+				tun.mu.Lock()
+				startedAfterClose := tun.startedAfterClose
+				closeCalls := tun.closeCalls
+				tun.mu.Unlock()
+				if startedAfterClose {
+					t.Fatalf("hsTimeout=%d iter=%d: tunDevice.Start() called after Close()", hsTimeout, iter)
+				}
+				if closeCalls != 1 {
+					t.Fatalf("hsTimeout=%d iter=%d: expected 1 tunDevice.Close(), got %d", hsTimeout, iter, closeCalls)
+				}
+				if got := res.resetCalls.Load(); got != 1 {
+					t.Fatalf("hsTimeout=%d iter=%d: expected 1 resolver.ResetConnection(), got %d", hsTimeout, iter, got)
+				}
+				if m.activeSession.Load() != nil {
+					t.Fatalf("hsTimeout=%d iter=%d: activeSession leaked after Close()", hsTimeout, iter)
+				}
+				if m.running.Load() {
+					t.Fatalf("hsTimeout=%d iter=%d: running remained true after Close()", hsTimeout, iter)
+				}
+				if c := dialedConn.Load(); c != nil && !c.closed.Load() {
+					t.Fatalf("hsTimeout=%d iter=%d: dialed ipConn was not closed after Close()", hsTimeout, iter)
+				}
+			}
+		}
+	})
+}

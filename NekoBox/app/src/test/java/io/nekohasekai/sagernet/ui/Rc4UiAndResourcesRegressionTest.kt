@@ -258,11 +258,19 @@ class Rc4UiAndResourcesRegressionTest {
 
     @Test
     fun backupImportReadIsBounded() {
-        val ok = readBoundedBackupText(ByteArrayInputStream("{\"version\":1}".toByteArray(Charsets.UTF_8)), maxBytes = 64)
-        assertEquals("{\"version\":1}", ok)
+        val ok = parseBackupJsonStreaming(
+            ByteArrayInputStream("{\"version\":1}".toByteArray(Charsets.UTF_8)),
+            maxEntryBytes = 64,
+            maxTotalBytes = 64L,
+        )
+        assertEquals(1, ok.version)
 
         val thrown = runCatching {
-            readBoundedBackupText(ByteArrayInputStream(ByteArray(128)), maxBytes = 64)
+            parseBackupJsonStreaming(
+                ByteArrayInputStream(("{\"version\":1,\"profiles\":[\"" + "a".repeat(128) + "\"]}").toByteArray(Charsets.UTF_8)),
+                maxEntryBytes = 64,
+                maxTotalBytes = 64L,
+            )
         }.exceptionOrNull()
         assertTrue(thrown is IllegalArgumentException)
     }

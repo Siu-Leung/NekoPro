@@ -221,6 +221,11 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		}
 	}
 	if network == "xhttp" {
+		trimmedFlow := strings.TrimSpace(vlessOption.Flow)
+		trimmedEnc := strings.TrimSpace(vlessOption.Encryption)
+		if trimmedFlow != "" && (trimmedEnc == "" || strings.EqualFold(trimmedEnc, "none")) {
+			return nil, fmt.Errorf("vless_xhttp: flow %q is not supported on xhttp without VLESS encryption", trimmedFlow)
+		}
 		vlessOption.XHTTPOpts = outbound.XHTTPOptions{
 			Path:    options.XHTTPPath,
 			Host:    options.XHTTPHost,

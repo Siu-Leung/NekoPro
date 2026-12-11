@@ -144,7 +144,6 @@ private val RECOGNIZED_SUBSCRIPTION_PROXY_SCHEMES = setOf(
     "trojan",
     "trojan-go",
     "ss",
-    "ssr",
     "naive+https",
     "naive+quic",
     "hysteria",
@@ -159,6 +158,10 @@ private val RECOGNIZED_SUBSCRIPTION_PROXY_SCHEMES = setOf(
     "mierus",
     "wg",
     "wireguard",
+)
+
+private val KNOWN_UNSUPPORTED_URI_SCHEMES = setOf(
+    "ssr",
     "brook",
 )
 
@@ -266,6 +269,11 @@ suspend fun parseProxies(text: String, forSubscription: Boolean = false): List<A
         var failure: Throwable? = null
         val beforeSize = entities.size
         val lower = normalized.lowercase()
+        val scheme = lower.substringBefore("://", "")
+        if (scheme in KNOWN_UNSUPPORTED_URI_SCHEMES) {
+            Logs.d("Skipping unsupported proxy URI scheme: $scheme")
+            return
+        }
         if (lower.startsWith("sn://")) {
             Logs.d("Try parse universal link")
             runCatching {

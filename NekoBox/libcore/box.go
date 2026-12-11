@@ -129,6 +129,10 @@ type BoxInstance struct {
 	cancel context.CancelFunc
 	state  int
 
+	closeOnce   sync.Once
+	closeErr    error
+	closeRawBox func(*box.Box) error
+
 	statsService        atomic.Pointer[v2rayapi.StatsService]
 	selector            *group.Selector
 	pauseManager        pause.Manager
@@ -282,43 +286,59 @@ func (b *BoxInstance) Start() (err error) {
 	return nil
 }
 
-func (b *BoxInstance) Close() (err error) {
+func (b *BoxInstance) Close() error {
 	if b == nil {
 		return nil
 	}
-	defer device.DeferPanicToError("box.Close", func(err_ error) { err = err_ })
+	b.closeOnce.Do(func() {
+		var closeErr error
+		defer func() {
+			b.closeErr = closeErr
+		}()
+		defer device.DeferPanicToError("box.Close", func(err_ error) {
+			if closeErr == nil {
+				closeErr = err_
+			} else {
+				closeErr = errors.Join(closeErr, err_)
+			}
+		})
 
-	b.access.Lock()
-	// no double close
-	if b.state == boxStateClosed {
-		b.access.Unlock()
-		return nil
-	}
-	b.state = boxStateClosed
+		var (
+			cancel   context.CancelFunc
+			rawBox   *box.Box
+			closeRaw func(*box.Box) error
+		)
+		func() {
+			b.access.Lock()
+			defer b.access.Unlock()
+			b.state = boxStateClosed
 
-	// clear main instance
-	mainInstanceAccess.Lock()
-	if mainInstance == b {
-		mainInstance = nil
-		goServeProtect(false)
-	}
-	mainInstanceAccess.Unlock()
+			// clear main instance
+			mainInstanceAccess.Lock()
+			defer mainInstanceAccess.Unlock()
+			if mainInstance == b {
+				mainInstance = nil
+				goServeProtect(false)
+			}
 
-	cancel := b.cancel
-	rawBox := b.Box
-	b.access.Unlock()
+			cancel = b.cancel
+			rawBox = b.Box
+			closeRaw = b.closeRawBox
+		}()
 
-	// Cancel instance context first so in-flight UrlTest/probe dials abort promptly,
-	// then wait for active callers to drain before closing rawBox.
-	if cancel != nil {
-		cancel()
-	}
-	b.inFlight.Wait()
-	if rawBox != nil {
-		_ = rawBox.Close()
-	}
-
-	return nil
+		// Cancel instance context first so in-flight UrlTest/probe dials abort promptly,
+		// then wait for active callers to drain before closing rawBox.
+		if cancel != nil {
+			cancel()
+		}
+		b.inFlight.Wait()
+		if closeRaw != nil {
+			closeErr = closeRaw(rawBox)
+		} else if rawBox != nil {
+			closeErr = rawBox.Close()
+		}
+	})
+	return b.closeErr
 }
 
 func (b *BoxInstance) Sleep() {

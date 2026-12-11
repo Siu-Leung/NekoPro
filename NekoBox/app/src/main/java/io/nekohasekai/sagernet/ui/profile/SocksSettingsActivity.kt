@@ -32,7 +32,7 @@ class SocksSettingsActivity : ProfileSettingsActivity<SOCKSBean>() {
 
         protocol = DataStore.serverProtocolInt
         username = DataStore.serverUsername
-        password = DataStore.serverPassword
+        password = if (protocol == SOCKSBean.PROTOCOL_SOCKS5) DataStore.serverPassword else ""
 
         sUoT = DataStore.profileCacheStore.getBoolean("sUoT")
     }

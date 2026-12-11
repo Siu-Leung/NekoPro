@@ -312,7 +312,7 @@
     <string name="subscription_type">订阅类型</string>
     <string name="delete_group_prompt">您确定要删除该分组吗 \?</string>
     <string name="force_resolve">强制解析</string>
-    <string name="force_resolve_sum">更新时解析所有域名到 IP 地址. 如果可能, 主机与服务器名称指示值将被自动覆盖</string>
+    <string name="force_resolve_sum">更新时解析所有域名到 IP 地址。如果可能，主机与服务器名称指示值将被自动附加</string>
     <string name="deduplication_sum">更新时移除重复配置</string>
     <string name="raw">原始</string>
     <string name="update_settings">更新设置</string>
@@ -431,7 +431,7 @@
     <string name="backup">备份</string>
     <string name="backup_groups_and_configurations">分组和配置</string>
     <string name="backup_import">导入</string>
-    <string name="backup_summary">如果路由规则与配置一起备份，则自定义出站将丢失。</string>
+    <string name="backup_summary">如果路由规则不与配置一起备份，则自定义出站将丢失。</string>
     <string name="backup_settings">设置</string>
     <string name="backup_not_file">不是一个备份文件，预期 .json，但 %s</string>
     <string name="backup_rules">路由规则</string>
@@ -597,7 +597,7 @@
     <string name="dashboard_https_or_local_only">外链面板仅支持 https:// 链接，或使用内置本地面板</string>
     <string name="dashboard_copy_api_secret">复制 API 密钥 (Secret)</string>
     <string name="dashboard_api_secret_copied">已复制本地 Clash API 密钥（用于 127.0.0.1:9090）</string>
-    <string name="dashboard_custom_url_secret_hint">已自动为当前面板注入本地 127.0.0.1:9090 免密连接凭据</string>
+    <string name="dashboard_custom_url_secret_hint">外部面板不会自动注入本地密钥，请使用菜单中的「复制 API 密钥」手动粘贴</string>
     <string name="dashboard_reset_default_url">恢复内置本地面板</string>
     <string name="subscription_config_overwrite_title">覆盖本地修改？</string>
     <string name="subscription_config_overwrite_message">当前分组包含你手动编辑并保存的订阅配置，拉取远程配置将覆盖本地修改。是否继续？</string>

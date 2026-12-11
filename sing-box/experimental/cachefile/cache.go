@@ -57,6 +57,8 @@ type CacheFile struct {
 	DB                 *bbolt.DB
 	dbAccess           sync.RWMutex
 	closed             bool
+	closeState         *cacheCloseState
+	closeDB            func(*bbolt.DB) error
 	cleanupCancel      context.CancelFunc
 	saveFakeIPAccess   sync.RWMutex
 	fakeIPGen          atomic.Uint64
@@ -69,6 +71,11 @@ type CacheFile struct {
 	saveDNSCacheAccess sync.RWMutex
 	dnsCacheGen        atomic.Uint64
 	saveDNSCache       map[saveCacheKey]saveDNSCacheEntry
+}
+
+type cacheCloseState struct {
+	done chan struct{}
+	err  error
 }
 
 type saveCacheKey struct {
@@ -168,23 +175,38 @@ func (c *CacheFile) Start(stage adapter.StartStage, scope *adapter.Scope) error 
 func (c *CacheFile) Close() error {
 	c.dbAccess.Lock()
 	if c.closed {
+		state := c.closeState
 		c.dbAccess.Unlock()
+		if state != nil {
+			<-state.done
+			return state.err
+		}
 		return nil
 	}
 	c.closed = true
+	state := &cacheCloseState{done: make(chan struct{})}
+	c.closeState = state
 	cancel := c.cleanupCancel
 	c.cleanupCancel = nil
 	db := c.DB
 	c.DB = nil
+	closeDB := c.closeDB
 	c.invalidatePendingCaches()
 	c.dbAccess.Unlock()
+
+	defer close(state.done)
 	if cancel != nil {
 		cancel()
 	}
 	if db == nil {
 		return nil
 	}
-	return db.Close()
+	if closeDB != nil {
+		state.err = closeDB(db)
+	} else {
+		state.err = db.Close()
+	}
+	return state.err
 }
 
 func (c *CacheFile) invalidatePendingCaches() {
@@ -328,6 +350,7 @@ func (c *CacheFile) start() error {
 	c.dbAccess.Lock()
 	c.DB = db
 	c.closed = false
+	c.closeState = nil
 	c.dbAccess.Unlock()
 	return nil
 }

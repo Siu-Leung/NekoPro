@@ -6,6 +6,7 @@ import io.nekohasekai.sagernet.ktx.redactLink
 import io.nekohasekai.sagernet.ktx.toLink
 import io.nekohasekai.sagernet.ktx.urlSafe
 import moe.matsuri.nb4a.SingBoxOptions
+import moe.matsuri.nb4a.utils.listByLineOrComma
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 private val MASQUE_SCHEME_REGEX = Regex("^masque://", RegexOption.IGNORE_CASE)
@@ -69,6 +70,12 @@ fun parseMasque(url: String): MASQUEBean {
         link.queryParameter("udp")?.let {
             udp = it != "0" && !it.equals("false", ignoreCase = true)
         }
+        val dnsEntries = link.queryParameterValues("dns")
+            .filterNotNull()
+            .flatMap { it.listByLineOrComma() }
+        if (dnsEntries.isNotEmpty()) {
+            dns = dnsEntries.joinToString("\n")
+        }
     }
 }
 
@@ -114,6 +121,10 @@ fun MASQUEBean.toUri(): String {
     if (udp == false) {
         builder.addQueryParameter("udp", "0")
     }
+    val dnsList = dns?.listByLineOrComma().orEmpty()
+    if (dnsList.isNotEmpty()) {
+        builder.addQueryParameter("dns", dnsList.joinToString(","))
+    }
     if (!name.isNullOrBlank()) {
         builder.encodedFragment(name!!.urlSafe())
     }
@@ -144,5 +155,8 @@ internal fun buildSingBoxOutboundMasqueBean(
         congestion_controller = bean.congestionController?.takeIf { it.isNotBlank() }
         skip_cert_verify = bean.allowInsecure == true || globalAllowInsecure
         remote_dns_resolve = bean.remoteDnsResolve == true
+        bean.dns?.listByLineOrComma()?.takeIf { it.isNotEmpty() }?.let { dnsList ->
+            _hack_config_map["dns"] = dnsList
+        }
     }
 }

@@ -19,6 +19,7 @@ class AnyTLSBean : AbstractBean() {
     @JvmField var minIdleSession: Int? = null
     @JvmField var clientMetadata: String? = null
     @JvmField var certificateSha256: String? = null
+    @JvmField var enableECH: Boolean? = null
 
     override fun initializeDefaultValues() {
         super.initializeDefaultValues()
@@ -34,16 +35,18 @@ class AnyTLSBean : AbstractBean() {
         if (minIdleSession == null) minIdleSession = 0
         if (clientMetadata == null) clientMetadata = ""
         if (certificateSha256 == null) certificateSha256 = ""
+        if (enableECH == null) enableECH = !echConfig.isNullOrBlank()
     }
 
     override fun serialize(output: ByteBufferOutput) {
-        output.writeInt(2); super.serialize(output)
+        output.writeInt(3); super.serialize(output)
         output.writeString(password); output.writeString(sni); output.writeString(alpn)
         output.writeString(certificates); output.writeString(utlsFingerprint)
         output.writeBoolean(allowInsecure ?: false); output.writeString(echConfig)
         output.writeString(idleSessionCheckInterval); output.writeString(idleSessionTimeout)
         output.writeInt(minIdleSession ?: 0); output.writeString(clientMetadata)
         output.writeString(certificateSha256)
+        output.writeBoolean(enableECH ?: !echConfig.isNullOrBlank())
     }
 
     override fun deserialize(input: ByteBufferInput) {
@@ -63,6 +66,11 @@ class AnyTLSBean : AbstractBean() {
             // Older Clash imports conflated the two fingerprints. Recover a remaining
             // hex digest, but leave actual uTLS names alone; overwritten pins are lost.
             utlsFingerprint?.let(::anyTLSHexCertificatePin)?.also { utlsFingerprint = "" }
+        }
+        enableECH = if (version >= 3) {
+            input.readBoolean()
+        } else {
+            !echConfig.isNullOrBlank()
         }
     }
 

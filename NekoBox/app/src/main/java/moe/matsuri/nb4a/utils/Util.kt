@@ -81,16 +81,24 @@ object Util {
     }
 
     fun zlibCompress(input: ByteArray, level: Int): ByteArray {
-        // Compress the bytes
-        // 1 to 4 bytes/char for UTF-8
-        val output = ByteArray(input.size * 4)
-        val compressor = Deflater(level).apply {
-            setInput(input)
-            finish()
+        val compressor = Deflater(level)
+        val outputStream = ByteArrayOutputStream(maxOf(64, input.size))
+        try {
+            compressor.setInput(input)
+            compressor.finish()
+            val buffer = ByteArray(4096)
+            while (!compressor.finished()) {
+                val count = compressor.deflate(buffer)
+                if (count == 0) {
+                    if (compressor.needsInput()) break
+                    continue
+                }
+                outputStream.write(buffer, 0, count)
+            }
+            return outputStream.toByteArray()
+        } finally {
+            compressor.end()
         }
-        val compressedDataLength: Int = compressor.deflate(output)
-        compressor.end()
-        return output.copyOfRange(0, compressedDataLength)
     }
 
     private const val MAX_ZLIB_DECOMPRESSED_BYTES = 16 * 1024 * 1024
@@ -171,10 +179,12 @@ object Util {
     // Format Time
 
     @SuppressLint("SimpleDateFormat")
-    val sdf1 = SimpleDateFormat("yyyy-MM-dd HH:mm:ss")
+    private val sdf1 = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+    }
 
     fun timeStamp2Text(t: Long): String {
-        return sdf1.format(Date(t))
+        return sdf1.get()!!.format(Date(t))
     }
 
     fun tryToSetField(o: Any, name: String, value: Any) {

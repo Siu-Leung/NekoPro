@@ -74,9 +74,10 @@ fun parseSOCKS(link: String): SOCKSBean {
 
 fun SOCKSBean.toUri(): String {
 
+    val isSocks5 = (protocol ?: SOCKSBean.PROTOCOL_SOCKS5) == SOCKSBean.PROTOCOL_SOCKS5
     val builder = HttpUrl.Builder().scheme("http").host(serverAddress!!).port(serverPort!!)
     if (!username.isNullOrBlank()) builder.username(username!!)
-    if (!password.isNullOrBlank()) builder.password(password!!)
+    if (isSocks5 && !password.isNullOrBlank()) builder.password(password!!)
     if (!name.isNullOrBlank()) builder.encodedFragment(name!!.urlSafe())
     return builder.toLink("socks${protocolVersionName()}")
 
@@ -84,9 +85,14 @@ fun SOCKSBean.toUri(): String {
 
 fun SOCKSBean.toV2rayN(): String {
 
+    val isSocks5 = (protocol ?: SOCKSBean.PROTOCOL_SOCKS5) == SOCKSBean.PROTOCOL_SOCKS5
     var link = ""
     if (!username.isNullOrBlank()) {
-        link += username!!.urlSafe() + ":" + password.orEmpty().urlSafe() + "@"
+        link += if (isSocks5) {
+            username!!.urlSafe() + ":" + password.orEmpty().urlSafe() + "@"
+        } else {
+            username!!.urlSafe() + "@"
+        }
     }
     link += "${serverAddress!!.wrapIPV6Host()}:${serverPort ?: 1080}"
     link = "socks://" + Util.b64EncodeOneLine(link.toByteArray(Charsets.UTF_8))
@@ -99,12 +105,13 @@ fun SOCKSBean.toV2rayN(): String {
 }
 
 fun buildSingBoxOutboundSocksBean(bean: SOCKSBean): SingBoxOptions.Outbound_SocksOptions {
+    val isSocks5 = (bean.protocol ?: SOCKSBean.PROTOCOL_SOCKS5) == SOCKSBean.PROTOCOL_SOCKS5
     return SingBoxOptions.Outbound_SocksOptions().apply {
         type = "socks"
         server = bean.serverAddress!!
         server_port = bean.serverPort!!
         username = bean.username
-        password = bean.password
+        password = if (isSocks5) bean.password else null
         version = bean.protocolVersionName()
     }
 }

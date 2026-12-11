@@ -2,6 +2,7 @@ package moe.matsuri.nb4a.proxy.anytls
 
 import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.fmt.toUniversalLink
+import io.nekohasekai.sagernet.fmt.v2ray.isCertSha256Fingerprint
 import io.nekohasekai.sagernet.fmt.v2ray.normalizeUtlsFingerprint
 import io.nekohasekai.sagernet.ktx.blankAsNull
 import io.nekohasekai.sagernet.ktx.linkBuilder
@@ -46,11 +47,14 @@ internal fun buildSingBoxOutboundAnyTLSBean(
                     fingerprint = it
                 }
             }
-            bean.echConfig.blankAsNull()?.let {
+            val echPem = bean.echConfig.blankAsNull()
+            if (bean.enableECH == true || (bean.enableECH != false && echPem != null)) {
                 // In new version, some complex options will be deprecated, so we just do this.
                 ech = SingBoxOptions.OutboundECHOptions().apply {
                     enabled = true
-                    config = listOf(it)
+                    if (echPem != null) {
+                        config = listOf(echPem)
+                    }
                 }
             }
         }
@@ -71,12 +75,15 @@ internal fun buildSingBoxOutboundAnyTLSBean(
     }
 }
 
+fun AnyTLSBean.canExportStandardUri(): Boolean =
+    certificateSha256.isNullOrBlank() &&
+        certificates.isNullOrBlank() &&
+        echConfig.isNullOrBlank() &&
+        enableECH != true
+
 fun AnyTLSBean.toUri(): String {
     // The standard AnyTLS URI cannot carry certificate pins, custom PEM certs, or ECH configs.
-    if (!certificateSha256.isNullOrBlank() ||
-        !certificates.isNullOrBlank() ||
-        !echConfig.isNullOrBlank()
-    ) return toUniversalLink()
+    if (!canExportStandardUri()) return toUniversalLink()
     val builder = linkBuilder()
         .host(serverAddress!!)
         .port(serverPort!!)
@@ -124,8 +131,12 @@ fun parseAnytls(url: String): AnyTLSBean {
         }
         sni = link.queryParameter("sni") ?: ""
         alpn = link.queryParameter("alpn") ?: ""
-        allowInsecure = link.queryParameter("insecure")?.let { it == "1" || it.equals("true", ignoreCase = true) } ?: false
-        link.queryParameter("fp")?.let {
+        val rawFp = link.queryParameter("fp")
+        val hasDroppedCertPin = isCertSha256Fingerprint(rawFp)
+        allowInsecure = !hasDroppedCertPin && (link.queryParameter("insecure")?.let {
+            it == "1" || it.equals("true", ignoreCase = true)
+        } ?: false)
+        rawFp?.let {
             utlsFingerprint = normalizeUtlsFingerprint(it)
         }
     }

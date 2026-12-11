@@ -43,8 +43,12 @@ import io.nekohasekai.sagernet.widget.ListListener
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import moe.matsuri.nb4a.utils.NGUtil
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
 
 class AppManagerActivity : ThemedActivity() {
@@ -92,9 +96,12 @@ class AppManagerActivity : ThemedActivity() {
         }
 
         override fun onClick(v: View?) {
+            if (!coldLoadState.appsLoaded) return
+            coldLoadState.onUserMutatedSelection()
             if (isProxiedApp(item)) proxiedUids.delete(item.uid) else proxiedUids[item.uid] = true
-            DataStore.individual = apps.filter { isProxiedApp(it) }
+            val serialized = apps.filter { isProxiedApp(it) }
                 .joinToString("\n") { it.packageName }
+            persistSelectionSerialized(serialized)
 
             appsAdapter.notifyItemRangeChanged(0, appsAdapter.itemCount, SWITCH)
         }
@@ -105,12 +112,12 @@ class AppManagerActivity : ThemedActivity() {
         FastScrollRecyclerView.SectionedAdapter {
         var filteredApps = apps
 
-        suspend fun reload(proxiedSnapshot: SparseBooleanArray): List<ProxiedApp> {
+        suspend fun reload(): List<ProxiedApp> {
             PackageCache.reload()
             return cachedApps.mapNotNull { (packageName, packageInfo) ->
                 coroutineContext[Job]!!.ensureActive()
                 packageInfo.applicationInfo?.let { ProxiedApp(packageManager, it, packageName) }
-            }.sortedWith(compareBy({ !proxiedSnapshot[it.uid] }, { it.name.toString() }))
+            }
         }
 
         override fun onBindViewHolder(holder: AppViewHolder, position: Int) =
@@ -163,10 +170,25 @@ class AppManagerActivity : ThemedActivity() {
 
     private lateinit var binding: LayoutAppsBinding
     private val proxiedUids = SparseBooleanArray()
+    private val selectionWriteMutex = Mutex()
+    private val selectionWriteGeneration = AtomicLong(0L)
+    private val coldLoadState = AppSelectionColdLoadState()
     private var loader: Job? = null
     @Volatile
     private var apps = emptyList<ProxiedApp>()
     private val appsAdapter = AppsAdapter()
+
+    private fun persistSelectionSerialized(serialized: String): Long {
+        val generation = selectionWriteGeneration.incrementAndGet()
+        runOnDefaultDispatcher {
+            selectionWriteMutex.withLock {
+                if (selectionWriteGeneration.get() == generation) {
+                    DataStore.individual = serialized
+                }
+            }
+        }
+        return generation
+    }
 
     private fun initProxiedUids(str: String = DataStore.individual) {
         proxiedUids.clear()
@@ -183,12 +205,22 @@ class AppManagerActivity : ThemedActivity() {
     @UiThread
     private fun loadApps() {
         loader?.cancel()
+        coldLoadState.onLoadStarted()
+        binding.autoSelectProxyApps.isEnabled = false
         loader = lifecycleScope.launchWhenCreated {
             loading.crossFadeFrom(binding.list)
             val adapter = binding.list.adapter as AppsAdapter
+            val unsortedApps = withContext(Dispatchers.IO) { adapter.reload() }
+            coldLoadState.consumeSelectionSourceForReload(DataStore.individual)?.let {
+                initProxiedUids(it)
+            }
             val proxiedSnapshot = proxiedUids.clone()
-            val loadedApps = withContext(Dispatchers.IO) { adapter.reload(proxiedSnapshot) }
+            val loadedApps = withContext(Dispatchers.Default) {
+                unsortedApps.sortedWith(compareBy({ !proxiedSnapshot[it.uid] }, { it.name.toString() }))
+            }
             apps = loadedApps
+            coldLoadState.finishLoadAndConsumeLateImport()?.let { initProxiedUids(it) }
+            binding.autoSelectProxyApps.isEnabled = true
             adapter.filter.filter(binding.search.text?.toString() ?: "")
             if (apps.isEmpty()) {
                 binding.list.visibility = View.GONE
@@ -236,6 +268,7 @@ class AppManagerActivity : ThemedActivity() {
                 R.id.appProxyModeBypass -> DataStore.bypass = true
             }
         }
+        binding.autoSelectProxyApps.isEnabled = false
         binding.autoSelectProxyApps.setOnClickListener { selectProxyApp() }
 
         initProxiedUids()
@@ -270,40 +303,50 @@ class AppManagerActivity : ThemedActivity() {
     override fun onOptionsItemSelected(item: MenuItem): Boolean {
         when (item.itemId) {
             R.id.action_invert_selections -> {
+                if (!coldLoadState.appsLoaded) return true
+                coldLoadState.onUserMutatedSelection()
                 val snapshotApps = apps
-                val proxiedUidsOld = proxiedUids.clone()
-                runOnDefaultDispatcher {
-                    val nextUids = SparseBooleanArray()
-                    for (app in snapshotApps) {
-                        if (!proxiedUidsOld.contains(app.uid)) {
-                            nextUids[app.uid] = true
-                        }
+                val nextUids = SparseBooleanArray()
+                for (app in snapshotApps) {
+                    if (!proxiedUids.contains(app.uid)) {
+                        nextUids[app.uid] = true
                     }
-                    DataStore.individual = snapshotApps.filter { nextUids[it.uid] }
-                        .joinToString("\n") { it.packageName }
-                    val sortedApps = snapshotApps.sortedWith(compareBy({ !nextUids[it.uid] }, { it.name.toString() }))
-                    onMainDispatcher {
-                        if (isFinishing || isDestroyed) return@onMainDispatcher
-                        proxiedUids.clear()
-                        for (i in 0 until nextUids.size()) {
-                            proxiedUids[nextUids.keyAt(i)] = nextUids.valueAt(i)
-                        }
-                        apps = sortedApps
-                        appsAdapter.filter.filter(binding.search.text?.toString() ?: "")
+                }
+                proxiedUids.clear()
+                for (i in 0 until nextUids.size()) {
+                    proxiedUids[nextUids.keyAt(i)] = nextUids.valueAt(i)
+                }
+                val serialized = snapshotApps.filter { nextUids[it.uid] }
+                    .joinToString("\n") { it.packageName }
+                val generation = persistSelectionSerialized(serialized)
+                val sortSnapshot = nextUids.clone()
+                lifecycleScope.launch {
+                    val sortedApps = withContext(Dispatchers.Default) {
+                        snapshotApps.sortedWith(compareBy({ !sortSnapshot[it.uid] }, { it.name.toString() }))
                     }
+                    if (isFinishing || isDestroyed || selectionWriteGeneration.get() != generation) {
+                        return@launch
+                    }
+                    apps = sortedApps
+                    appsAdapter.filter.filter(binding.search.text?.toString() ?: "")
                 }
 
                 return true
             }
 
             R.id.action_clear_selections -> {
-                val snapshotApps = apps
-                runOnDefaultDispatcher {
-                    DataStore.individual = ""
-                    val sortedApps = snapshotApps.sortedBy { it.name.toString() }
-                    onMainDispatcher {
-                        if (isFinishing || isDestroyed) return@onMainDispatcher
-                        proxiedUids.clear()
+                val shouldResortDisplayedApps = coldLoadState.onClearSelections()
+                proxiedUids.clear()
+                val generation = persistSelectionSerialized("")
+                if (shouldResortDisplayedApps) {
+                    val snapshotApps = apps
+                    lifecycleScope.launch {
+                        val sortedApps = withContext(Dispatchers.Default) {
+                            snapshotApps.sortedBy { it.name.toString() }
+                        }
+                        if (isFinishing || isDestroyed || selectionWriteGeneration.get() != generation) {
+                            return@launch
+                        }
                         apps = sortedApps
                         appsAdapter.filter.filter(binding.search.text?.toString() ?: "")
                     }
@@ -327,12 +370,14 @@ class AppManagerActivity : ThemedActivity() {
                 if (parsed != null) {
                     val appsText = parsed.packages.joinToString("\n")
                     binding.bypassGroup.check(if (parsed.bypass) R.id.appProxyModeBypass else R.id.appProxyModeOn)
-                    DataStore.individual = appsText
+                    if (coldLoadState.onImportClipboard(appsText)) {
+                        initProxiedUids(appsText)
+                        appsAdapter.notifyItemRangeChanged(0, appsAdapter.itemCount, SWITCH)
+                    }
+                    persistSelectionSerialized(appsText)
                     Snackbar.make(
                         binding.list, R.string.action_import_msg, Snackbar.LENGTH_LONG
                     ).show()
-                    initProxiedUids(appsText)
-                    appsAdapter.notifyItemRangeChanged(0, appsAdapter.itemCount, SWITCH)
                     return true
                 }
                 Snackbar.make(binding.list, R.string.action_import_err, Snackbar.LENGTH_LONG).show()
@@ -342,45 +387,53 @@ class AppManagerActivity : ThemedActivity() {
     }
 
     private fun selectProxyApp() {
+        if (!coldLoadState.appsLoaded) return
         MaterialAlertDialogBuilder(this).setTitle(R.string.confirm)
             .setMessage(R.string.auto_select_proxy_apps_message)
             .setPositiveButton(R.string.yes) { _, _ ->
-                try {
-                    val needProxyAppsList = getAutoProxyApps("")
-                    val bypass = DataStore.bypass
-                    proxiedUids.clear()
-                    for (app in cachedApps) {
-                        val needProxy =
-                            needProxyAppsList.contains(app.key) || (app.value.applicationInfo?.uid
-                                ?: 0) == 1000
-                        if (needProxy) {
-                            if (!bypass) {
-                                app.value.applicationInfo?.apply {
-                                    proxiedUids[uid] = true
-                                }
-                            }
-                        } else {
-                            if (bypass) {
-                                app.value.applicationInfo?.apply {
-                                    proxiedUids[uid] = true
-                                }
-                            }
+                if (!coldLoadState.appsLoaded) return@setPositiveButton
+                val bypass = DataStore.bypass
+                val snapshotApps = apps
+                val installedAppUids = snapshotApps.map { it.packageName to it.uid }
+                lifecycleScope.launch {
+                    try {
+                        val selectedUids = withContext(Dispatchers.IO) {
+                            val autoProxyPackages = loadAutoProxyPackages("")
+                            computeAutoSelectedProxyUids(
+                                installedAppUids = installedAppUids,
+                                autoProxyPackages = autoProxyPackages,
+                                bypass = bypass,
+                            )
                         }
+                        if (isFinishing || isDestroyed) return@launch
+                        coldLoadState.onUserMutatedSelection()
+                        proxiedUids.clear()
+                        for (uid in selectedUids) {
+                            proxiedUids[uid] = true
+                        }
+                        val serialized = snapshotApps.filter { isProxiedApp(it) }
+                            .joinToString("\n") { it.packageName }
+                        val generation = persistSelectionSerialized(serialized)
+                        val sortSnapshot = proxiedUids.clone()
+                        val sortedApps = withContext(Dispatchers.Default) {
+                            snapshotApps.sortedWith(compareBy({ !sortSnapshot[it.uid] }, { it.name.toString() }))
+                        }
+                        if (isFinishing || isDestroyed || selectionWriteGeneration.get() != generation) {
+                            return@launch
+                        }
+                        apps = sortedApps
+                        appsAdapter.filter.filter(binding.search.text?.toString() ?: "")
+                    } catch (e: Exception) {
+                        Logs.e(e)
                     }
-                    DataStore.individual =
-                        apps.filter { isProxiedApp(it) }.joinToString("\n") { it.packageName }
-                    apps = apps.sortedWith(compareBy({ !isProxiedApp(it) }, { it.name.toString() }))
-                    appsAdapter.filter.filter(binding.search.text?.toString() ?: "")
-                } catch (e: Exception) {
-                    Logs.e(e)
                 }
             }
             .setNegativeButton(R.string.no, null)
             .show()
     }
 
-    private fun getAutoProxyApps(content: String): List<String> {
-        var list = listOf<String>()
+    private fun loadAutoProxyPackages(content: String): Set<String> {
+        val packages = HashSet<String>()
         try {
             val proxyApps = if (TextUtils.isEmpty(content)) {
                 NGUtil.readTextFromAssets(app, "proxy_packagename.txt")
@@ -388,11 +441,16 @@ class AppManagerActivity : ThemedActivity() {
                 content
             }
             if (!TextUtils.isEmpty(proxyApps)) {
-                list = proxyApps.split("\n")
+                for (line in proxyApps.lineSequence()) {
+                    val trimmed = line.trim()
+                    if (trimmed.isNotEmpty()) {
+                        packages.add(trimmed)
+                    }
+                }
             }
         } catch (_: Exception) {
         }
-        return list
+        return packages
     }
 
     override fun supportNavigateUpTo(upIntent: Intent) =
@@ -406,5 +464,25 @@ class AppManagerActivity : ThemedActivity() {
         instance = null
         loader?.cancel()
         super.onDestroy()
+    }
+}
+
+internal fun computeAutoSelectedProxyUids(
+    installedAppUids: List<Pair<String, Int>>,
+    autoProxyPackages: Set<String>,
+    bypass: Boolean,
+): Set<Int> {
+    val allUids = HashSet<Int>(installedAppUids.size)
+    val needProxyUids = HashSet<Int>()
+    for ((packageName, uid) in installedAppUids) {
+        allUids.add(uid)
+        if (uid == 1000 || packageName in autoProxyPackages) {
+            needProxyUids.add(uid)
+        }
+    }
+    return if (bypass) {
+        allUids - needProxyUids
+    } else {
+        needProxyUids
     }
 }

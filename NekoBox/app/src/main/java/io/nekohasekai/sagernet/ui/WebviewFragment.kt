@@ -1302,7 +1302,7 @@ class WebviewFragment : ToolbarFragment(R.layout.layout_webview), Toolbar.OnMenu
                     .setPositiveButton(android.R.string.ok) { _, _ ->
                         if (!isAdded) return@setPositiveButton
                         val newUrl = inputView.text.toString().trim()
-                        if (!isAllowedDashboardUrl(newUrl)) {
+                        if (!isAllowedDashboardUrl(newUrl) || shouldBlockLocalBootstrapNavigation(newUrl)) {
                             Toast.makeText(
                                 requireContext(),
                                 R.string.dashboard_https_or_local_only,

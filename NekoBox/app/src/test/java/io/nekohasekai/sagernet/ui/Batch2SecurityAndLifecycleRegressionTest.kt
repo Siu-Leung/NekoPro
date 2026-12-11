@@ -47,12 +47,23 @@ class Batch2SecurityAndLifecycleRegressionTest {
         val b64Clean = Util.b64EncodeUrlSafe(cleanPayload.toByteArray(Charsets.UTF_8))
         assertEquals(listOf("HK 01 VIP", "SG-02"), RawUpdater.parseSubscription(b64Clean)?.map { it.name })
 
+        // Known unsupported legacy URI schemes (ssr://, brook://) are cleanly skipped in mixed subscriptions
+        for (unsupported in listOf(
+            "ssr://c3NyLmV4YW1wbGUuY29tOjQ0MzpvcmlnaW46YWVzLTI1Ni1jZmI6cGxhaW46cGFzcw",
+            "brook://server?server=1.2.3.4:9999&password=secret",
+        )) {
+            val mixed = "$validVless\n$unsupported\n$validSocks"
+            val parsedMixed = parseProxies(mixed, forSubscription = true)
+            assertEquals("Expected $unsupported to be skipped cleanly", listOf("HK 01 VIP", "SG-02"), parsedMixed.map { it.name })
+            val b64Mixed = Util.b64EncodeUrlSafe(mixed.toByteArray(Charsets.UTF_8))
+            assertEquals(listOf("HK 01 VIP", "SG-02"), RawUpdater.parseSubscription(b64Mixed)?.map { it.name })
+        }
+
         // Any corrupt or unparseable recognized proxy URI scheme MUST abort subscription parsing
         val corruptLines = listOf(
             "vless://not-a-valid-vless-uri-without-port-or-host",
             "mieru://CgR0ZXN0",
             "snell://secret-token-xyz@snell.example.com:8443?version=3#legacy",
-            "ssr://c3NyLmV4YW1wbGUuY29tOjQ0MzpvcmlnaW46YWVzLTI1Ni1jZmI6cGxhaW46cGFzcw",
             "wg://private-secret@wg.example.com:51820",
             "http://proxyuser:proxypass@:99999",
         )

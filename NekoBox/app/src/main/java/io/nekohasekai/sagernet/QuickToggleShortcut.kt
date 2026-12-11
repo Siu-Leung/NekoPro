@@ -23,6 +23,7 @@ package io.nekohasekai.sagernet
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.ShortcutManager
+import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.os.RemoteException
@@ -34,6 +35,7 @@ import io.nekohasekai.sagernet.aidl.ISagerNetService
 import io.nekohasekai.sagernet.bg.BaseService
 import io.nekohasekai.sagernet.bg.SagerConnection
 import io.nekohasekai.sagernet.database.DataStore
+import io.nekohasekai.sagernet.ui.VpnRequestActivity
 
 @Suppress("DEPRECATION")
 class QuickToggleShortcut : Activity(), SagerConnection.Callback {
@@ -59,7 +61,7 @@ class QuickToggleShortcut : Activity(), SagerConnection.Callback {
             profileId = intent.getLongExtra("profile", -1L)
             connection.connect(this, this)
             if (Build.VERSION.SDK_INT >= 25) {
-                getSystemService<ShortcutManager>()!!.reportShortcutUsed(if (profileId >= 0) "shortcut-profile-$profileId" else "toggle")
+                getSystemService<ShortcutManager>()?.reportShortcutUsed(if (profileId >= 0) "shortcut-profile-$profileId" else "toggle")
             }
         }
     }
@@ -81,9 +83,13 @@ class QuickToggleShortcut : Activity(), SagerConnection.Callback {
                     SagerNet.reloadService(io.nekohasekai.sagernet.bg.ReloadReason.SelectorOnly(profileId))
                 }
             }
-            state == BaseService.State.Stopped -> {
+            state == BaseService.State.Stopped || state == BaseService.State.Idle -> {
                 if (profileId >= 0L) DataStore.selectedProxy = profileId
-                SagerNet.startService()
+                if (DataStore.serviceMode == Key.MODE_VPN && VpnService.prepare(this) != null) {
+                    startActivity(Intent(this, VpnRequestActivity::class.java))
+                } else {
+                    SagerNet.startService()
+                }
             }
         }
         finish()

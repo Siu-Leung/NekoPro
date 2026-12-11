@@ -42,16 +42,19 @@ fun parseTuic(url: String): TuicBean {
             congestionController = it
         }
         link.queryParameter("udp_relay_mode")?.let {
-            udpRelayMode = it
+            udpRelayMode = it.trim().lowercase()
         }
         link.queryParameter("alpn")?.let {
             alpn = it
         }
-        link.queryParameter("allow_insecure")?.let {
-            if (it == "1") allowInsecure = true
+        (link.queryParameter("allow_insecure") ?: link.queryParameter("insecure"))?.let {
+            if (it == "1" || it.equals("true", ignoreCase = true)) allowInsecure = true
         }
         link.queryParameter("disable_sni")?.let {
-            if (it == "1") disableSNI = true
+            if (it == "1" || it.equals("true", ignoreCase = true)) disableSNI = true
+        }
+        (link.queryParameter("reduce_rtt") ?: link.queryParameter("zero_rtt_handshake"))?.let {
+            if (it == "1" || it.equals("true", ignoreCase = true)) reduceRTT = true
         }
     }
 }
@@ -60,18 +63,25 @@ fun TuicBean.toUri(): String {
     val builder = linkBuilder().username(uuid!!).password(token!!).host(serverAddress!!).port(serverPort!!)
 
     builder.addQueryParameter("congestion_control", congestionController!!)
-    builder.addQueryParameter("udp_relay_mode", udpRelayMode!!)
+    builder.addQueryParameter("udp_relay_mode", udpRelayMode!!.trim().lowercase())
 
     if (sni!!.isNotBlank()) builder.addQueryParameter("sni", sni)
     if (alpn!!.isNotBlank()) builder.addQueryParameter("alpn", alpn!!.listByLineOrComma().joinToString(","))
-    if (allowInsecure!!) builder.addQueryParameter("allow_insecure", "1")
-    if (disableSNI!!) builder.addQueryParameter("disable_sni", "1")
+    if (allowInsecure == true) builder.addQueryParameter("allow_insecure", "1")
+    if (disableSNI == true) builder.addQueryParameter("disable_sni", "1")
+    if (reduceRTT == true) builder.addQueryParameter("reduce_rtt", "1")
     if (name!!.isNotBlank()) builder.encodedFragment(name!!.urlSafe())
 
     return builder.toLink("tuic")
 }
 
-fun buildSingBoxOutboundTuicBean(bean: TuicBean): SingBoxOptions.Outbound_TUICOptions {
+fun buildSingBoxOutboundTuicBean(bean: TuicBean): SingBoxOptions.Outbound_TUICOptions =
+    buildSingBoxOutboundTuicBean(bean, DataStore.globalAllowInsecure)
+
+internal fun buildSingBoxOutboundTuicBean(
+    bean: TuicBean,
+    globalAllowInsecure: Boolean,
+): SingBoxOptions.Outbound_TUICOptions {
     if (bean.protocolVersion == 4) throw Exception("TUIC v4 is no longer supported")
     return SingBoxOptions.Outbound_TUICOptions().apply {
         type = "tuic"
@@ -80,7 +90,7 @@ fun buildSingBoxOutboundTuicBean(bean: TuicBean): SingBoxOptions.Outbound_TUICOp
         uuid = bean.uuid!!
         password = bean.token!!
         congestion_control = bean.congestionController!!
-        when (bean.udpRelayMode) {
+        when (bean.udpRelayMode?.trim()?.lowercase()) {
             "quic" -> udp_relay_mode = "quic"
         }
         zero_rtt_handshake = bean.reduceRTT!!
@@ -95,7 +105,7 @@ fun buildSingBoxOutboundTuicBean(bean: TuicBean): SingBoxOptions.Outbound_TUICOp
                 certificate = bean.caText!!
             }
             disable_sni = bean.disableSNI!!
-            insecure = bean.allowInsecure!! || DataStore.globalAllowInsecure
+            insecure = bean.allowInsecure!! || globalAllowInsecure
             enabled = true
         }
     }

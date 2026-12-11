@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -261,5 +262,120 @@ func TestCacheFileFakeIPOverwriteAndReserveCloneSlices(t *testing.T) {
 		if got, ok := cf.FakeIPLoadDomain("host-"+addr.String()+".example", false); ok {
 			t.Fatalf("expected reverse mapping for %s evicted, still mapped to %s", addr, got)
 		}
+	}
+}
+
+func TestCacheFileConcurrentCloseWaitsAndPropagatesError(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "cache.db")
+	cf := New(context.Background(), logger.NOP(), option.CacheFileOptions{
+		Enabled: true,
+		Path:    dbPath,
+	})
+	if err := cf.Start(adapter.StartStateInitialize, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	sentinel := errors.New("bbolt close failure")
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var closeCalls atomic.Int32
+	cf.closeDB = func(db *bbolt.DB) error {
+		closeCalls.Add(1)
+		close(entered)
+		<-release
+		_ = db.Close()
+		return sentinel
+	}
+
+	const callers = 4
+	errCh := make(chan error, callers)
+	var wg sync.WaitGroup
+	for range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errCh <- cf.Close()
+		}()
+	}
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("db.Close did not start")
+	}
+
+	// No concurrent Close() caller may return before db.Close finishes.
+	select {
+	case err := <-errCh:
+		t.Fatalf("concurrent CacheFile.Close() returned early with %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+	wg.Wait()
+	close(errCh)
+
+	if got := closeCalls.Load(); got != 1 {
+		t.Fatalf("db.Close called %d times, want 1", got)
+	}
+	for err := range errCh {
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("Close() err = %v, want %v", err, sentinel)
+		}
+	}
+}
+
+func TestCacheFileConcurrentCloseReleasesFileLockBeforeReturn(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "cache.db")
+	cf := New(context.Background(), logger.NOP(), option.CacheFileOptions{
+		Enabled: true,
+		Path:    dbPath,
+	})
+	if err := cf.Start(adapter.StartStateInitialize, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	cf.closeDB = func(db *bbolt.DB) error {
+		close(entered)
+		<-release
+		return db.Close()
+	}
+
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- cf.Close()
+	}()
+	<-entered
+
+	secondDone := make(chan error, 1)
+	go func() {
+		err := cf.Close()
+		if err != nil {
+			secondDone <- err
+			return
+		}
+		// Immediately reopening bbolt with a short timeout proves the file lock is already released.
+		reopened, openErr := bbolt.Open(dbPath, 0o666, &bbolt.Options{Timeout: 100 * time.Millisecond})
+		if openErr != nil {
+			secondDone <- openErr
+			return
+		}
+		secondDone <- reopened.Close()
+	}()
+
+	select {
+	case err := <-secondDone:
+		t.Fatalf("second Close() returned before first Close() released bbolt lock: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first Close(): %v", err)
+	}
+	if err := <-secondDone; err != nil {
+		t.Fatalf("second Close() + immediate bbolt reopen failed: %v", err)
 	}
 }

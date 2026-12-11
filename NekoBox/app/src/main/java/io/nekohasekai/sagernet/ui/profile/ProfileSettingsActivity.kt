@@ -114,6 +114,10 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
     private var editorSessionToken: String = ""
     private val isSaving = AtomicBoolean(false)
     protected val initDone = CompletableDeferred<Unit>()
+    @Volatile
+    private var editingGroupType: Int = GroupType.SUBSCRIPTION
+    @Volatile
+    private var hasOtherBasicGroup: Boolean = false
 
     open suspend fun validateBeforeSave(): Boolean = true
 
@@ -160,6 +164,14 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
             }
             DataStore.dirty = savedInstanceState.getBoolean(STATE_DIRTY, DataStore.dirty)
             initDone.complete(Unit)
+            runOnDefaultDispatcher {
+                refreshMoveMenuState(editingId, DataStore.editingGroup)
+                onMainDispatcher {
+                    if (!isFinishing && !isDestroyed) {
+                        invalidateOptionsMenu()
+                    }
+                }
+            }
             if (supportFragmentManager.findFragmentById(R.id.settings) == null &&
                 !supportFragmentManager.isStateSaved
             ) {
@@ -196,6 +208,7 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
                         DataStore.serverCustom = loadedBean.customConfigJson.orEmpty()
                         DataStore.serverCustomOutbound = loadedBean.customOutboundJson.orEmpty()
                     }
+                    refreshMoveMenuState(editingId, DataStore.editingGroup)
                     DataStore.profileCacheStore.putString(CACHE_SESSION_TOKEN_KEY, editorSessionToken)
                     DataStore.dirty = false
                 } finally {
@@ -203,7 +216,11 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
                 }
 
                 onMainDispatcher {
-                    if (isFinishing || isDestroyed || supportFragmentManager.isStateSaved) {
+                    if (isFinishing || isDestroyed) {
+                        return@onMainDispatcher
+                    }
+                    invalidateOptionsMenu()
+                    if (supportFragmentManager.isStateSaved) {
                         return@onMainDispatcher
                     }
                     supportFragmentManager.beginTransaction()
@@ -212,6 +229,18 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
                 }
             }
         }
+    }
+
+    private fun refreshMoveMenuState(editingId: Long, groupId: Long) {
+        if (editingId == 0L || groupId <= 0L) {
+            editingGroupType = GroupType.SUBSCRIPTION
+            hasOtherBasicGroup = false
+            return
+        }
+        val group = SagerDatabase.groupDao.getById(groupId)
+        editingGroupType = group?.type ?: GroupType.SUBSCRIPTION
+        hasOtherBasicGroup = editingGroupType == GroupType.BASIC &&
+            SagerDatabase.groupDao.allGroups().count { it.type == GroupType.BASIC } > 1
     }
 
     open suspend fun saveAndExit() {
@@ -280,11 +309,9 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
         menuInflater.inflate(R.menu.profile_config_menu, menu)
         menu.findItem(R.id.action_move)?.apply {
-            if (DataStore.editingId != 0L // not new profile
-                && SagerDatabase.groupDao.getById(DataStore.editingGroup)?.type == GroupType.BASIC // not in subscription group
-                && SagerDatabase.groupDao.allGroups()
-                    .filter { it.type == GroupType.BASIC }.size > 1 // have other basic group
-            ) isVisible = true
+            isVisible = DataStore.editingId != 0L &&
+                editingGroupType == GroupType.BASIC &&
+                hasOtherBasicGroup
         }
         menu.findItem(R.id.action_create_shortcut)?.apply {
             if (Build.VERSION.SDK_INT >= 26 && DataStore.editingId != 0L) {
@@ -446,39 +473,45 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
 
             R.id.action_move -> {
                 val activity = requireActivity() as ProfileSettingsActivity<*>
-                val ent = activity.proxyEntity ?: return true
-                val view = LinearLayout(context).apply {
-                    orientation = LinearLayout.VERTICAL
-
-                    SagerDatabase.groupDao.allGroups()
+                runOnDefaultDispatcher {
+                    val ent = activity.proxyEntity ?: return@runOnDefaultDispatcher
+                    val targetGroups = SagerDatabase.groupDao.allGroups()
                         .filter { it.type == GroupType.BASIC && it.id != ent.groupId }
-                        .forEach { group ->
-                            LayoutGroupItemBinding.inflate(layoutInflater, this, true).apply {
-                                edit.isVisible = false
-                                options.isVisible = false
-                                groupName.text = group.displayName()
-                                groupUpdate.text = getString(R.string.move)
-                                groupUpdate.setOnClickListener {
-                                    runOnDefaultDispatcher {
-                                        val oldGroupId = ent.groupId
-                                        val newGroupId = group.id
-                                        ent.groupId = newGroupId
-                                        ProfileManager.updateProfile(ent)
-                                        GroupManager.postUpdate(oldGroupId) // reload
-                                        GroupManager.postUpdate(newGroupId)
-                                        DataStore.editingGroup = newGroupId // post switch animation
-                                        runOnMainDispatcher {
-                                            activity.finish()
+                    onMainDispatcher {
+                        val ctx = context ?: return@onMainDispatcher
+                        if (!isAdded || activity.isFinishing || activity.isDestroyed) return@onMainDispatcher
+                        val view = LinearLayout(ctx).apply {
+                            orientation = LinearLayout.VERTICAL
+
+                            targetGroups.forEach { group ->
+                                LayoutGroupItemBinding.inflate(layoutInflater, this, true).apply {
+                                    edit.isVisible = false
+                                    options.isVisible = false
+                                    groupName.text = group.displayName()
+                                    groupUpdate.text = getString(R.string.move)
+                                    groupUpdate.setOnClickListener {
+                                        runOnDefaultDispatcher {
+                                            val oldGroupId = ent.groupId
+                                            val newGroupId = group.id
+                                            ent.groupId = newGroupId
+                                            ProfileManager.updateProfile(ent)
+                                            GroupManager.postUpdate(oldGroupId) // reload
+                                            GroupManager.postUpdate(newGroupId)
+                                            DataStore.editingGroup = newGroupId // post switch animation
+                                            runOnMainDispatcher {
+                                                activity.finish()
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
+                        val scrollView = ScrollView(ctx).apply {
+                            addView(view)
+                        }
+                        MaterialAlertDialogBuilder(activity).setView(scrollView).show()
+                    }
                 }
-                val scrollView = ScrollView(context).apply {
-                    addView(view)
-                }
-                MaterialAlertDialogBuilder(activity).setView(scrollView).show()
                 true
             }
 

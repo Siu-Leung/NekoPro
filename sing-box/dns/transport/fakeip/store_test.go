@@ -7,7 +7,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing/common/logger"
 )
 
@@ -121,5 +123,76 @@ func TestStoreCreateStorageErrorDoesNotAdvancePool(t *testing.T) {
 	}
 	if dom, ok := store.Lookup(addr); !ok || dom != "ok.example" {
 		t.Fatalf("Lookup(%s) = (%q, %v), want ok.example", addr, dom, ok)
+	}
+}
+
+type blockingSaveMetadataStorage struct {
+	*MemoryStorage
+	entered chan struct{}
+	release chan struct{}
+	calls   atomic.Int32
+	err     error
+}
+
+func (s *blockingSaveMetadataStorage) FakeIPSaveMetadata(metadata *adapter.FakeIPMetadata) error {
+	s.calls.Add(1)
+	close(s.entered)
+	<-s.release
+	_ = s.MemoryStorage.FakeIPSaveMetadata(metadata)
+	return s.err
+}
+
+func TestStoreConcurrentCloseWaitsForSaveMetadataAndPropagatesError(t *testing.T) {
+	store, err := NewStore(context.Background(), logger.NOP(), netip.MustParsePrefix("198.18.0.0/24"), netip.Prefix{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	sentinel := errors.New("save metadata failed")
+	storage := &blockingSaveMetadataStorage{
+		MemoryStorage: NewMemoryStorage(),
+		entered:       make(chan struct{}),
+		release:       make(chan struct{}),
+		err:           sentinel,
+	}
+	store.storage = storage
+
+	const callers = 4
+	errCh := make(chan error, callers)
+	var wg sync.WaitGroup
+	for range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errCh <- store.Close()
+		}()
+	}
+
+	select {
+	case <-storage.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("FakeIPSaveMetadata did not start")
+	}
+
+	select {
+	case err := <-errCh:
+		t.Fatalf("concurrent Store.Close() returned early with %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(storage.release)
+	wg.Wait()
+	close(errCh)
+
+	if got := storage.calls.Load(); got != 1 {
+		t.Fatalf("FakeIPSaveMetadata called %d times, want 1", got)
+	}
+	for err := range errCh {
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("Close() err = %v, want %v", err, sentinel)
+		}
 	}
 }

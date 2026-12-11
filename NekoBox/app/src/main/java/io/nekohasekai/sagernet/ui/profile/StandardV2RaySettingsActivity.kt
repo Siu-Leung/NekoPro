@@ -13,6 +13,7 @@ import io.nekohasekai.sagernet.fmt.http.HttpBean
 import io.nekohasekai.sagernet.fmt.trojan.TrojanBean
 import io.nekohasekai.sagernet.fmt.v2ray.StandardV2RayBean
 import io.nekohasekai.sagernet.fmt.v2ray.VMessBean
+import io.nekohasekai.sagernet.fmt.v2ray.isVlessVisionFlowCompatible
 import io.nekohasekai.sagernet.fmt.v2ray.normalizeVlessEncryption
 import moe.matsuri.nb4a.proxy.PreferenceBinding
 import moe.matsuri.nb4a.proxy.PreferenceBindingManager
@@ -107,6 +108,21 @@ abstract class StandardV2RaySettingsActivity : ProfileSettingsActivity<StandardV
         } else {
             ""
         }
+        if (isVLESS && !isVlessVisionFlowCompatible(this.type, vlessEncryption)) {
+            encryption = ""
+        }
+        val normalizedSecurity = this.security?.trim()?.lowercase().orEmpty()
+        if (normalizedSecurity.isEmpty() || normalizedSecurity == "none" || "tls" !in normalizedSecurity) {
+            sni = ""
+            alpn = ""
+            certificates = ""
+            utlsFingerprint = ""
+            realityPubKey = ""
+            realityShortId = ""
+            enableECH = false
+            echConfig = ""
+            allowInsecure = false
+        }
     }
 
     private lateinit var securityCategory: PreferenceCategory
@@ -191,10 +207,12 @@ abstract class StandardV2RaySettingsActivity : ProfileSettingsActivity<StandardV
             updateView(type.readStringFromCache())
             setOnPreferenceChangeListener { _, newValue ->
                 val nextNetwork = newValue as String
+                var nextVlessEnc = vlessEncryption.readStringFromCache()
                 if (isVless &&
                     !isVlessEncryptionCompatibleWithTransport(true, nextNetwork) &&
-                    normalizeVlessEncryption(vlessEncryption.readStringFromCache()).isNotEmpty()
+                    normalizeVlessEncryption(nextVlessEnc).isNotEmpty()
                 ) {
+                    nextVlessEnc = ""
                     (vlessEncryption.preference as? EditTextPreference)?.text = ""
                     DataStore.profileCacheStore.putString("vlessEncryption", "")
                     Toast.makeText(
@@ -203,9 +221,30 @@ abstract class StandardV2RaySettingsActivity : ProfileSettingsActivity<StandardV
                         Toast.LENGTH_LONG,
                     ).show()
                 }
-                updateView(nextNetwork)
+                if (isVless &&
+                    !isVlessVisionFlowCompatible(nextNetwork, nextVlessEnc) &&
+                    encryption.readStringFromCache().isNotBlank()
+                ) {
+                    (encryption.preference as? SimpleMenuPreference)?.value = ""
+                    DataStore.profileCacheStore.putString("encryption", "")
+                }
+                updateView(nextNetwork, nextVlessEnc)
                 true
             }
+        }
+
+        vlessEncryption.preference.setOnPreferenceChangeListener { _, newValue ->
+            val nextVlessEnc = newValue as? String ?: ""
+            val currentNetwork = type.readStringFromCache()
+            if (isVless &&
+                !isVlessVisionFlowCompatible(currentNetwork, nextVlessEnc) &&
+                encryption.readStringFromCache().isNotBlank()
+            ) {
+                (encryption.preference as? SimpleMenuPreference)?.value = ""
+                DataStore.profileCacheStore.putString("encryption", "")
+            }
+            updateView(currentNetwork, nextVlessEnc)
+            true
         }
 
         security.preference.apply {
@@ -218,11 +257,19 @@ abstract class StandardV2RaySettingsActivity : ProfileSettingsActivity<StandardV
         }
     }
 
-    private fun updateView(network: String) {
+    private fun updateView(
+        network: String,
+        currentVlessEncryption: String = vlessEncryption.readStringFromCache(),
+    ) {
         val isVless = tmpBean?.isVLESS == true
         val vlessEncSupported = isVlessEncryptionCompatibleWithTransport(isVless, network)
         vlessEncryption.preference.isVisible = vlessEncSupported
         vlessEncryption.preference.isEnabled = vlessEncSupported
+        if (isVless) {
+            val flowSupported = isVlessVisionFlowCompatible(network, currentVlessEncryption)
+            encryption.preference.isVisible = flowSupported
+            encryption.preference.isEnabled = flowSupported
+        }
         host.preference.isVisible = false
         path.preference.isVisible = false
         wsCategory.isVisible = false

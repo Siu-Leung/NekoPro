@@ -56,8 +56,10 @@ abstract class AbstractBean : Serializable(), Cloneable {
         deserialize(input)
         val extraVersion = input.readInt()
         name = input.readString()
-        customOutboundJson = input.readString()
-        customConfigJson = input.readString()
+        if (extraVersion >= 1) {
+            customOutboundJson = input.readString()
+            customConfigJson = input.readString()
+        }
     }
 
     open fun serialize(output: ByteBufferOutput) {

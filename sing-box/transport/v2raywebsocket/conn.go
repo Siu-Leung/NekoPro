@@ -169,6 +169,9 @@ func (c *EarlyWebsocketConn) writeRequest(content []byte) error {
 		earlyDataString := base64.RawURLEncoding.EncodeToString(earlyData)
 		if c.earlyDataHeaderName == "" {
 			requestURL.Path += earlyDataString
+			if requestURL.RawPath != "" {
+				requestURL.RawPath += earlyDataString
+			}
 		} else {
 			headers = headers.Clone()
 			headers.Set(c.earlyDataHeaderName, earlyDataString)

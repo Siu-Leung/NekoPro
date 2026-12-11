@@ -58,13 +58,17 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 		requestURL.Scheme = "https"
 	}
 	requestURL.Host = serverAddr.String()
-	requestURL.Path = options.Path
-	err := sHTTP.URLSetPath(&requestURL, options.Path)
+	pathPart, rawQuery, _ := strings.Cut(options.Path, "?")
+	err := sHTTP.URLSetPath(&requestURL, pathPart)
 	if err != nil {
 		return nil, E.Cause(err, "parse path")
 	}
+	requestURL.RawQuery = rawQuery
 	if !strings.HasPrefix(requestURL.Path, "/") {
 		requestURL.Path = "/" + requestURL.Path
+		if requestURL.RawPath != "" && !strings.HasPrefix(requestURL.RawPath, "/") {
+			requestURL.RawPath = "/" + requestURL.RawPath
+		}
 	}
 	headers := make(http.Header)
 	for key, value := range options.Headers {

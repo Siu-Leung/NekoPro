@@ -114,10 +114,11 @@ object PackageCache {
         }
         if (!registerd.get()) {
             register()
-            return
         }
-        runBlocking {
-            loaded.await()
+        if (!loaded.isCompleted) {
+            runBlocking {
+                loaded.await()
+            }
         }
     }
 

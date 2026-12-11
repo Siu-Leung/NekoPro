@@ -45,7 +45,7 @@ fun parseNaive(link: String): NaiveBean {
 }
 
 fun NaiveBean.toUri(proxyOnly: Boolean = false, hostOverride: String? = null): String {
-    val host = hostOverride ?: finalAddress ?: serverAddress!!
+    val host = hostOverride ?: if (proxyOnly) (finalAddress ?: serverAddress!!) else (serverAddress ?: finalAddress!!)
     val port = if (proxyOnly) finalPort else (serverPort ?: finalPort)
     val builder = linkBuilder().host(host).port(port)
     if (username!!.isNotBlank()) {

@@ -89,9 +89,11 @@ type HTTPSTransport struct {
 	serverAddr       M.Socksaddr
 	fallback         *atomic.Bool
 	keepIdle         atomic.Bool
-	transportAccess  sync.Mutex
-	transport        *HTTPSTransportWrapper
-	transportResetAt time.Time
+	transportAccess   sync.Mutex
+	transport         *HTTPSTransportWrapper
+	transportInFlight map[*HTTPSTransportWrapper]int
+	retiredTransports map[*HTTPSTransportWrapper]struct{}
+	transportResetAt  time.Time
 }
 
 func NewHTTPS(ctx context.Context, logger log.ContextLogger, tag string, options option.RemoteHTTPSDNSServerOptions) (adapter.DNSTransport, error) {
@@ -225,8 +227,22 @@ func (t *HTTPSTransport) Start(stage adapter.StartStage, scope *adapter.Scope) e
 
 func (t *HTTPSTransport) Reset() {
 	t.transportAccess.Lock()
-	defer t.transportAccess.Unlock()
-	t.resetTransportLocked()
+	oldTransport := t.replaceTransportLocked()
+	toClose := make([]*HTTPSTransportWrapper, 0, 1+len(t.retiredTransports))
+	toClose = append(toClose, oldTransport)
+	for retired := range t.retiredTransports {
+		toClose = append(toClose, retired)
+	}
+	t.retiredTransports = nil
+	t.transportAccess.Unlock()
+	for _, transport := range toClose {
+		transport.Close()
+	}
+}
+
+func (t *HTTPSTransport) Close() error {
+	t.Reset()
+	return nil
 }
 
 func (t *HTTPSTransport) SetKeepIdleConnections(keep bool) {
@@ -238,33 +254,88 @@ func (t *HTTPSTransport) SetKeepIdleConnections(keep bool) {
 
 func (t *HTTPSTransport) CloseIdleConnections() {
 	t.transportAccess.Lock()
-	defer t.transportAccess.Unlock()
-	t.transport.CloseIdleConnections()
+	toCloseIdle := make([]*HTTPSTransportWrapper, 0, 1+len(t.retiredTransports))
+	toCloseIdle = append(toCloseIdle, t.transport)
+	for retired := range t.retiredTransports {
+		toCloseIdle = append(toCloseIdle, retired)
+	}
+	t.transportAccess.Unlock()
+	for _, transport := range toCloseIdle {
+		transport.CloseIdleConnections()
+	}
 }
 
-func (t *HTTPSTransport) resetTransportLocked() {
+func (t *HTTPSTransport) replaceTransportLocked() *HTTPSTransportWrapper {
 	oldTransport := t.transport
 	t.transport = NewHTTPSTransportWrapper(t.dialer, t.serverAddr, t.fallback)
 	t.transportResetAt = time.Now()
-	oldTransport.Close()
+	return oldTransport
+}
+
+func (t *HTTPSTransport) closeIdleIfRetired(transport *HTTPSTransportWrapper) {
+	t.transportAccess.Lock()
+	remaining := 0
+	if t.transportInFlight != nil {
+		if count := t.transportInFlight[transport]; count > 1 {
+			remaining = count - 1
+			t.transportInFlight[transport] = remaining
+		} else {
+			delete(t.transportInFlight, transport)
+		}
+	}
+	_, trackedRetired := t.retiredTransports[transport]
+	retired := t.transport != transport
+	closeFully := false
+	if retired && remaining == 0 {
+		delete(t.retiredTransports, transport)
+		closeFully = trackedRetired
+	}
+	t.transportAccess.Unlock()
+	if closeFully {
+		transport.Close()
+		return
+	}
+	if retired || !t.keepIdle.Load() {
+		transport.CloseIdleConnections()
+	}
 }
 
 func (t *HTTPSTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
 	startAt := time.Now()
-	response, err := t.exchange(ctx, message)
-	if !t.keepIdle.Load() {
-		t.CloseIdleConnections()
-	}
+	response, usedTransport, err := t.exchange(ctx, message)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, context.DeadlineExceeded) && usedTransport != nil {
 			t.transportAccess.Lock()
-			defer t.transportAccess.Unlock()
-			if t.transportResetAt.After(startAt) {
-				return nil, err
+			var oldTransport *HTTPSTransportWrapper
+			var closeOldNow bool
+			if t.transport == usedTransport && !t.transportResetAt.After(startAt) {
+				oldTransport = t.replaceTransportLocked()
+				if t.transportInFlight[oldTransport] == 0 {
+					delete(t.transportInFlight, oldTransport)
+					closeOldNow = true
+				} else {
+					if t.retiredTransports == nil {
+						t.retiredTransports = make(map[*HTTPSTransportWrapper]struct{})
+					}
+					t.retiredTransports[oldTransport] = struct{}{}
+				}
 			}
-			t.resetTransportLocked()
+			t.transportAccess.Unlock()
+			if oldTransport != nil {
+				if closeOldNow {
+					oldTransport.Close()
+				} else {
+					oldTransport.CloseIdleConnections()
+				}
+			}
+		}
+		if !t.keepIdle.Load() {
+			t.CloseIdleConnections()
 		}
 		return nil, err
+	}
+	if !t.keepIdle.Load() {
+		t.CloseIdleConnections()
 	}
 	return response, nil
 }
@@ -275,7 +346,7 @@ func (t *HTTPSTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, c
 	}()
 }
 
-func (t *HTTPSTransport) exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
+func (t *HTTPSTransport) exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, *HTTPSTransportWrapper, error) {
 	exMessage := message.Copy()
 	exMessage.Id = 0
 	exMessage.Compress = true
@@ -283,27 +354,33 @@ func (t *HTTPSTransport) exchange(ctx context.Context, message *mDNS.Msg) (*mDNS
 	rawMessage, err := exMessage.PackBuffer(requestBuffer.FreeBytes())
 	if err != nil {
 		requestBuffer.Release()
-		return nil, err
+		return nil, nil, err
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, t.destination.String(), bytes.NewReader(rawMessage))
 	if err != nil {
 		requestBuffer.Release()
-		return nil, err
+		return nil, nil, err
 	}
 	request.Header = t.headers.Clone()
 	request.Header.Set("Content-Type", MimeType)
 	request.Header.Set("Accept", MimeType)
 	t.transportAccess.Lock()
 	currentTransport := t.transport
+	if t.transportInFlight == nil {
+		t.transportInFlight = make(map[*HTTPSTransportWrapper]int)
+	}
+	t.transportInFlight[currentTransport]++
 	t.transportAccess.Unlock()
+	defer t.closeIdleIfRetired(currentTransport)
 	response, err := currentTransport.RoundTrip(request)
 	requestBuffer.Release()
 	if err != nil {
-		return nil, err
+		return nil, currentTransport, err
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return nil, E.New("unexpected status: ", response.Status)
+		return nil, currentTransport, E.New("unexpected status: ", response.Status)
 	}
-	return ReadDNSResponseMessage(response)
+	responseMessage, err := ReadDNSResponseMessage(response)
+	return responseMessage, currentTransport, err
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -302,22 +303,60 @@ const (
 	webSocketWriteTimeout              = 10 * time.Second
 )
 
-func writeWebSocketServerText(conn net.Conn, data []byte) error {
-	_ = conn.SetWriteDeadline(time.Now().Add(webSocketWriteTimeout))
-	return wsutil.WriteServerText(conn, data)
+type wsConnWriter struct {
+	conn net.Conn
+	mu   sync.Mutex
+}
+
+func newWSConnWriter(conn net.Conn) *wsConnWriter {
+	return &wsConnWriter{conn: conn}
+}
+
+func (w *wsConnWriter) WriteServerText(data []byte) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_ = w.conn.SetWriteDeadline(time.Now().Add(webSocketWriteTimeout))
+	return wsutil.WriteServerText(w.conn, data)
+}
+
+func (w *wsConnWriter) writeRaw(data []byte) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_ = w.conn.SetWriteDeadline(time.Now().Add(webSocketWriteTimeout))
+	_, err := w.conn.Write(data)
+	return err
+}
+
+func (w *wsConnWriter) controlFrameHandler() wsutil.FrameHandlerFunc {
+	var frameBuf bytes.Buffer
+	inner := wsutil.ControlFrameHandler(&frameBuf, ws.StateServerSide)
+	return func(hdr ws.Header, r io.Reader) error {
+		frameBuf.Reset()
+		err := inner(hdr, r)
+		if frameBuf.Len() > 0 {
+			if writeErr := w.writeRaw(frameBuf.Bytes()); writeErr != nil && err == nil {
+				return writeErr
+			}
+		}
+		return err
+	}
+}
+
+func writeWebSocketServerText(writer *wsConnWriter, data []byte) error {
+	return writer.WriteServerText(data)
 }
 
 // monitorWebSocketClient reads and discards incoming client WebSocket frames until
 // EOF or error, then closes conn and signals clientDone so write-only/idle server
 // streams exit immediately when a WebView tab reloads or closes.
-func monitorWebSocketClient(conn net.Conn) <-chan struct{} {
+func monitorWebSocketClient(writer *wsConnWriter) <-chan struct{} {
 	clientDone := make(chan struct{})
 	go func() {
 		defer close(clientDone)
-		defer conn.Close()
-		controlHandler := wsutil.ControlFrameHandler(conn, ws.StateServerSide)
+		defer writer.conn.Close()
+		controlHandler := writer.controlFrameHandler()
 		reader := &wsutil.Reader{
-			Source:         conn,
+			Source:         writer.conn,
 			State:          ws.StateServerSide,
 			MaxFrameSize:   maxWebSocketClientFrameBytes,
 			OnIntermediate: controlHandler,
@@ -328,7 +367,6 @@ func monitorWebSocketClient(conn net.Conn) <-chan struct{} {
 				return
 			}
 			if hdr.OpCode.IsControl() {
-				_ = conn.SetWriteDeadline(time.Now().Add(webSocketWriteTimeout))
 				if err = controlHandler(hdr, reader); err != nil {
 					return
 				}
@@ -364,20 +402,20 @@ type Traffic struct {
 func traffic(ctx context.Context, trafficManager *trafficcontrol.Manager) func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var (
-			conn       net.Conn
+			wsWriter   *wsConnWriter
 			clientDone <-chan struct{}
 		)
 		if isWebSocketUpgrade(r) {
-			var err error
-			conn, _, _, err = ws.UpgradeHTTP(r, w)
+			conn, _, _, err := ws.UpgradeHTTP(r, w)
 			if err != nil {
 				return
 			}
 			defer conn.Close()
-			clientDone = monitorWebSocketClient(conn)
+			wsWriter = newWSConnWriter(conn)
+			clientDone = monitorWebSocketClient(wsWriter)
 		}
 
-		if conn == nil {
+		if wsWriter == nil {
 			w.Header().Set("Content-Type", "application/json")
 			render.Status(r, http.StatusOK)
 		}
@@ -405,13 +443,13 @@ func traffic(ctx context.Context, trafficManager *trafficcontrol.Manager) func(w
 			if err != nil {
 				break
 			}
-			if conn == nil {
+			if wsWriter == nil {
 				_, err = w.Write(buf.Bytes())
 				if flusher, ok := w.(http.Flusher); ok {
 					flusher.Flush()
 				}
 			} else {
-				err = writeWebSocketServerText(conn, buf.Bytes())
+				err = writeWebSocketServerText(wsWriter, buf.Bytes())
 			}
 			if err != nil {
 				break
@@ -450,19 +488,20 @@ func getLogs(ctx context.Context, logFactory log.ObservableFactory) func(w http.
 		defer logFactory.UnSubscribe(subscription)
 
 		var (
-			conn       net.Conn
+			wsWriter   *wsConnWriter
 			clientDone <-chan struct{}
 		)
 		if isWebSocketUpgrade(r) {
-			conn, _, _, err = ws.UpgradeHTTP(r, w)
-			if err != nil {
+			conn, _, _, upgradeErr := ws.UpgradeHTTP(r, w)
+			if upgradeErr != nil {
 				return
 			}
 			defer conn.Close()
-			clientDone = monitorWebSocketClient(conn)
+			wsWriter = newWSConnWriter(conn)
+			clientDone = monitorWebSocketClient(wsWriter)
 		}
 
-		if conn == nil {
+		if wsWriter == nil {
 			w.Header().Set("Content-Type", "application/json")
 			render.Status(r, http.StatusOK)
 		}
@@ -492,13 +531,13 @@ func getLogs(ctx context.Context, logFactory log.ObservableFactory) func(w http.
 			if err != nil {
 				break
 			}
-			if conn == nil {
+			if wsWriter == nil {
 				_, err = w.Write(buf.Bytes())
 				if flusher, ok := w.(http.Flusher); ok {
 					flusher.Flush()
 				}
 			} else {
-				err = writeWebSocketServerText(conn, buf.Bytes())
+				err = writeWebSocketServerText(wsWriter, buf.Bytes())
 			}
 
 			if err != nil {

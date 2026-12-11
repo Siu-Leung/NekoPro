@@ -680,7 +680,7 @@
     <string name="dashboard_https_or_local_only">External dashboards must use https:// (or built-in local panel)</string>
     <string name="dashboard_copy_api_secret">Copy API Secret</string>
     <string name="dashboard_api_secret_copied">Copied local Clash API secret (for 127.0.0.1:9090)</string>
-    <string name="dashboard_custom_url_secret_hint">Automatically injected local 127.0.0.1:9090 credentials for this panel</string>
+    <string name="dashboard_custom_url_secret_hint">External panels do not receive auto-injected secrets; use \"Copy API Secret\" to paste it manually</string>
     <string name="dashboard_reset_default_url">Reset to built-in local panel</string>
     <string name="subscription_config_overwrite_title">Overwrite Local Edits?</string>
     <string name="subscription_config_overwrite_message">This group has manually edited subscription config changes. Fetching remote configuration will overwrite your local edits. Continue?</string>

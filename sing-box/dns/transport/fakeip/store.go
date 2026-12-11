@@ -25,6 +25,8 @@ type Store struct {
 	inet4         addressPool
 	inet6         addressPool
 	closed        atomic.Bool
+	closeOnce     sync.Once
+	closeErr      error
 }
 
 type addressPool struct {
@@ -127,6 +129,8 @@ func (s *Store) Start() error {
 		_ = storage.FakeIPReset()
 	}
 	s.storage = storage
+	s.closeOnce = sync.Once{}
+	s.closeErr = nil
 	s.closed.Store(false)
 	return nil
 }
@@ -136,22 +140,23 @@ func (s *Store) Contains(address netip.Addr) bool {
 }
 
 func (s *Store) Close() error {
-	if !s.closed.CompareAndSwap(false, true) {
-		return nil
-	}
-	if s.storage == nil {
-		return nil
-	}
-	s.addressAccess.Lock()
-	defer s.addressAccess.Unlock()
-	s.inet4.resetReservation()
-	s.inet6.resetReservation()
-	return s.storage.FakeIPSaveMetadata(&adapter.FakeIPMetadata{
-		Inet4Range:   s.inet4.addressRange,
-		Inet6Range:   s.inet6.addressRange,
-		Inet4Current: s.inet4.current,
-		Inet6Current: s.inet6.current,
+	s.closeOnce.Do(func() {
+		s.closed.Store(true)
+		if s.storage == nil {
+			return
+		}
+		s.addressAccess.Lock()
+		defer s.addressAccess.Unlock()
+		s.inet4.resetReservation()
+		s.inet6.resetReservation()
+		s.closeErr = s.storage.FakeIPSaveMetadata(&adapter.FakeIPMetadata{
+			Inet4Range:   s.inet4.addressRange,
+			Inet6Range:   s.inet6.addressRange,
+			Inet4Current: s.inet4.current,
+			Inet6Current: s.inet6.current,
+		})
 	})
+	return s.closeErr
 }
 
 func (s *Store) Create(domain string, isIPv6 bool) (netip.Addr, error) {

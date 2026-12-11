@@ -34,6 +34,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import moe.matsuri.nb4a.proxy.config.ConfigBean
 import moe.matsuri.nb4a.proxy.neko.NekoBean
@@ -58,6 +60,7 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
     lateinit var layoutManager: LinearLayoutManager
     lateinit var groupAdapter: GroupAdapter
     lateinit var undoManager: UndoSnackbarManager<ProxyGroup>
+    private val dbWriteMutex = Mutex()
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
@@ -103,8 +106,10 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
             override fun onSwiped(viewHolder: RecyclerView.ViewHolder, direction: Int) {
                 val index = viewHolder.bindingAdapterPosition
                 if (index == RecyclerView.NO_POSITION) return
+                val targetGroup = (viewHolder as GroupHolder).proxyGroup
+                groupAdapter.markPendingUndoDelete(targetGroup.id)
                 groupAdapter.remove(index)
-                undoManager.remove(index to (viewHolder as GroupHolder).proxyGroup)
+                undoManager.remove(index to targetGroup)
             }
 
             override fun onMove(
@@ -228,10 +233,18 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
         UndoSnackbarManager.Interface<ProxyGroup> {
 
         val groupList = ArrayList<ProxyGroup>()
+        private val pendingUndoDeleteIds = java.util.Collections.synchronizedSet(HashSet<Long>())
+
+        fun markPendingUndoDelete(groupId: Long) {
+            pendingUndoDeleteIds.add(groupId)
+        }
 
         suspend fun reload() {
+            val pendingDeletes = synchronized(pendingUndoDeleteIds) { HashSet(pendingUndoDeleteIds) }
             val groups = withContext(Dispatchers.IO) {
-                val all = SagerDatabase.groupDao.allGroups().toMutableList()
+                val all = SagerDatabase.groupDao.allGroups()
+                    .filterNot { it.id in pendingDeletes }
+                    .toMutableList()
                 val ungrouped = all.find { it.ungrouped }
                 if (all.size > 1 && ungrouped != null && SagerDatabase.proxyDao.countByGroup(ungrouped.id) == 0L) {
                     all.removeAll { it.ungrouped }
@@ -290,13 +303,15 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
         }
 
         fun commitMove() = runOnDefaultDispatcher {
-            val toSave = synchronized(updatedOrders) {
-                if (updatedOrders.isEmpty()) return@runOnDefaultDispatcher
-                LinkedHashMap(updatedOrders).also { updatedOrders.clear() }
-            }
-            SagerDatabase.instance.runInTransaction {
-                toSave.forEach { (groupId, order) ->
-                    SagerDatabase.groupDao.updateUserOrder(groupId, order)
+            dbWriteMutex.withLock {
+                val toSave = synchronized(updatedOrders) {
+                    if (updatedOrders.isEmpty()) return@withLock
+                    LinkedHashMap(updatedOrders).also { updatedOrders.clear() }
+                }
+                SagerDatabase.instance.runInTransaction {
+                    toSave.forEach { (groupId, order) ->
+                        SagerDatabase.groupDao.updateUserOrder(groupId, order)
+                    }
                 }
             }
         }
@@ -308,7 +323,9 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
         }
 
         override fun undo(actions: List<Pair<Int, ProxyGroup>>) {
+            pendingUndoDeleteIds.removeAll(actions.map { it.second.id })
             for ((index, item) in actions) {
+                if (groupList.any { it.id == item.id }) continue
                 val insertIndex = index.coerceIn(0, groupList.size)
                 groupList.add(insertIndex, item)
                 notifyItemInserted(insertIndex)
@@ -317,8 +334,13 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
 
         override fun commit(actions: List<Pair<Int, ProxyGroup>>) {
             val groups = actions.map { it.second }
+            val groupIds = groups.map { it.id }
             runOnDefaultDispatcher {
-                GroupManager.deleteGroup(groups)
+                try {
+                    GroupManager.deleteGroup(groups)
+                } finally {
+                    pendingUndoDeleteIds.removeAll(groupIds)
+                }
                 reload()
             }
         }
@@ -357,13 +379,14 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
         }
 
         override suspend fun groupUpdated(group: ProxyGroup) {
+            if (group.id in pendingUndoDeleteIds) return
             var missing = false
             onMainDispatcher {
+                if (!isAdded) return@onMainDispatcher
                 val index = groupList.indexOfFirst { it.id == group.id }
                 if (index == -1) {
                     missing = true
                 } else {
-                    undoManager.flush()
                     groupList[index] = group
                     notifyItemChanged(index)
                 }
@@ -374,8 +397,10 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
         }
 
         override suspend fun groupUpdated(groupId: Long) {
+            if (groupId in pendingUndoDeleteIds) return
             var missing = false
             onMainDispatcher {
+                if (!isAdded) return@onMainDispatcher
                 val index = groupList.indexOfFirst { it.id == groupId }
                 if (index == -1) {
                     missing = true
@@ -391,6 +416,9 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
     }
 
     override fun onDestroyView() {
+        if (::groupAdapter.isInitialized) {
+            GroupManager.removeListener(groupAdapter)
+        }
         if (::undoManager.isInitialized) {
             undoManager.flush()
         }

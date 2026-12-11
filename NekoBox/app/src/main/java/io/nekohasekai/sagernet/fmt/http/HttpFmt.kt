@@ -17,9 +17,18 @@ fun parseHttp(link: String): HttpBean {
         serverPort = httpUrl.port
         username = httpUrl.username
         password = httpUrl.password
-        sni = httpUrl.queryParameter("sni")
         name = httpUrl.fragment
         setTLS(httpUrl.scheme == "https")
+        if (isTLS()) {
+            sni = httpUrl.queryParameter("sni")
+            (httpUrl.queryParameter("allowInsecure")
+                ?: httpUrl.queryParameter("allow_insecure")
+                ?: httpUrl.queryParameter("insecure"))?.let {
+                if (it == "1" || it.equals("true", ignoreCase = true)) {
+                    allowInsecure = true
+                }
+            }
+        }
     }
 }
 
@@ -36,8 +45,13 @@ fun HttpBean.toUri(): String {
     if (password!!.isNotBlank()) {
         builder.password(password!!)
     }
-    if (sni!!.isNotBlank()) {
-        builder.addQueryParameter("sni", sni!!)
+    if (isTLS()) {
+        if (!sni.isNullOrBlank()) {
+            builder.addQueryParameter("sni", sni!!)
+        }
+        if (allowInsecure == true) {
+            builder.addQueryParameter("allowInsecure", "1")
+        }
     }
     if (name!!.isNotBlank()) {
         builder.encodedFragment(name!!.urlSafe())

@@ -1,5 +1,7 @@
 package io.nekohasekai.sagernet.fmt.hysteria
 
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.fmt.LOCALHOST
 import io.nekohasekai.sagernet.ktx.*
@@ -31,6 +33,14 @@ fun parseHysteria1(url: String): HysteriaBean {
             sni = it
         }
         link.queryParameter("auth")?.takeIf { it.isNotBlank() }?.also {
+            authPayloadType = if (link.queryParameter("auth_type").equals("base64", ignoreCase = true)) {
+                HysteriaBean.TYPE_BASE64
+            } else {
+                HysteriaBean.TYPE_STRING
+            }
+            authPayload = it
+        }
+        link.queryParameter("auth_str")?.takeIf { it.isNotBlank() }?.also {
             authPayloadType = HysteriaBean.TYPE_STRING
             authPayload = it
         }
@@ -66,14 +76,16 @@ fun parseHysteria1(url: String): HysteriaBean {
 
 // hysteria2://[auth@]hostname[:port]/?[key=value]&[key=value]...
 fun parseHysteria2(url: String): HysteriaBean {
-    val link = HYSTERIA2_SCHEME_REGEX.replaceFirst(url.trim(), "https://")
-        .toHttpUrlOrNull() ?: error("invalid hysteria link ${url.redactLink()}")
+    val replaced = HYSTERIA2_SCHEME_REGEX.replaceFirst(url.trim(), "https://")
+    val link = replaced.toHttpUrlOrNull() ?: error("invalid hysteria link ${url.redactLink()}")
+    val rawAuthority = replaced.substringAfter("://").substringBefore('/').substringBefore('?').substringBefore('#')
+    val hasUserInfoColon = rawAuthority.contains('@') && rawAuthority.substringBeforeLast('@').contains(':')
     return HysteriaBean().apply {
         protocolVersion = 2
         serverAddress = link.host
         serverPorts = link.port.toString()
-        authPayload = if (link.password.isNotBlank()) {
-            link.username + ":" + link.password
+        authPayload = if (hasUserInfoColon || link.encodedPassword.isNotEmpty()) {
+            "${link.username}:${link.password}"
         } else {
             link.username
         }
@@ -100,11 +112,19 @@ fun HysteriaBean.toUri(): String {
     var un = ""
     var pw = ""
     if (protocolVersion == 2) {
-        if (authPayload!!.contains(":")) {
-            un = authPayload!!.substringBefore(":")
-            pw = authPayload!!.substringAfter(":")
+        val payload = authPayload.orEmpty()
+        if (payload.contains(":")) {
+            val userPart = payload.substringBefore(":")
+            val passPart = payload.substringAfter(":")
+            if (passPart.isEmpty()) {
+                // Keep trailing ':' encoded in username so OkHttp does not strip it.
+                un = payload
+            } else {
+                un = userPart
+                pw = passPart
+            }
         } else {
-            un = authPayload!!
+            un = payload
         }
     }
     //
@@ -127,8 +147,11 @@ fun HysteriaBean.toUri(): String {
         if (sni!!.isNotBlank()) {
             builder.addQueryParameter("peer", sni)
         }
-        if (authPayload!!.isNotBlank()) {
+        if (authPayloadType != HysteriaBean.TYPE_NONE && !authPayload.isNullOrBlank()) {
             builder.addQueryParameter("auth", authPayload)
+            if (authPayloadType == HysteriaBean.TYPE_BASE64) {
+                builder.addQueryParameter("auth_type", "base64")
+            }
         }
         builder.addQueryParameter("upmbps", "$uploadMbps")
         builder.addQueryParameter("downmbps", "$downloadMbps")
@@ -160,24 +183,74 @@ fun HysteriaBean.toUri(): String {
     return builder.toLink(if (protocolVersion == 2) "hy2" else "hysteria")
 }
 
-fun JSONObject.parseHysteria1Json(): HysteriaBean {
+private fun JsonObject.optHysteriaString(name: String): String? {
+    val elem = get(name) ?: return null
+    if (!elem.isJsonPrimitive || !elem.asJsonPrimitive.isString) return null
+    return elem.asString.takeIf { it.isNotBlank() }
+}
+
+private fun JsonObject.optHysteriaBoolean(name: String): Boolean? {
+    val elem = get(name) ?: return null
+    if (!elem.isJsonPrimitive) return null
+    val prim = elem.asJsonPrimitive
+    return when {
+        prim.isBoolean -> prim.asBoolean
+        prim.isString -> when {
+            prim.asString.equals("true", ignoreCase = true) -> true
+            prim.asString.equals("false", ignoreCase = true) -> false
+            else -> null
+        }
+        else -> null
+    }
+}
+
+private fun JsonObject.optHysteriaInt(name: String): Int? {
+    val elem = get(name) ?: return null
+    if (!elem.isJsonPrimitive) return null
+    val prim = elem.asJsonPrimitive
+    return when {
+        prim.isNumber -> runCatching { prim.asInt }.getOrNull()
+        prim.isString -> prim.asString.toIntOrNull()
+        else -> null
+    }
+}
+
+internal fun parseHysteria1Json(json: JsonObject): HysteriaBean {
     // TODO parse HY2 JSON+YAML
     return HysteriaBean().apply {
         protocolVersion = 1
-        serverAddress = optString("server").substringBeforeLast(":")
-        serverPorts = optString("server").substringAfterLast(":")
-        uploadMbps = getIntNya("up_mbps")
-        downloadMbps = getIntNya("down_mbps")
-        obfuscation = getStr("obfs")
-        getStr("auth")?.also {
+        val rawServer = json.get("server")?.takeIf { it.isJsonPrimitive }?.asString?.trim().orEmpty()
+        if (rawServer.startsWith("[")) {
+            val closeBracket = rawServer.indexOf(']')
+            if (closeBracket > 0) {
+                serverAddress = rawServer.substring(1, closeBracket)
+                serverPorts = rawServer.substring(closeBracket + 1).removePrefix(":").ifBlank { "443" }
+            } else {
+                serverAddress = rawServer
+                serverPorts = "443"
+            }
+        } else {
+            val firstColon = rawServer.indexOf(':')
+            if (firstColon > 0) {
+                serverAddress = rawServer.substring(0, firstColon)
+                serverPorts = rawServer.substring(firstColon + 1).ifBlank { "443" }
+            } else {
+                serverAddress = rawServer
+                serverPorts = "443"
+            }
+        }
+        uploadMbps = json.optHysteriaInt("up_mbps")
+        downloadMbps = json.optHysteriaInt("down_mbps")
+        obfuscation = json.optHysteriaString("obfs")
+        json.optHysteriaString("auth")?.also {
             authPayloadType = HysteriaBean.TYPE_BASE64
             authPayload = it
         }
-        getStr("auth_str")?.also {
+        json.optHysteriaString("auth_str")?.also {
             authPayloadType = HysteriaBean.TYPE_STRING
             authPayload = it
         }
-        getStr("protocol")?.also {
+        json.optHysteriaString("protocol")?.also {
             when (it) {
                 "faketcp" -> {
                     protocol = HysteriaBean.PROTOCOL_FAKETCP
@@ -188,15 +261,19 @@ fun JSONObject.parseHysteria1Json(): HysteriaBean {
                 }
             }
         }
-        sni = getStr("server_name")
-        alpn = getStr("alpn")
-        allowInsecure = getBool("insecure")
+        sni = json.optHysteriaString("server_name")
+        alpn = json.optHysteriaString("alpn")
+        allowInsecure = json.optHysteriaBoolean("insecure")
 
-        streamReceiveWindow = getIntNya("recv_window_conn")
-        connectionReceiveWindow = getIntNya("recv_window")
-        disableMtuDiscovery = getBool("disable_mtu_discovery")
+        streamReceiveWindow = json.optHysteriaInt("recv_window_conn")
+        connectionReceiveWindow = json.optHysteriaInt("recv_window")
+        disableMtuDiscovery = json.optHysteriaBoolean("disable_mtu_discovery")
         serverPort = getFirstPort(serverPorts.orEmpty())
     }
+}
+
+fun JSONObject.parseHysteria1Json(): HysteriaBean {
+    return parseHysteria1Json(JsonParser.parseString(toString()).asJsonObject)
 }
 
 internal fun HysteriaBean.resolveHysteria1ServerEndpoint(): String {

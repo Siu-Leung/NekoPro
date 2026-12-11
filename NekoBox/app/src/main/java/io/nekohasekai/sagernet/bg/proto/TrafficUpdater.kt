@@ -12,6 +12,11 @@ internal fun monotonicRealtimeMs(): Long = try {
     }
 }
 
+internal data class TrafficUpdateBatch(
+    val tagDeltas: Map<String, Pair<Long, Long>>,
+    val elapsedMs: Long,
+)
+
 /**
  * Periodically samples atomic byte deltas from `libcore.BoxInstance.queryStats` using a
  * monotonic clock (`SystemClock.elapsedRealtime`) so NTP wall-clock jumps never skew rates.
@@ -21,6 +26,8 @@ class TrafficUpdater internal constructor(
     val items: List<TrafficLooperData>,
     private val clockMs: () -> Long = ::monotonicRealtimeMs,
 ) {
+
+    private var lastBatchUpdateMs: Long = clockMs()
 
     constructor(
         box: libcore.BoxInstance,
@@ -61,8 +68,8 @@ class TrafficUpdater internal constructor(
     private fun updateOne(
         item: TrafficLooperData,
         tagDeltaCache: MutableMap<String, Pair<Long, Long>>,
+        now: Long,
     ) {
-        val now = clockMs()
         val intervalMs = now - item.lastUpdate
         item.lastUpdate = now
 
@@ -95,11 +102,15 @@ class TrafficUpdater internal constructor(
         }
     }
 
-    fun updateAll() {
+    internal fun updateAll(): TrafficUpdateBatch {
+        val now = clockMs()
+        val elapsedMs = now - lastBatchUpdateMs
+        lastBatchUpdateMs = now
         val tagDeltaCache = HashMap<String, Pair<Long, Long>>()
         items.forEach { item ->
             if (item.ignore) return@forEach
-            updateOne(item, tagDeltaCache)
+            updateOne(item, tagDeltaCache, now)
         }
+        return TrafficUpdateBatch(tagDeltas = tagDeltaCache, elapsedMs = elapsedMs)
     }
 }

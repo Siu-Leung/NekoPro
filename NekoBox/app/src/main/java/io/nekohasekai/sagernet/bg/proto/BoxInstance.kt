@@ -37,7 +37,7 @@ abstract class BoxInstance(
     lateinit var config: ConfigBuildResult
     lateinit var box: BoxInstance
 
-    protected val isConfigInitialized: Boolean
+    internal val isConfigInitialized: Boolean
         get() = ::config.isInitialized
 
     protected val isBoxInitialized: Boolean
