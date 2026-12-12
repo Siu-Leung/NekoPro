@@ -1,6 +1,7 @@
 package io.nekohasekai.sagernet.fmt.masque
 
 import io.nekohasekai.sagernet.database.DataStore
+import io.nekohasekai.sagernet.fmt.v2ray.stripPortFromHostAuthority
 import io.nekohasekai.sagernet.ktx.linkBuilder
 import io.nekohasekai.sagernet.ktx.redactLink
 import io.nekohasekai.sagernet.ktx.toLink
@@ -52,7 +53,7 @@ fun parseMasque(url: String): MASQUEBean {
             ?: link.queryParameter("ipv6")
             ?: ""
         uri = link.queryParameter("uri") ?: ""
-        sni = link.queryParameter("sni") ?: link.queryParameter("server_name") ?: ""
+        sni = stripPortFromHostAuthority(link.queryParameter("sni") ?: link.queryParameter("server_name"))
         mtu = link.queryParameter("mtu")?.toIntOrNull() ?: 1280
         network = link.queryParameter("network")?.takeIf { it.isNotBlank() } ?: "h3"
         congestionController = (link.queryParameter("congestion_controller")
@@ -100,8 +101,9 @@ fun MASQUEBean.toUri(): String {
     if (!uri.isNullOrBlank()) {
         builder.addQueryParameter("uri", uri)
     }
-    if (!sni.isNullOrBlank()) {
-        builder.addQueryParameter("sni", sni)
+    val cleanSni = stripPortFromHostAuthority(sni)
+    if (cleanSni.isNotBlank()) {
+        builder.addQueryParameter("sni", cleanSni)
     }
     if (mtu != null && mtu != 1280) {
         builder.addQueryParameter("mtu", mtu.toString())
@@ -147,7 +149,7 @@ internal fun buildSingBoxOutboundMasqueBean(
         local_address = bean.localAddress?.takeIf { it.isNotBlank() }
         local_address_v6 = bean.localAddressV6?.takeIf { it.isNotBlank() }
         uri = bean.uri?.takeIf { it.isNotBlank() }
-        server_name = bean.sni?.takeIf { it.isNotBlank() }
+        server_name = stripPortFromHostAuthority(bean.sni).takeIf { it.isNotBlank() }
         mtu = bean.mtu ?: 1280
         val effectiveNetwork = bean.network?.trim()?.takeIf { it.isNotEmpty() } ?: "h3"
         network = effectiveNetwork

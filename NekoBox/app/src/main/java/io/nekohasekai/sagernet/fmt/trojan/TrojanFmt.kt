@@ -1,6 +1,6 @@
 package io.nekohasekai.sagernet.fmt.trojan
 
-import io.nekohasekai.sagernet.fmt.parseCertSha256PinList
+import io.nekohasekai.sagernet.fmt.parseCertSha256PinListStrict
 import io.nekohasekai.sagernet.fmt.v2ray.isCertSha256Fingerprint
 import io.nekohasekai.sagernet.fmt.v2ray.parseDuckSoft
 import io.nekohasekai.sagernet.fmt.v2ray.stripPortFromHostAuthority
@@ -25,8 +25,8 @@ fun parseTrojan(server: String): TrojanBean {
         val rawFp = link.queryParameter("fp")
         val hasCertPinParam = !rawPin.isNullOrBlank() || isCertSha256Fingerprint(rawFp)
         val parsedPins = buildList {
-            addAll(parseCertSha256PinList(rawPin))
-            if (isCertSha256Fingerprint(rawFp)) addAll(parseCertSha256PinList(rawFp))
+            addAll(parseCertSha256PinListStrict(rawPin))
+            if (isCertSha256Fingerprint(rawFp)) addAll(parseCertSha256PinListStrict(rawFp))
         }.distinct()
         if (parsedPins.isNotEmpty()) {
             pinnedPeerCertificateSha256 = parsedPins.joinToString("\n")

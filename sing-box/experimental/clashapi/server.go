@@ -63,6 +63,7 @@ type Server struct {
 	externalUI               string
 	externalUIDownloadURL    string
 	externalUIDownloadDetour string
+	externalUITestHTTPClient *http.Client
 	externalUIMu             sync.Mutex
 	controllerPort           atomic.Pointer[string]
 }

@@ -8,8 +8,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 
 	"golang.org/x/mobile/asset"
 	"golang.org/x/sys/unix"
@@ -81,7 +79,6 @@ func extractAssetName(name string, useOfficialAssets bool) error {
 	dstName := filepath.Join(dir, name)
 	versionPath := filepath.Join(dir, version)
 
-	var localVersion string
 	var assetVersion string
 
 	// loadAssetVersion from APK
@@ -107,7 +104,14 @@ func extractAssetName(name string, useOfficialAssets bool) error {
 	if _, err := os.Stat(dstName); err != nil {
 		// assetFileMissing
 		doExtract = true
-	} else if useOfficialAssets || !replaceable {
+	} else if name == metacubexdDstFolder {
+		// Self-heal if an earlier release's `/upgrade/ui` accidentally overwrote metacubexd with Yacd-meta.
+		if _, yacdMarkerErr := os.Stat(filepath.Join(dstName, "yacd.ico")); yacdMarkerErr == nil {
+			doExtract = true
+		}
+	}
+
+	if !doExtract && (useOfficialAssets || !replaceable) {
 		// 官方源升级
 		b, err := os.ReadFile(versionPath)
 		if err != nil {
@@ -115,22 +119,8 @@ func extractAssetName(name string, useOfficialAssets bool) error {
 			doExtract = true
 			_ = os.RemoveAll(versionPath)
 		} else {
-			localVersion = strings.TrimSpace(string(b))
-			trimmedAssetVersion := strings.TrimSpace(assetVersion)
-			if localVersion == customAssetVersionMarker {
-				doExtract = false
-			} else {
-				av, err := strconv.ParseUint(trimmedAssetVersion, 10, 64)
-				if err != nil {
-					doExtract = trimmedAssetVersion != localVersion
-				} else {
-					lv, err := strconv.ParseUint(localVersion, 10, 64)
-					doExtract = err != nil || av > lv
-				}
-			}
+			doExtract = isApkAssetVersionNewer(assetVersion, string(b))
 		}
-	} else {
-		//非官方源不升级
 	}
 
 	if !doExtract {

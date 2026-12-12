@@ -3,6 +3,8 @@ package geosite
 import (
 	"bufio"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"io"
 	"math"
 	"os"
@@ -11,6 +13,11 @@ import (
 
 	E "github.com/sagernet/sing/common/exceptions"
 )
+
+// ErrCodeNotFound is returned when a requested category code is absent from the
+// parsed geosite metadata index, allowing callers to distinguish missing codes
+// from truncated or corrupted database payload reads.
+var ErrCodeNotFound = errors.New("geosite code not exists")
 
 type Reader struct {
 	access         sync.Mutex
@@ -102,7 +109,7 @@ func (r *Reader) Read(code string) ([]Item, error) {
 
 	index, exists := r.domainIndex[code]
 	if !exists {
-		return nil, E.New("code ", code, " not exists!")
+		return nil, fmt.Errorf("%w: code %s not exists!", ErrCodeNotFound, code)
 	}
 	_, err := r.reader.Seek(r.metadataIndex+int64(index), io.SeekStart)
 	if err != nil {

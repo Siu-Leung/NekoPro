@@ -12,7 +12,6 @@ import io.nekohasekai.sagernet.ktx.use
 import io.nekohasekai.sagernet.utils.CrashHandler
 import java.io.File
 import java.io.FileInputStream
-import java.io.FileOutputStream
 import java.io.IOException
 
 object SendLog {
@@ -31,6 +30,15 @@ object SendLog {
         }
     }
 
+    /**
+     * Always scrubs credentials, proxy URIs, literal IPs, and hostnames when exporting `.log`
+     * bundles externally via `ACTION_SEND`, regardless of the in-app screenshot UI eye toggle.
+     */
+    internal fun sanitizeExportedLogChunk(raw: String): String {
+        val base = moe.matsuri.nb4a.Protocols.sanitizeLogText(raw)
+        return io.nekohasekai.sagernet.ipinfo.AddressRedactor.scrub(base)
+    }
+
     // Create full log and send
     fun sendLog(context: Context, title: String) {
         val logDir = File(app.cacheDir, "log").also { it.mkdirs() }
@@ -47,12 +55,6 @@ object SendLog {
 
         logFile.writeText(report)
 
-        val hidePrivacy = io.nekohasekai.sagernet.database.DataStore.hideNodeAddress
-        fun sanitizeChunk(raw: String): String {
-            val base = moe.matsuri.nb4a.Protocols.sanitizeLogText(raw)
-            return if (hidePrivacy) io.nekohasekai.sagernet.ipinfo.AddressRedactor.scrub(base) else base
-        }
-
         try {
             val process = ProcessBuilder("logcat", "-d", "-t", "5000")
                 .redirectErrorStream(true)
@@ -60,7 +62,7 @@ object SendLog {
             try {
                 process.outputStream.close()
                 val logcatText = process.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                logFile.appendText(sanitizeChunk(logcatText))
+                logFile.appendText(sanitizeExportedLogChunk(logcatText))
                 process.waitFor()
             } finally {
                 process.destroy()
@@ -80,7 +82,7 @@ object SendLog {
         if (nekoLog.exists() || rotatedNekoLog.exists()) {
             try {
                 val nekoText = String(getNekoLog(512 * 1024), Charsets.UTF_8)
-                logFile.appendText(sanitizeChunk(nekoText))
+                logFile.appendText(sanitizeExportedLogChunk(nekoText))
             } catch (e: Exception) {
                 Logs.w(e)
                 logFile.appendText("Export neko.log error: " + CrashHandler.formatThrowable(e))

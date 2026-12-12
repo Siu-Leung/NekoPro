@@ -1,7 +1,10 @@
 package io.nekohasekai.sagernet.fmt.http
 
+import io.nekohasekai.sagernet.fmt.parseCertSha256PinList
+import io.nekohasekai.sagernet.fmt.parseCertSha256PinListStrict
 import io.nekohasekai.sagernet.fmt.v2ray.isTLS
 import io.nekohasekai.sagernet.fmt.v2ray.setTLS
+import io.nekohasekai.sagernet.fmt.v2ray.stripPortFromHostAuthority
 import io.nekohasekai.sagernet.ktx.redactLink
 import io.nekohasekai.sagernet.ktx.urlSafe
 import okhttp3.HttpUrl
@@ -20,11 +23,17 @@ fun parseHttp(link: String): HttpBean {
         name = httpUrl.fragment
         setTLS(httpUrl.scheme == "https")
         if (isTLS()) {
-            sni = httpUrl.queryParameter("sni")
+            sni = httpUrl.queryParameter("sni")?.let(::stripPortFromHostAuthority)
+            val rawPin = httpUrl.queryParameter("pcs") ?: httpUrl.queryParameter("pinSHA256")
+            val hasPinParam = !rawPin.isNullOrBlank()
+            val parsedPins = parseCertSha256PinListStrict(rawPin)
+            if (parsedPins.isNotEmpty()) {
+                pinnedPeerCertificateSha256 = parsedPins.joinToString("\n")
+            }
             (httpUrl.queryParameter("allowInsecure")
                 ?: httpUrl.queryParameter("allow_insecure")
                 ?: httpUrl.queryParameter("insecure"))?.let {
-                if (it == "1" || it.equals("true", ignoreCase = true)) {
+                if (!hasPinParam && (it == "1" || it.equals("true", ignoreCase = true))) {
                     allowInsecure = true
                 }
             }
@@ -46,10 +55,15 @@ fun HttpBean.toUri(): String {
         builder.password(password!!)
     }
     if (isTLS()) {
-        if (!sni.isNullOrBlank()) {
-            builder.addQueryParameter("sni", sni!!)
+        val cleanSni = stripPortFromHostAuthority(sni)
+        if (cleanSni.isNotBlank()) {
+            builder.addQueryParameter("sni", cleanSni)
         }
-        if (allowInsecure == true) {
+        val pins = parseCertSha256PinList(pinnedPeerCertificateSha256)
+        if (pins.isNotEmpty()) {
+            builder.addQueryParameter("pcs", pins.joinToString(";"))
+        }
+        if (allowInsecure == true && pins.isEmpty() && pinnedPeerCertificateSha256.isNullOrBlank()) {
             builder.addQueryParameter("allowInsecure", "1")
         }
     }

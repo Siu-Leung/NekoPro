@@ -5,6 +5,7 @@ import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.fmt.firstCertSha256PinAsHexOrNull
 import io.nekohasekai.sagernet.fmt.http.HttpBean
 import io.nekohasekai.sagernet.fmt.parseCertSha256PinList
+import io.nekohasekai.sagernet.fmt.parseCertSha256PinListStrict
 import io.nekohasekai.sagernet.fmt.toUniversalLink
 import io.nekohasekai.sagernet.fmt.trojan.TrojanBean
 import io.nekohasekai.sagernet.ktx.*
@@ -282,8 +283,8 @@ fun StandardV2RayBean.parseDuckSoft(url: HttpUrl) {
     when (security) {
         "tls" -> {
             val parsedPins = buildList {
-                addAll(parseCertSha256PinList(rawPinParam))
-                if (isCertSha256Fingerprint(rawFpParam)) addAll(parseCertSha256PinList(rawFpParam))
+                addAll(parseCertSha256PinListStrict(rawPinParam))
+                if (isCertSha256Fingerprint(rawFpParam)) addAll(parseCertSha256PinListStrict(rawFpParam))
             }.distinct()
             if (parsedPins.isNotEmpty()) {
                 pinnedPeerCertificateSha256 = parsedPins.joinToString("\n")
@@ -692,7 +693,7 @@ fun StandardV2RayBean.toUriVMessVLESSTrojan(isTrojan: Boolean): String {
                 if (pins.isNotEmpty()) {
                     builder.addQueryParameter("pcs", pins.joinToString(";"))
                 }
-                if (allowInsecure!! && pins.isEmpty()) {
+                if (allowInsecure!! && pins.isEmpty() && pinnedPeerCertificateSha256.isNullOrBlank()) {
                     builder.addQueryParameter("allowInsecure", "1")
                 }
                 if (utlsFingerprint!!.isNotBlank()) {
@@ -931,9 +932,9 @@ fun buildSingBoxOutboundTLS(
     return OutboundTLSOptions().apply {
         enabled = true
         val certPins = buildList {
-            addAll(parseCertSha256PinList(bean.pinnedPeerCertificateSha256))
+            addAll(parseCertSha256PinListStrict(bean.pinnedPeerCertificateSha256))
             if (isCertSha256Fingerprint(bean.utlsFingerprint)) {
-                addAll(parseCertSha256PinList(bean.utlsFingerprint))
+                addAll(parseCertSha256PinListStrict(bean.utlsFingerprint))
             }
         }.distinct()
         val hasCertPin = certPins.isNotEmpty() || isCertSha256Fingerprint(bean.utlsFingerprint)
@@ -1026,8 +1027,12 @@ fun buildSingBoxOutboundStandardV2RayBean(
                                 server_name = effectiveSni
                             }
                             val rawFp = bean.utlsFingerprint?.trim().orEmpty()
-                            val pinnedHex = firstCertSha256PinAsHexOrNull(bean.pinnedPeerCertificateSha256)
-                                ?: rawFp.takeIf(::isCertSha256Fingerprint)
+                            val validatedPins = parseCertSha256PinListStrict(bean.pinnedPeerCertificateSha256)
+                            val pinnedHex = if (validatedPins.isNotEmpty()) {
+                                firstCertSha256PinAsHexOrNull(bean.pinnedPeerCertificateSha256)
+                            } else {
+                                rawFp.takeIf(::isCertSha256Fingerprint)
+                            }
                             if (!bean.realityPubKey.isNullOrBlank()) {
                                 reality_public_key = bean.realityPubKey
                                 reality_short_id = bean.realityShortId

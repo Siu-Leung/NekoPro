@@ -1,6 +1,7 @@
 package libcore
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -21,14 +22,16 @@ var (
 	cachedGeositeInfo   os.FileInfo
 )
 
-// geositeLegacyAliases maps exact 1:1 Loyalsoldier category names to their
-// canonical SagerNet sing-geosite attribute codes when the literal code is
-// absent from the installed geosite.db.
+// geositeLegacyAliases maps exact 1:1 Loyalsoldier / community category names to
+// their canonical SagerNet sing-geosite category or attribute codes when the
+// literal code is absent from the installed geosite.db.
 var geositeLegacyAliases = map[string]string{
 	"apple-cn":          "apple@cn",
 	"google-cn":         "google@cn",
 	"steam-cn":          "steam@cn",
 	"category-games-cn": "category-games@cn",
+	"claude":            "anthropic",
+	"chatgpt":           "openai",
 }
 
 func closeGeositeReader(r *geosites.Reader) {
@@ -96,6 +99,12 @@ func getGeoSiteRules(code string) ([]option.HeadlessRule, error) {
 		return nil, openErr
 	}
 	if readErr != nil {
+		// WHY: Only wrap genuine category-not-in-index misses as ErrGeoCodeNotFound.
+		// Payload EOF / disk read corruption on an indexed category must propagate raw
+		// so Router initialization fails closed rather than degrading to an empty rule-set.
+		if !errors.Is(readErr, geosites.ErrCodeNotFound) {
+			return nil, fmt.Errorf("read geosite code %q: %w", code, readErr)
+		}
 		if alias, ok := geositeLegacyAliases[normalized]; ok {
 			aliasSet, aliasOpenErr, aliasReadErr := readGeoSiteCode(dbPath, alias)
 			if aliasOpenErr != nil {
@@ -104,6 +113,8 @@ func getGeoSiteRules(code string) ([]option.HeadlessRule, error) {
 			if aliasReadErr == nil {
 				sourceSet = aliasSet
 				readErr = nil
+			} else if !errors.Is(aliasReadErr, geosites.ErrCodeNotFound) {
+				return nil, fmt.Errorf("read geosite alias %q (for %q): %w", alias, code, aliasReadErr)
 			}
 		}
 	}

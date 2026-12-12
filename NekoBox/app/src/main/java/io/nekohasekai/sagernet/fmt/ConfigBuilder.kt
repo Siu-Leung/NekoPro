@@ -680,25 +680,22 @@ fun buildConfig(
             val list = group!!.id.let { SagerDatabase.proxyDao.getByGroup(it) }
             // WHY: Build standalone members before ChainBeans so any member referenced as a chain hop
             // registers its human-readable selector display tag in `globalOutbounds` instead of `g-<id>`.
-            list.sortedBy { it.type == ProxyEntity.TYPE_CHAIN }.forEach {
-                if (it.type == TYPE_CONFIG && (it.requireBean() as? ConfigBean)?.type == 0) {
-                    return@forEach
-                }
-                if (it.type == ProxyEntity.TYPE_CHAIN && it.id != proxy.id) {
-                    runCatching { buildChain(it.id, it) }
-                        .onSuccess { builtTag ->
-                            tagMap[it.id] = builtTag
-                            profileConfigDigests[it.id] = computeProfileConfigDigest(it, resolvedChainHops[it.id].orEmpty())
-                        }
-                        .onFailure { err ->
-                            Logs.w("Skipping broken non-selected chain '${it.displayName()}' in selector group: ${err.message}")
-                        }
-                } else {
-                    val builtTag = buildChain(it.id, it)
-                    tagMap[it.id] = builtTag
-                    profileConfigDigests[it.id] = computeProfileConfigDigest(it, resolvedChainHops[it.id].orEmpty())
-                }
-            }
+            buildSelectorMembersSafely(
+                orderedMembers = list.sortedBy { it.type == ProxyEntity.TYPE_CHAIN },
+                selectedProxyId = proxy.id,
+                idOf = { it.id },
+                isFullConfig = { member ->
+                    member.type == TYPE_CONFIG && (member.requireBean() as? ConfigBean)?.type == 0
+                },
+                buildMember = { member -> buildChain(member.id, member) },
+                onMemberBuilt = { member, builtTag ->
+                    tagMap[member.id] = builtTag
+                    profileConfigDigests[member.id] = computeProfileConfigDigest(member, resolvedChainHops[member.id].orEmpty())
+                },
+                onNonSelectedFailure = { member, err ->
+                    Logs.w("Skipping broken non-selected profile '${member.displayName()}' (#${member.id}) in selector group: ${err.message}")
+                },
+            )
             val selectorOutbounds = list.mapNotNull { tagMap[it.id] }
             selectorCandidateTags.addAll(selectorOutbounds)
             outbounds.add(0, Outbound_SelectorOptions().apply {
@@ -1737,5 +1734,27 @@ internal fun migrateLegacyWireGuardOutbounds(configMap: MutableMap<String, Any>)
     }
     if (endpointsModified && existingEndpoints.isNotEmpty()) {
         configMap["endpoints"] = existingEndpoints
+    }
+}
+
+internal inline fun <T> buildSelectorMembersSafely(
+    orderedMembers: Iterable<T>,
+    selectedProxyId: Long,
+    idOf: (T) -> Long,
+    isFullConfig: (T) -> Boolean,
+    buildMember: (T) -> String,
+    onMemberBuilt: (T, String) -> Unit,
+    onNonSelectedFailure: (T, Throwable) -> Unit,
+) {
+    for (member in orderedMembers) {
+        if (isFullConfig(member)) continue
+        if (idOf(member) == selectedProxyId) {
+            val builtTag = buildMember(member)
+            onMemberBuilt(member, builtTag)
+        } else {
+            runCatching { buildMember(member) }
+                .onSuccess { builtTag -> onMemberBuilt(member, builtTag) }
+                .onFailure { err -> onNonSelectedFailure(member, err) }
+        }
     }
 }

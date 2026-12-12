@@ -23,7 +23,6 @@ import io.nekohasekai.sagernet.utils.posixAtomicRename
 import io.nekohasekai.sagernet.widget.UndoSnackbarManager
 import libcore.Libcore
 import moe.matsuri.nb4a.utils.Util
-import org.json.JSONObject
 import java.io.File
 import java.util.*
 import java.util.concurrent.CopyOnWriteArrayList
@@ -389,80 +388,108 @@ class AssetsActivity : ThemedActivity() {
 
         val requestUa = "NekoPro/${io.nekohasekai.sagernet.BuildConfig.VERSION_NAME}"
         try {
-            var tagName: String
-            var browserDownloadUrl: String
-            var checksumDownloadUrl: String? = null
-            try {
-                val apiResp = client.newRequest().apply {
-                    setURL("https://api.github.com/repos/$repo/releases/latest")
-                    setUserAgent(requestUa)
-                    setHeader("Accept", "application/vnd.github+json")
-                }.execute()
-                val release = JSONObject(Util.getStringBox(apiResp.contentString))
-                tagName = release.optString("tag_name").trim()
-                if (tagName.isNotEmpty() && tagName == localVersion) {
-                    onMainDispatcher {
-                        if (!isFinishing && !isDestroyed) {
-                            snackbar(R.string.route_asset_no_update).show()
-                        }
+            val resolvedAsset: ResolvedReleaseAsset = try {
+                val apiPayload = try {
+                    val apiResp = client.newRequest().apply {
+                        setURL("https://api.github.com/repos/$repo/releases/latest")
+                        setUserAgent(requestUa)
+                        setHeader("Accept", "application/vnd.github+json")
+                    }.execute()
+                    try {
+                        Util.getStringBox(apiResp.contentString)
+                    } finally {
+                        apiResp.close()
                     }
-                    return
+                } catch (latestErr: Exception) {
+                    // Prerelease-only rule repositories (e.g. MetaCubeX/meta-rules-dat) return HTTP 404 on /releases/latest.
+                    if (!AppUpdatePolicy.isHttpNotFoundError(latestErr)) throw latestErr
+                    val listResp = client.newRequest().apply {
+                        setURL("https://api.github.com/repos/$repo/releases?per_page=5")
+                        setUserAgent(requestUa)
+                        setHeader("Accept", "application/vnd.github+json")
+                    }.execute()
+                    try {
+                        Util.getStringBox(listResp.contentString)
+                    } finally {
+                        listResp.close()
+                    }
                 }
-                val releaseAssets = release.getJSONArray("assets").filterIsInstance<JSONObject>()
-                val assetToDownload = releaseAssets.find { it.getStr("name") == fileName }
-                    ?: error("File $fileName not found in release ${release.optString("url")}")
-                browserDownloadUrl = assetToDownload.getStr("browser_download_url")
-                    ?.takeIf { it.isNotBlank() }
-                    ?: error("Missing download URL for $fileName")
-                checksumDownloadUrl = releaseAssets
-                    .find { it.getStr("name") == "$fileName.sha256sum" }
-                    ?.getStr("browser_download_url")
-                    ?.takeIf { AppUpdatePolicy.isAllowedAssetDownloadUrl(it) }
+                AppUpdatePolicy.parseReleaseAssetFromApiPayload(apiPayload, fileName)
             } catch (apiErr: Exception) {
                 if (!AppUpdatePolicy.isGitHubApiRateLimitedError(apiErr)) throw apiErr
-                val webResp = client.newRequest().apply {
-                    setURL("https://github.com/$repo/releases/latest")
-                    setUserAgent(requestUa)
-                    setHeader("Accept", "text/html")
-                }.execute()
+                val webResp = try {
+                    client.newRequest().apply {
+                        setURL("https://github.com/$repo/releases/latest")
+                        setUserAgent(requestUa)
+                        setHeader("Accept", "text/html")
+                    }.execute()
+                } catch (webLatestErr: Exception) {
+                    if (!AppUpdatePolicy.isHttpNotFoundError(webLatestErr)) throw webLatestErr
+                    client.newRequest().apply {
+                        setURL("https://github.com/$repo/releases")
+                        setUserAgent(requestUa)
+                        setHeader("Accept", "text/html")
+                    }.execute()
+                }
                 val finalUrl = Util.getStringBox(webResp.getFinalURL())
                 val htmlSnippet = runCatching {
                     String(webResp.getContentWithLimit(131072L), Charsets.UTF_8)
                 }.getOrNull()
                 webResp.close()
-                tagName = AppUpdatePolicy.extractReleaseTagForRepo(repo, finalUrl, htmlSnippet)
+                val tag = AppUpdatePolicy.extractReleaseTagForRepo(repo, finalUrl, htmlSnippet)
                     ?: throw apiErr
-                if (tagName.isNotEmpty() && tagName == localVersion) {
-                    onMainDispatcher {
-                        if (!isFinishing && !isDestroyed) {
-                            snackbar(R.string.route_asset_no_update).show()
-                        }
+                val effectiveVer = if (tag.equals("latest", ignoreCase = true)) {
+                    // Rolling tag without API timestamp: always download and stamp current UTC compact timestamp.
+                    val utcFmt = java.text.SimpleDateFormat("yyyyMMddHHmmss", Locale.US).apply {
+                        timeZone = TimeZone.getTimeZone("UTC")
                     }
-                    return
+                    utcFmt.format(Date())
+                } else {
+                    tag
                 }
-                browserDownloadUrl = AppUpdatePolicy.buildDirectReleaseAssetDownloadUrl(repo, tagName, fileName)
-                checksumDownloadUrl = runCatching {
-                    AppUpdatePolicy.buildDirectReleaseAssetDownloadUrl(repo, tagName, "$fileName.sha256sum")
-                }.getOrNull()
+                ResolvedReleaseAsset(
+                    tagName = tag,
+                    effectiveVersion = effectiveVer,
+                    browserDownloadUrl = AppUpdatePolicy.buildDirectReleaseAssetDownloadUrl(repo, tag, fileName),
+                    checksumDownloadUrl = AppUpdatePolicy.buildDirectReleaseAssetDownloadUrl(repo, tag, "$fileName.sha256sum"),
+                    checksumRequired = false,
+                )
             }
-            require(AppUpdatePolicy.isAllowedAssetDownloadUrl(browserDownloadUrl)) {
+
+            if (resolvedAsset.effectiveVersion.isNotEmpty() &&
+                !resolvedAsset.tagName.equals("latest", ignoreCase = true).and(!resolvedAsset.effectiveVersion.all { it.isDigit() }) &&
+                resolvedAsset.effectiveVersion == localVersion
+            ) {
+                onMainDispatcher {
+                    if (!isFinishing && !isDestroyed) {
+                        snackbar(R.string.route_asset_no_update).show()
+                    }
+                }
+                return
+            }
+
+            require(AppUpdatePolicy.isAllowedAssetDownloadUrl(resolvedAsset.browserDownloadUrl)) {
                 "Untrusted asset download URL rejected"
             }
 
-            val expectedSha256 = checksumDownloadUrl?.let { sumUrl ->
-                runCatching {
-                    val sumResp = client.newRequest().apply {
-                        setURL(sumUrl)
-                        setUserAgent(requestUa)
-                    }.execute()
-                    val text = String(sumResp.getContentWithLimit(4096L), Charsets.UTF_8)
+            val expectedSha256 = AppUpdatePolicy.resolveExpectedSha256FromSidecar(
+                checksumDownloadUrl = resolvedAsset.checksumDownloadUrl,
+                checksumRequired = resolvedAsset.checksumRequired,
+                expectedFileName = fileName,
+            ) { sumUrl ->
+                val sumResp = client.newRequest().apply {
+                    setURL(sumUrl)
+                    setUserAgent(requestUa)
+                }.execute()
+                try {
+                    String(sumResp.getContentWithLimit(4096L), Charsets.UTF_8)
+                } finally {
                     sumResp.close()
-                    AppUpdatePolicy.parseSha256Sidecar(text, fileName)
-                }.getOrNull()
+                }
             }
 
             val response = client.newRequest().apply {
-                setURL(browserDownloadUrl)
+                setURL(resolvedAsset.browserDownloadUrl)
                 setUserAgent(requestUa)
             }.execute()
 
@@ -502,10 +529,10 @@ class AssetsActivity : ThemedActivity() {
                 if (cacheFile.exists()) cacheFile.delete()
             }
 
-            if (tagName.isNotEmpty()) {
+            if (resolvedAsset.effectiveVersion.isNotEmpty()) {
                 atomicReplaceFile(
                     target = versionFile,
-                    bytes = tagName.toByteArray(Charsets.UTF_8),
+                    bytes = resolvedAsset.effectiveVersion.toByteArray(Charsets.UTF_8),
                     ownerOnly = false,
                 )
             }

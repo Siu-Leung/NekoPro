@@ -129,6 +129,26 @@ fun parseCertSha256PinList(raw: String?): List<String> {
     return result.toList()
 }
 
+/**
+ * Fail-closed certificate SHA-256 pin parser: returns [emptyList] only when [raw] is null or blank,
+ * and throws [IllegalArgumentException] if any non-blank token fails to decode into an exact
+ * 32-byte SHA-256 digest so malformed pins never silently degrade into unpinned TLS connections.
+ */
+fun parseCertSha256PinListStrict(raw: String?): List<String> {
+    if (raw.isNullOrBlank()) return emptyList()
+    val result = LinkedHashSet<String>()
+    for (token in PIN_LIST_SPLIT_REGEX.split(raw.trim())) {
+        if (token.isEmpty()) continue
+        val bytes = decodeSingleCertSha256PinBytesOrNull(token)
+            ?: throw IllegalArgumentException("Invalid certificate SHA-256 pin")
+        result.add(encodeStdBase64(bytes))
+    }
+    if (result.isEmpty()) {
+        throw IllegalArgumentException("Invalid certificate SHA-256 pin")
+    }
+    return result.toList()
+}
+
 fun firstCertSha256PinAsHexOrNull(raw: String?): String? {
     if (raw.isNullOrBlank()) return null
     for (token in PIN_LIST_SPLIT_REGEX.split(raw.trim())) {

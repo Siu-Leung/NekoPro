@@ -2,6 +2,8 @@ package io.nekohasekai.sagernet.fmt.tuic
 
 import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.fmt.parseCertSha256PinList
+import io.nekohasekai.sagernet.fmt.parseCertSha256PinListStrict
+import io.nekohasekai.sagernet.fmt.v2ray.stripPortFromHostAuthority
 import io.nekohasekai.sagernet.ktx.linkBuilder
 import io.nekohasekai.sagernet.ktx.redactLink
 import io.nekohasekai.sagernet.ktx.toLink
@@ -37,7 +39,7 @@ fun parseTuic(url: String): TuicBean {
         }
 
         link.queryParameter("sni")?.let {
-            sni = it
+            sni = stripPortFromHostAuthority(it)
         }
         link.queryParameter("congestion_control")?.let {
             congestionController = it
@@ -50,7 +52,7 @@ fun parseTuic(url: String): TuicBean {
         }
         val rawPin = link.queryParameter("pinSHA256") ?: link.queryParameter("pcs")
         val hasCertPinParam = !rawPin.isNullOrBlank()
-        val parsedPins = parseCertSha256PinList(rawPin)
+        val parsedPins = parseCertSha256PinListStrict(rawPin)
         if (parsedPins.isNotEmpty()) {
             pinnedPeerCertificateSha256 = parsedPins.joinToString("\n")
         }
@@ -72,13 +74,16 @@ fun TuicBean.toUri(): String {
     builder.addQueryParameter("congestion_control", congestionController!!)
     builder.addQueryParameter("udp_relay_mode", udpRelayMode!!.trim().lowercase())
 
-    if (sni!!.isNotBlank()) builder.addQueryParameter("sni", sni)
+    val cleanSni = stripPortFromHostAuthority(sni)
+    if (cleanSni.isNotBlank()) builder.addQueryParameter("sni", cleanSni)
     if (alpn!!.isNotBlank()) builder.addQueryParameter("alpn", alpn!!.listByLineOrComma().joinToString(","))
     val pins = parseCertSha256PinList(pinnedPeerCertificateSha256)
     if (pins.isNotEmpty()) {
         builder.addQueryParameter("pinSHA256", pins.joinToString(";"))
     }
-    if (allowInsecure == true && pins.isEmpty()) builder.addQueryParameter("allow_insecure", "1")
+    if (allowInsecure == true && pins.isEmpty() && pinnedPeerCertificateSha256.isNullOrBlank()) {
+        builder.addQueryParameter("allow_insecure", "1")
+    }
     if (disableSNI == true) builder.addQueryParameter("disable_sni", "1")
     if (reduceRTT == true) builder.addQueryParameter("reduce_rtt", "1")
     if (name!!.isNotBlank()) builder.encodedFragment(name!!.urlSafe())
@@ -106,13 +111,14 @@ internal fun buildSingBoxOutboundTuicBean(
         }
         zero_rtt_handshake = bean.reduceRTT!!
         tls = SingBoxOptions.OutboundTLSOptions().apply {
-            if (bean.sni!!.isNotBlank()) {
-                server_name = bean.sni
+            val effectiveSni = stripPortFromHostAuthority(bean.sni)
+            if (effectiveSni.isNotBlank()) {
+                server_name = effectiveSni
             }
             if (bean.alpn!!.isNotBlank()) {
                 alpn = bean.alpn!!.listByLineOrComma()
             }
-            val pins = parseCertSha256PinList(bean.pinnedPeerCertificateSha256)
+            val pins = parseCertSha256PinListStrict(bean.pinnedPeerCertificateSha256)
             if (bean.caText!!.isNotBlank()) {
                 certificate = bean.caText!!
             } else if (pins.isNotEmpty()) {

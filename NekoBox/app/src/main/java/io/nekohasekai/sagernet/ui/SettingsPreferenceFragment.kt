@@ -3,6 +3,7 @@ package io.nekohasekai.sagernet.ui
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.text.InputFilter
 import android.text.InputType
 import android.view.View
 import android.view.inputmethod.EditorInfo
@@ -27,6 +28,12 @@ import moe.matsuri.nb4a.ui.*
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.security.cert.CertificateFactory
+
+internal const val MIN_LOG_BUF_SIZE_KB = 50
+internal const val MAX_LOG_BUF_SIZE_KB = 8192
+
+internal fun clampLogBufSizeKb(parsed: Int?): Int =
+    if (parsed == null || parsed <= 0) MIN_LOG_BUF_SIZE_KB else parsed.coerceIn(MIN_LOG_BUF_SIZE_KB, MAX_LOG_BUF_SIZE_KB)
 
 class SettingsPreferenceFragment : PreferenceFragmentCompat() {
 
@@ -148,16 +155,16 @@ class SettingsPreferenceFragment : PreferenceFragmentCompat() {
 
             val view = EditText(context).apply {
                 inputType = EditorInfo.TYPE_CLASS_NUMBER
-                var size = DataStore.logBufSize
-                if (size == 0) size = 50
+                filters = arrayOf(InputFilter.LengthFilter(5))
+                val size = clampLogBufSizeKb(DataStore.logBufSize.takeIf { it > 0 })
                 setText(size.toString())
             }
 
-            MaterialAlertDialogBuilder(requireContext()).setTitle("Log buffer size (kb)")
+            MaterialAlertDialogBuilder(requireContext()).setTitle("Log buffer size (kb, 50-8192)")
                 .setView(view)
                 .setPositiveButton(android.R.string.ok) { _, _ ->
                     val parsed = view.text.toString().trim().toIntOrNull()
-                    DataStore.logBufSize = if (parsed == null || parsed <= 0) 50 else parsed
+                    DataStore.logBufSize = clampLogBufSizeKb(parsed)
                     needRestart()
                 }
                 .setNegativeButton(android.R.string.cancel, null)

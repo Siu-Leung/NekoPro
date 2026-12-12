@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -76,7 +78,69 @@ func resolveBuiltInPanelDir(externalUI string, panelName string) string {
 	return ""
 }
 
+const maxExternalUIRedirects = 5
+
 var externalUIDownloadTimeout = 2 * time.Minute
+
+func isDisallowedExternalUIIP(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if !addr.IsValid() ||
+		!addr.IsGlobalUnicast() ||
+		addr.IsPrivate() ||
+		addr.IsLoopback() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() {
+		return true
+	}
+	if addr.Is4() {
+		b := addr.As4()
+		// Block RFC 6598 CGNAT (100.64.0.0/10) and RFC 2544 / FakeIP (198.18.0.0/15).
+		if b[0] == 100 && (b[1]&0xC0) == 64 {
+			return true
+		}
+		if b[0] == 198 && (b[1] == 18 || b[1] == 19) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateExternalUIDownloadURL(rawURL string) error {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" || trimmed != rawURL {
+		return E.New("invalid external_ui_download_url")
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] <= 0x20 || trimmed[i] == 0x7f {
+			return E.New("invalid control characters in external_ui_download_url")
+		}
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed == nil {
+		return E.New("invalid external_ui_download_url: ", err)
+	}
+	if !strings.EqualFold(parsed.Scheme, "https") {
+		return E.New("external_ui_download_url must use https")
+	}
+	if parsed.User != nil {
+		return E.New("external_ui_download_url must not contain userinfo credentials")
+	}
+	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+	if host == "" {
+		return E.New("external_ui_download_url missing host")
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return E.New("external_ui_download_url host is not allowed: ", host)
+	}
+	if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+		if isDisallowedExternalUIIP(ip) {
+			return E.New("external_ui_download_url IP is not publicly routable: ", host)
+		}
+	}
+	return nil
+}
 
 func (s *Server) downloadExternalUI() error {
 	s.externalUIMu.Lock()
@@ -87,12 +151,18 @@ func (s *Server) downloadExternalUI() error {
 		return E.New("invalid external UI destination directory: ", s.externalUI)
 	}
 
-	var downloadURL string
-	if s.externalUIDownloadURL != "" {
-		downloadURL = s.externalUIDownloadURL
-	} else {
-		downloadURL = "https://github.com/MetaCubeX/Yacd-meta/archive/gh-pages.zip"
+	// WHY: Never silently pull a hardcoded third-party Yacd archive when external_ui_download_url
+	// is unset — doing so overwrites NekoPro's bundled offline metacubexd directory in place.
+	downloadURL := strings.TrimSpace(s.externalUIDownloadURL)
+	if downloadURL == "" {
+		return E.New("external_ui_download_url is not configured; bundled offline dashboard is managed by the app")
 	}
+	if s.externalUITestHTTPClient == nil {
+		if err := validateExternalUIDownloadURL(downloadURL); err != nil {
+			return err
+		}
+	}
+
 	var detour adapter.Outbound
 	if s.externalUIDownloadDetour != "" {
 		if s.outbound == nil {
@@ -117,26 +187,61 @@ func (s *Server) downloadExternalUI() error {
 	downloadCtx, cancel := context.WithTimeout(baseCtx, externalUIDownloadTimeout)
 	defer cancel()
 
-	dialFn := (&net.Dialer{Timeout: C.TCPTimeout}).DialContext
+	rawDialer := &net.Dialer{Timeout: C.TCPTimeout}
+	dialFn := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, splitErr := net.SplitHostPort(addr)
+		if splitErr != nil {
+			return nil, splitErr
+		}
+		if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+			if isDisallowedExternalUIIP(ip) {
+				return nil, E.New("refusing external UI connection to non-public IP: ", ip.String())
+			}
+			return rawDialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		}
+		resolved, lookupErr := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		for _, ip := range resolved {
+			if !isDisallowedExternalUIIP(ip) {
+				return rawDialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+			}
+		}
+		return nil, E.New("external UI host resolved only to non-public IPs: ", host)
+	}
 	if detour != nil {
 		dialFn = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return detour.DialContext(ctx, network, M.ParseSocksaddr(addr))
+			dest := M.ParseSocksaddr(addr)
+			if dest.IsIP() && isDisallowedExternalUIIP(dest.Addr) {
+				return nil, E.New("refusing external UI detour connection to non-public IP: ", dest.Addr.String())
+			}
+			return detour.DialContext(ctx, network, dest)
 		}
 	}
-	httpClient := &http.Client{
-		Timeout: externalUIDownloadTimeout,
-		Transport: &http.Transport{
-			ForceAttemptHTTP2:     true,
-			TLSHandshakeTimeout:   C.TCPTimeout,
-			ResponseHeaderTimeout: C.TCPTimeout,
-			DialContext:           dialFn,
-			TLSClientConfig: &tls.Config{
-				Time:    ntp.TimeFuncFromContext(baseCtx),
-				RootCAs: adapter.RootPoolFromContext(baseCtx),
+	httpClient := s.externalUITestHTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{
+			Timeout: externalUIDownloadTimeout,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= maxExternalUIRedirects {
+					return E.New("external UI download exceeded maximum redirects")
+				}
+				return validateExternalUIDownloadURL(req.URL.String())
 			},
-		},
+			Transport: &http.Transport{
+				ForceAttemptHTTP2:     true,
+				TLSHandshakeTimeout:   C.TCPTimeout,
+				ResponseHeaderTimeout: C.TCPTimeout,
+				DialContext:           dialFn,
+				TLSClientConfig: &tls.Config{
+					Time:    ntp.TimeFuncFromContext(baseCtx),
+					RootCAs: adapter.RootPoolFromContext(baseCtx),
+				},
+			},
+		}
+		defer httpClient.CloseIdleConnections()
 	}
-	defer httpClient.CloseIdleConnections()
 
 	request, err := http.NewRequestWithContext(downloadCtx, http.MethodGet, downloadURL, nil)
 	if err != nil {

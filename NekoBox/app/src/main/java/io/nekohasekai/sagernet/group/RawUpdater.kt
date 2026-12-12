@@ -19,7 +19,8 @@ import com.google.gson.JsonNull
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.google.gson.JsonPrimitive
-import io.nekohasekai.sagernet.fmt.parseCertSha256PinList
+import io.nekohasekai.sagernet.fmt.juicity.normalizePinnedCertChainHash
+import io.nekohasekai.sagernet.fmt.parseCertSha256PinListStrict
 import io.nekohasekai.sagernet.fmt.v2ray.StandardV2RayBean
 import io.nekohasekai.sagernet.fmt.v2ray.VMessBean
 import io.nekohasekai.sagernet.fmt.v2ray.extractTlsSniHostFromAuthority
@@ -1000,12 +1001,23 @@ object RawUpdater : GroupUpdater() {
                     else -> v?.toString()?.let { it.equals("true", ignoreCase = true) || it == "1" } == true
                 }
                 fun Map<*, *>.hasCertSha256Pin(key: String = "fingerprint"): Boolean = when (val v = this[key]) {
-                    is List<*> -> v.any { !it?.toString().isNullOrBlank() }
-                    else -> !v?.toString().isNullOrBlank()
+                    null -> false
+                    is List<*> -> v.isNotEmpty()
+                    else -> v.toString().isNotBlank()
                 }
                 fun Map<*, *>.extractCertSha256Pins(key: String = "fingerprint"): String = when (val v = this[key]) {
-                    is List<*> -> parseCertSha256PinList(v.mapNotNull { it?.toString() }.joinToString("\n")).joinToString("\n")
-                    else -> parseCertSha256PinList(v?.toString()).joinToString("\n")
+                    null -> ""
+                    is List<*> -> {
+                        require(v.isNotEmpty()) { "Invalid certificate SHA-256 pin" }
+                        val items = LinkedHashSet<String>()
+                        for (elem in v) {
+                            val s = elem?.toString().orEmpty()
+                            require(s.isNotBlank()) { "Invalid certificate SHA-256 pin" }
+                            items.addAll(parseCertSha256PinListStrict(s))
+                        }
+                        items.joinToString("\n")
+                    }
+                    else -> parseCertSha256PinListStrict(v.toString()).joinToString("\n")
                 }
                 fun yamlAnyToGsonElement(value: Any?): JsonElement = when (value) {
                     null -> JsonNull.INSTANCE
@@ -1604,10 +1616,16 @@ object RawUpdater : GroupUpdater() {
                                         "port" -> bean.serverPort = rawVal.toString().toIntOrNull()?.takeIf { it in 1..65535 } ?: return@runCatching
                                         "uuid" -> bean.uuid = rawVal.toString()
                                         "password" -> bean.password = rawVal.toString()
-                                        "sni", "servername" -> bean.sni = rawVal.toString()
+                                        "sni", "servername", "server-name" -> bean.sni = stripPortFromHostAuthority(rawVal.toString())
                                         "skip-cert-verify" -> bean.allowInsecure = proxy.optBool(rawKey.toString())
                                         "congestion-control", "congestion-controller" -> bean.congestionControl = rawVal.toString()
-                                        "pinned-certchain-sha256" -> bean.pinnedCertchainSha256 = rawVal.toString()
+                                        "pinned-certchain-sha256" -> {
+                                            val rawPinStr = rawVal.toString().trim()
+                                            if (rawPinStr.isNotEmpty()) {
+                                                bean.pinnedCertchainSha256 = normalizePinnedCertChainHash(rawPinStr)
+                                                    ?: throw IllegalArgumentException("Invalid Juicity pinned-certchain-sha256")
+                                            }
+                                        }
                                     }
                                 }
                                 if (bean.serverAddress.isNullOrBlank()) return@runCatching
@@ -1627,7 +1645,7 @@ object RawUpdater : GroupUpdater() {
                                         "ip", "local-address" -> bean.localAddress = rawVal.toString()
                                         "ipv6", "local-address-v6" -> bean.localAddressV6 = rawVal.toString()
                                         "uri" -> bean.uri = rawVal.toString()
-                                        "sni", "servername" -> bean.sni = rawVal.toString()
+                                        "sni", "servername", "server-name" -> bean.sni = stripPortFromHostAuthority(rawVal.toString())
                                         "mtu" -> bean.mtu = rawVal.toString().toIntOrNull() ?: 1280
                                         "udp" -> bean.udp = proxy.optBool(rawKey.toString())
                                         "network" -> bean.network = rawVal.toString()
@@ -1644,7 +1662,7 @@ object RawUpdater : GroupUpdater() {
                                 }
                                 if (bean.serverAddress.isNullOrBlank()) return@runCatching
                                 if (proxy.hasCertSha256Pin()) {
-                                    bean.allowInsecure = false
+                                    throw IllegalArgumentException("MASQUE does not support certificate SHA-256 fingerprint pinning")
                                 }
                                 proxies.add(bean)
                             }
@@ -1666,7 +1684,7 @@ object RawUpdater : GroupUpdater() {
                                         "fingerprint" -> bean.certificateSha256 =
                                             moe.matsuri.nb4a.proxy.anytls.parseAnyTLSClashCertificatePin(rawVal)
 
-                                        "sni", "server-name", "servername" -> bean.sni = rawVal.toString()
+                                        "sni", "server-name", "servername" -> bean.sni = stripPortFromHostAuthority(rawVal.toString())
                                         "skip-cert-verify", "insecure", "allow-insecure" -> bean.allowInsecure =
                                             proxy.optBool(rawKey.toString())
 
@@ -1713,6 +1731,9 @@ object RawUpdater : GroupUpdater() {
                                     }
                                 }
                                 if (bean.serverAddress.isNullOrBlank()) return@runCatching
+                                if (!bean.certificateSha256.isNullOrBlank()) {
+                                    bean.allowInsecure = false
+                                }
                                 if (!explicitClientFpSpecified && bean.utlsFingerprint.isNullOrBlank() && globalClientFingerprint.isNotBlank()) {
                                     bean.utlsFingerprint = normalizeUtlsFingerprint(globalClientFingerprint)
                                 }
@@ -1752,7 +1773,7 @@ object RawUpdater : GroupUpdater() {
                                             authString = it
                                         }
 
-                                        "sni" -> bean.sni = rawVal.toString()
+                                        "sni", "servername", "server-name" -> bean.sni = stripPortFromHostAuthority(rawVal.toString())
 
                                         "skip-cert-verify" -> bean.allowInsecure =
                                             proxy.optBool(rawKey.toString())
@@ -1823,7 +1844,7 @@ object RawUpdater : GroupUpdater() {
 
                                         "password" -> bean.authPayload = rawVal.toString()
 
-                                        "sni" -> bean.sni = rawVal.toString()
+                                        "sni", "servername", "server-name" -> bean.sni = stripPortFromHostAuthority(rawVal.toString())
 
                                         "skip-cert-verify" -> bean.allowInsecure =
                                             proxy.optBool(rawKey.toString())
@@ -1888,7 +1909,7 @@ object RawUpdater : GroupUpdater() {
                                         "reduce-rtt" -> bean.reduceRTT =
                                             proxy.optBool(rawKey.toString())
 
-                                        "sni" -> bean.sni = rawVal.toString()
+                                        "sni", "servername", "server-name" -> bean.sni = stripPortFromHostAuthority(rawVal.toString())
 
                                         "alpn" -> {
                                             val alpn = when (rawVal) {
@@ -1917,7 +1938,7 @@ object RawUpdater : GroupUpdater() {
                                 }
                                 if (ip.isNotBlank()) {
                                     if (bean.sni.isNullOrBlank() && !bean.serverAddress.isNullOrBlank() && !bean.serverAddress!!.isIpAddress()) {
-                                        bean.sni = bean.serverAddress
+                                        bean.sni = stripPortFromHostAuthority(bean.serverAddress)
                                     }
                                     bean.serverAddress = ip
                                 }

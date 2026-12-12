@@ -20,6 +20,7 @@ import go.Seq
 import io.nekohasekai.sagernet.bg.BaseService
 import io.nekohasekai.sagernet.bg.SagerConnection
 import io.nekohasekai.sagernet.database.DataStore
+import io.nekohasekai.sagernet.database.SagerDatabase
 import io.nekohasekai.sagernet.ktx.Logs
 import io.nekohasekai.sagernet.ktx.isOss
 import io.nekohasekai.sagernet.ktx.isPreview
@@ -70,6 +71,15 @@ class SagerNet : Application(),
                 DataStore.logLevel > 0,
                 nativeInterface, nativeInterface, LocalResolverImpl
             )
+
+            // One-time upgrade migration: enable SelectorOnly hot-switching on pre-existing groups
+            // created before v1.5.7 while respecting any future manual toggle by the user.
+            runCatching {
+                if (!DataStore.configurationStore.getBoolean(KEY_MIGRATED_SELECTOR_DEFAULT_V157, false)) {
+                    SagerDatabase.groupDao.enableSelectorForAllGroups()
+                    DataStore.configurationStore.putBoolean(KEY_MIGRATED_SELECTOR_DEFAULT_V157, true)
+                }
+            }.onFailure { Logs.w(it) }
 
             // fix multi process issue in Android 9+
             JavaUtil.handleWebviewDir(this)
@@ -142,6 +152,7 @@ class SagerNet : Application(),
 
     @SuppressLint("InlinedApi")
     companion object {
+        internal const val KEY_MIGRATED_SELECTOR_DEFAULT_V157 = "migrated_selector_default_v157"
 
         lateinit var application: SagerNet
 

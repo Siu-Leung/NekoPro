@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -92,6 +93,43 @@ func versionFileForGeoAsset(fileName string) string {
 	}
 }
 
+// resolveDownloadedGeoVersionMarker derives a chronological version marker for
+// GitHub release downloads so official updates do not permanently lock out
+// future APK-bundled upgrades behind "Custom", while preserving "Custom" for
+// non-GitHub custom mirrors.
+func resolveDownloadedGeoVersionMarker(rawURL, finalURL string, now time.Time) string {
+	extractFromGitHub := func(candidate string) (string, bool) {
+		u, err := url.Parse(strings.TrimSpace(candidate))
+		if err != nil || u == nil || !strings.EqualFold(u.Scheme, "https") || !strings.EqualFold(u.Hostname(), "github.com") {
+			return "", false
+		}
+		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+		// /<owner>/<repo>/releases/download/<tag>/<file>
+		if len(parts) >= 6 && parts[2] == "releases" && parts[3] == "download" {
+			tag := strings.TrimSpace(parts[4])
+			if tag == "" || tag == "." || tag == ".." {
+				return "", false
+			}
+			if strings.EqualFold(tag, "latest") {
+				return now.UTC().Format("20060102150405"), true
+			}
+			return tag, true
+		}
+		// /<owner>/<repo>/releases/latest/download/<file>
+		if len(parts) >= 6 && parts[2] == "releases" && parts[3] == "latest" && parts[4] == "download" {
+			return now.UTC().Format("20060102150405"), true
+		}
+		return "", false
+	}
+	if tag, ok := extractFromGitHub(finalURL); ok {
+		return tag
+	}
+	if tag, ok := extractFromGitHub(rawURL); ok {
+		return tag
+	}
+	return customAssetVersionMarker
+}
+
 func parseSHA256Digest(raw string) ([]byte, error) {
 	fields := strings.Fields(strings.TrimSpace(raw))
 	if len(fields) == 0 {
@@ -145,7 +183,7 @@ func fetchOptionalGeoSHA256(client HTTPClient, assetURL string) ([]byte, bool, e
 	return digest, true, nil
 }
 
-func downloadGeoAsset(fileName, url string, socksPort int32, minSize int64, validate func(string) error, onSuccess func()) (string, error) {
+func downloadGeoAsset(fileName, assetURL string, socksPort int32, minSize int64, validate func(string) error, onSuccess func()) (string, error) {
 	geoUpdateMu.Lock()
 	defer geoUpdateMu.Unlock()
 
@@ -178,12 +216,16 @@ func downloadGeoAsset(fileName, url string, socksPort int32, minSize int64, vali
 	defer client.Close()
 
 	request := client.NewRequest()
-	if err := request.SetURL(url); err != nil {
+	if err := request.SetURL(assetURL); err != nil {
 		return "", err
 	}
 	response, err := request.Execute()
 	if err != nil {
 		return "", fmt.Errorf("download %s: %w", fileName, err)
+	}
+	var finalURL string
+	if sb := response.GetFinalURL(); sb != nil {
+		finalURL = sb.Value
 	}
 	if err := response.WriteToWithLimit(tmp, 1<<30); err != nil {
 		return "", fmt.Errorf("save %s: %w", fileName, err)
@@ -196,7 +238,7 @@ func downloadGeoAsset(fileName, url string, socksPort int32, minSize int64, vali
 		return "", fmt.Errorf("downloaded %s too small: %d bytes", fileName, stat.Size())
 	}
 
-	if expectedSum, hasChecksum, sumErr := fetchOptionalGeoSHA256(client, url); hasChecksum {
+	if expectedSum, hasChecksum, sumErr := fetchOptionalGeoSHA256(client, assetURL); hasChecksum {
 		if sumErr != nil {
 			return "", fmt.Errorf("verify %s sha256sum: %w", fileName, sumErr)
 		}
@@ -215,6 +257,8 @@ func downloadGeoAsset(fileName, url string, socksPort int32, minSize int64, vali
 		}
 	}
 
+	now := time.Now()
+	versionMarker := resolveDownloadedGeoVersionMarker(assetURL, finalURL, now)
 	if err := withAssetsFileLock(func() error {
 		if err := os.Rename(tmp, dst); err != nil {
 			return fmt.Errorf("replace %s: %w", fileName, err)
@@ -222,7 +266,7 @@ func downloadGeoAsset(fileName, url string, socksPort int32, minSize int64, vali
 		renamed = true
 		if versionFile := versionFileForGeoAsset(fileName); versionFile != "" {
 			versionPath := filepath.Join(externalAssetsPath, versionFile)
-			if err := writeFileAtomic(versionPath, []byte(customAssetVersionMarker), 0o644); err != nil {
+			if err := writeFileAtomic(versionPath, []byte(versionMarker), 0o644); err != nil {
 				return fmt.Errorf("update %s: %w", versionFile, err)
 			}
 		}
@@ -234,5 +278,5 @@ func downloadGeoAsset(fileName, url string, socksPort int32, minSize int64, vali
 	if onSuccess != nil {
 		onSuccess()
 	}
-	return fmt.Sprintf("%s:%s:%d", fileName, time.Now().Format("200601021504"), stat.Size()), nil
+	return fmt.Sprintf("%s:%s:%d", fileName, now.Format("200601021504"), stat.Size()), nil
 }

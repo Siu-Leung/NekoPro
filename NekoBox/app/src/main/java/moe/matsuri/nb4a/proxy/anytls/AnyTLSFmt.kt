@@ -1,10 +1,11 @@
 package moe.matsuri.nb4a.proxy.anytls
 
 import io.nekohasekai.sagernet.database.DataStore
-import io.nekohasekai.sagernet.fmt.parseCertSha256PinList
+import io.nekohasekai.sagernet.fmt.parseCertSha256PinListStrict
 import io.nekohasekai.sagernet.fmt.toUniversalLink
 import io.nekohasekai.sagernet.fmt.v2ray.isCertSha256Fingerprint
 import io.nekohasekai.sagernet.fmt.v2ray.normalizeUtlsFingerprint
+import io.nekohasekai.sagernet.fmt.v2ray.stripPortFromHostAuthority
 import io.nekohasekai.sagernet.ktx.blankAsNull
 import io.nekohasekai.sagernet.ktx.linkBuilder
 import io.nekohasekai.sagernet.ktx.redactLink
@@ -29,9 +30,9 @@ internal fun buildSingBoxOutboundAnyTLSBean(
 
         tls = SingBoxOptions.OutboundTLSOptions().apply {
             enabled = true
-            server_name = bean.sni.blankAsNull()
-            if (bean.allowInsecure == true || globalAllowInsecure) insecure = true
+            server_name = stripPortFromHostAuthority(bean.sni).blankAsNull()
             val parsedPins = parseAnyTLSCertificatePins(bean.certificateSha256)
+            if ((parsedPins.isEmpty() && bean.allowInsecure == true) || globalAllowInsecure) insecure = true
             val customPem = bean.certificates.blankAsNull()
             // Fail fast before core start: sing-box rejects combining PEM CA certs with leaf SHA-256 pins.
             require(parsedPins.isEmpty() || customPem == null) {
@@ -100,8 +101,9 @@ fun AnyTLSBean.toUri(): String {
     if (allowInsecure == true) {
         builder.addQueryParameter("insecure", "1")
     }
-    if (!sni.isNullOrBlank()) {
-        builder.addQueryParameter("sni", sni!!)
+    val cleanSni = stripPortFromHostAuthority(sni)
+    if (cleanSni.isNotBlank()) {
+        builder.addQueryParameter("sni", cleanSni)
     }
     val alpnList = alpn.blankAsNull()?.listByLineOrComma().orEmpty()
     if (alpnList.isNotEmpty()) {
@@ -149,14 +151,14 @@ fun parseAnytls(url: String): AnyTLSBean {
         } else {
             link.username
         }
-        sni = link.queryParameter("sni") ?: link.queryParameter("peer") ?: ""
+        sni = stripPortFromHostAuthority(link.queryParameter("sni") ?: link.queryParameter("peer"))
         alpn = link.queryParameter("alpn") ?: ""
         val rawFp = link.queryParameter("fp")
         val rawPin = link.queryParameter("pinSHA256") ?: link.queryParameter("pcs")
         val hasCertPinParam = isCertSha256Fingerprint(rawFp) || !rawPin.isNullOrBlank()
         val parsedPins = buildList {
-            addAll(parseCertSha256PinList(rawPin))
-            if (isCertSha256Fingerprint(rawFp)) addAll(parseCertSha256PinList(rawFp))
+            addAll(parseCertSha256PinListStrict(rawPin))
+            if (isCertSha256Fingerprint(rawFp)) addAll(parseCertSha256PinListStrict(rawFp))
         }.distinct()
         if (parsedPins.isNotEmpty()) {
             certificateSha256 = parsedPins.joinToString("\n")

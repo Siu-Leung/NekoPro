@@ -152,7 +152,6 @@ class VpnService : BaseVpnService(),
         }
 
         updateUnderlyingNetwork(builder)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(metered)
 
         // app route
         val packageName = packageName
@@ -179,8 +178,7 @@ class VpnService : BaseVpnService(),
             if (proxyApps) {
                 individual.addAll(DataStore.individual.split('\n').filter { it.isNotBlank() })
                 if (bypass && needBypassRootUid) {
-                    val individualNew = allApps.toMutableList()
-                    individualNew.removeAll(individual)
+                    val individualNew = allApps.filterTo(HashSet(allApps.size)) { it !in individual }
                     individual.clear()
                     individual.addAll(individualNew)
                     bypass = false
@@ -230,7 +228,7 @@ class VpnService : BaseVpnService(),
         }
 
         metered = DataStore.meteredNetwork
-        if (Build.VERSION.SDK_INT >= 29) builder.setMetered(metered)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(metered)
         conn = builder.establish() ?: throw NullConnectionException()
 
         return conn!!.detachFd()

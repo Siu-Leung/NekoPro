@@ -178,13 +178,19 @@ class Rc4ConfigBuilderAndProtocolRegressionTest {
 
     @Test
     fun v2raySecurityUppercaseDoesNotDowngradeToPlaintextAndHandlesCsvSniWsEdAndXhttp() {
+        val validHex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        assertThrows(IllegalArgumentException::class.java) {
+            parseV2Ray(
+                "vless://00000000-0000-4000-8000-000000000001@node.example:443?security=TLS&type=http&host=a.example.com,b.example.com&allowInsecure=1&pcs=deadbeef#UpperTLS"
+            )
+        }
         val vlessUpper = parseV2Ray(
-            "vless://00000000-0000-4000-8000-000000000001@node.example:443?security=TLS&type=http&host=a.example.com,b.example.com&allowInsecure=1&pcs=deadbeef#UpperTLS"
+            "vless://00000000-0000-4000-8000-000000000001@node.example:443?security=TLS&type=http&host=a.example.com,b.example.com&allowInsecure=1&pcs=$validHex#UpperTLS"
         ).apply { initializeDefaultValues() }
         assertEquals("tls", vlessUpper.security)
         assertTrue(vlessUpper.isTLS())
         assertEquals("a.example.com", vlessUpper.sni)
-        assertFalse("Unsupported cert pin must not leave allowInsecure=true", vlessUpper.allowInsecure == true)
+        assertFalse("Pinned VLESS URI must force allowInsecure=false", vlessUpper.allowInsecure == true)
         assertNotNull(buildSingBoxOutboundTLS(vlessUpper, globalAllowInsecure = false))
 
         val realityUpper = parseV2Ray(
@@ -233,9 +239,13 @@ class Rc4ConfigBuilderAndProtocolRegressionTest {
 
     @Test
     fun hysteriaSyncsPortUsesMappedAddressValidatesRangeAndGuardsPinInsecure() {
-        val hy2Pinned = parseHysteria2("hy2://pw@hy.example:8443?pinSHA256=abcdef&insecure=1&mport=20000-20100")
+        val validHex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        assertThrows(IllegalArgumentException::class.java) {
+            parseHysteria2("hy2://pw@hy.example:8443?pinSHA256=abcdef&insecure=1&mport=20000-20100")
+        }
+        val hy2Pinned = parseHysteria2("hy2://pw@hy.example:8443?pinSHA256=$validHex&insecure=1&mport=20000-20100")
         assertEquals(20000, hy2Pinned.serverPort)
-        assertFalse("Dropped pinSHA256 must not leave allowInsecure=true", hy2Pinned.allowInsecure == true)
+        assertFalse("Valid pinSHA256 must force allowInsecure=false", hy2Pinned.allowInsecure == true)
 
         // Mapped wechat-video Hysteria1 config emits finalAddress:finalPort instead of bypassing chain
         val hy1Mapped = HysteriaBean().apply {
