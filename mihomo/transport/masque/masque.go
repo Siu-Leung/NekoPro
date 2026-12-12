@@ -120,7 +120,7 @@ func prepareTlsConfig(privKey *ecdsa.PrivateKey, peerPubKey *ecdsa.PublicKey, sn
 			return verfiyCert(cs.PeerCertificates[0])
 		},
 	}
-	if insecure {
+	if insecure && peerPubKey == nil {
 		tlsConfig.VerifyConnection = nil
 	}
 

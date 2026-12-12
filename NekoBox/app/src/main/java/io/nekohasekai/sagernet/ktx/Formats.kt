@@ -55,8 +55,9 @@ inline fun JSONObject.forEach(action: (String, Any) -> Unit) {
 fun isJsonObjectValid(j: Any): Boolean {
     if (j is JSONObject) return true
     if (j is JSONArray) return true
+    if (j !is String) return false
     try {
-        JSONObject(j as String)
+        JSONObject(j)
     } catch (ex: JSONException) {
         try {
             JSONArray(j)

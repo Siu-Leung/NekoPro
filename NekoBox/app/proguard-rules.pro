@@ -4,13 +4,10 @@
 -keep class io.nekohasekai.sagernet.** { *;}
 -keep class moe.matsuri.nb4a.** { *;}
 
-# ini4j
--keep public class org.ini4j.spi.** { <init>(); }
-
 # SnakeYaml
 -keep class org.yaml.snakeyaml.** { *; }
 
-# Uncomment next line for release builds to enable obfuscation
+# Uncomment next line to disable obfuscation (obfuscation is enabled by default when commented)
 # -dontobfuscate
 -keepattributes SourceFile,LineNumberTable,Signature,InnerClasses,EnclosingMethod,*Annotation*
 

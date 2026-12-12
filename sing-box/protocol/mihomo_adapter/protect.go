@@ -260,8 +260,36 @@ func installSingBoxResolverOnce() {
 	resolver.DefaultResolver = remote
 	resolver.ProxyServerHostResolver = direct
 	resolver.DirectHostResolver = direct
+	// WHY: Mihomo DNS resolvers fall back to resolver.SystemResolver (which defaults
+	// to OS DNS / cleartext 114.114.114.114 & 8.8.8.8) when Config.Default is empty.
+	// Replacing it with a fail-closed stub ensures no mihomo code path can leak DNS
+	// outside the sing-box tunnel.
+	resolver.SystemResolver = &failClosedResolver{}
 	resolverInstalled = true
 }
+
+type failClosedResolver struct{}
+
+var _ resolver.Resolver = (*failClosedResolver)(nil)
+
+func (*failClosedResolver) LookupIP(context.Context, string) ([]netip.Addr, error) {
+	return nil, resolver.ErrIPNotFound
+}
+func (*failClosedResolver) LookupIPv4(context.Context, string) ([]netip.Addr, error) {
+	return nil, resolver.ErrIPNotFound
+}
+func (*failClosedResolver) LookupIPv6(context.Context, string) ([]netip.Addr, error) {
+	return nil, resolver.ErrIPNotFound
+}
+func (*failClosedResolver) ResolveECH(context.Context, string) ([]byte, error) {
+	return nil, resolver.ErrIPNotFound
+}
+func (*failClosedResolver) ExchangeContext(context.Context, *mDNS.Msg) (*mDNS.Msg, error) {
+	return nil, resolver.ErrIPNotFound
+}
+func (*failClosedResolver) Invalid() bool    { return true }
+func (*failClosedResolver) ClearCache()      {}
+func (*failClosedResolver) ResetConnection() {}
 
 // NewDialer adapts a sing-box N.Dialer (supporting detour chain proxies,
 // domain_strategy, encrypted DNS resolution, and Android VPN socket protection)
@@ -359,11 +387,16 @@ func NewOutboundResolver(ctx context.Context, dialOptions option.DialerOptions, 
 			if queryOptions.Transport != nil && queryOptions.Transport.Type() == boxConstant.DNSTypeFakeIP {
 				return nil, errors.New("fakeip DNS transport cannot be used as outbound domain_resolver")
 			}
-			return &outboundSingBoxResolver{
-				router:       dnsRouter,
-				transports:   service.FromContext[adapter.DNSTransportManager](ctx),
-				queryOptions: queryOptions,
-			}, nil
+			if queryOptions.Transport != nil {
+				return &outboundSingBoxResolver{
+					router:       dnsRouter,
+					transports:   service.FromContext[adapter.DNSTransportManager](ctx),
+					queryOptions: queryOptions,
+				}, nil
+			}
+			if strategy == boxConstant.DomainStrategyAsIS && queryOptions.Strategy != boxConstant.DomainStrategyAsIS {
+				strategy = queryOptions.Strategy
+			}
 		}
 	}
 	// WHY: When outboundDialer does not implement ResolveDialer (e.g. IP-literal
@@ -567,6 +600,9 @@ func filterIPv6Addrs(addrs []netip.Addr) ([]netip.Addr, error) {
 }
 
 func extractECHFromDNS(resp *mDNS.Msg) ([]byte, error) {
+	if resp == nil {
+		return nil, errors.New("empty DNS response for ECH")
+	}
 	for _, rr := range resp.Answer {
 		if httpsRR, ok := rr.(*mDNS.HTTPS); ok {
 			for _, val := range httpsRR.Value {
@@ -673,16 +709,7 @@ func (r *outboundSingBoxResolver) ResolveECH(ctx context.Context, host string) (
 	if err != nil {
 		return nil, err
 	}
-	for _, rr := range resp.Answer {
-		if httpsRR, ok := rr.(*mDNS.HTTPS); ok {
-			for _, val := range httpsRR.Value {
-				if echCfg, ok := val.(*mDNS.SVCBECHConfig); ok {
-					return echCfg.ECH, nil
-				}
-			}
-		}
-	}
-	return nil, errors.New("no ECH config found in DNS records")
+	return extractECHFromDNS(resp)
 }
 
 func (r *outboundSingBoxResolver) ExchangeContext(ctx context.Context, m *mDNS.Msg) (*mDNS.Msg, error) {
@@ -848,16 +875,7 @@ func (r *singBoxResolver) ResolveECH(ctx context.Context, host string) ([]byte, 
 	if err != nil {
 		return nil, err
 	}
-	for _, rr := range resp.Answer {
-		if httpsRR, ok := rr.(*mDNS.HTTPS); ok {
-			for _, val := range httpsRR.Value {
-				if echCfg, ok := val.(*mDNS.SVCBECHConfig); ok {
-					return echCfg.ECH, nil
-				}
-			}
-		}
-	}
-	return nil, errors.New("no ECH config found in DNS records")
+	return extractECHFromDNS(resp)
 }
 
 func (r *singBoxResolver) ExchangeContext(ctx context.Context, m *mDNS.Msg) (*mDNS.Msg, error) {

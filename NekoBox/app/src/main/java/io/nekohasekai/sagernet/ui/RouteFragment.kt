@@ -154,11 +154,13 @@ class RouteFragment : ToolbarFragment(R.layout.layout_route), Toolbar.OnMenuItem
     inner class RuleAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>(), ProfileManager.RuleListener, UndoSnackbarManager.Interface<RuleEntity> {
 
         val ruleList = ArrayList<RuleEntity>()
+        private val pendingUndoDeleteIds = HashSet<Long>()
         suspend fun reload() {
             val rules = ProfileManager.getRules()
             ruleListView.post {
+                if (!isAdded) return@post
                 ruleList.clear()
-                ruleList.addAll(rules)
+                ruleList.addAll(rules.filterNot { it.id in pendingUndoDeleteIds })
                 ruleAdapter.notifyDataSetChanged()
             }
         }
@@ -245,12 +247,14 @@ class RouteFragment : ToolbarFragment(R.layout.layout_route), Toolbar.OnMenuItem
         fun remove(index: Int) {
             val listIndex = index - 1
             if (listIndex !in ruleList.indices) return
-            ruleList.removeAt(listIndex)
+            val removed = ruleList.removeAt(listIndex)
+            pendingUndoDeleteIds.add(removed.id)
             notifyItemRemoved(index)
         }
 
         override fun undo(actions: List<Pair<Int, RuleEntity>>) {
             for ((index, item) in actions) {
+                pendingUndoDeleteIds.remove(item.id)
                 if (ruleList.any { it.id == item.id }) continue
                 val listIndex = (index - 1).coerceIn(0, ruleList.size)
                 ruleList.add(listIndex, item)
@@ -260,8 +264,15 @@ class RouteFragment : ToolbarFragment(R.layout.layout_route), Toolbar.OnMenuItem
 
         override fun commit(actions: List<Pair<Int, RuleEntity>>) {
             val rules = actions.map { it.second }
+            val committedIds = rules.mapTo(HashSet(rules.size)) { it.id }
             runOnDefaultDispatcher {
-                ProfileManager.deleteRules(rules)
+                try {
+                    ProfileManager.deleteRules(rules)
+                } finally {
+                    onMainDispatcher {
+                        pendingUndoDeleteIds.removeAll(committedIds)
+                    }
+                }
             }
         }
 

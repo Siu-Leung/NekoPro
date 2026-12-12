@@ -26,7 +26,9 @@ func NekoLogPrintln(s string) {
 }
 
 func NekoLogClear() {
-	neko_log.LogWriter.Truncate()
+	if lw := neko_log.GetLogWriter(); lw != nil {
+		lw.Truncate()
+	}
 }
 
 func ForceGc() {
@@ -50,8 +52,9 @@ func InitCore(process, cachePath, internalAssets, externalAssets string,
 
 	// Working dir
 	tmp := filepath.Join(cachePath, "../no_backup")
-	os.MkdirAll(tmp, 0755)
-	os.Chdir(tmp)
+	_ = os.MkdirAll(tmp, 0700)
+	_ = os.Chmod(tmp, 0700)
+	_ = os.Chdir(tmp)
 
 	// sing-box fs
 	resourcePaths = append(resourcePaths, externalAssets)
@@ -65,7 +68,7 @@ func InitCore(process, cachePath, internalAssets, externalAssets string,
 	if maxLogSizeKb < 50 {
 		maxLogSizeKb = 50
 	}
-	neko_log.LogWriterDisable = !logEnable
+	neko_log.SetLogWriterDisable(!logEnable)
 	neko_log.TruncateOnStart = isBgProcess
 	neko_log.SetupLog(int(maxLogSizeKb)*1024, filepath.Join(cachePath, "neko.log"))
 
@@ -78,7 +81,11 @@ func InitCore(process, cachePath, internalAssets, externalAssets string,
 	}
 
 	// nekoutils
-	nekoutils.Selector_OnProxySelected = intfNB4A.Selector_OnProxySelected
+	if intfNB4A != nil {
+		nekoutils.Selector_OnProxySelected = intfNB4A.Selector_OnProxySelected
+	} else {
+		nekoutils.Selector_OnProxySelected = nil
+	}
 
 	// Set up some component
 	go func() {

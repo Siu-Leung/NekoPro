@@ -3,7 +3,11 @@ plugins {
     `kotlin-dsl`
 }
 
-apply(from = "../repositories.gradle.kts")
+repositories {
+    google()
+    mavenCentral()
+    gradlePluginPortal()
+}
 
 dependencies {
     // Gradle Plugins

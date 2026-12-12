@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/metacubex/mihomo/common/buf"
@@ -20,6 +22,8 @@ var (
 	_ N.ExtendedConn = (*Conn)(nil)
 )
 
+const maxZeroContentPaddingFrames = 64
+
 type Conn struct {
 	net.Conn // should be *vless.Conn
 	N.ExtendedReader
@@ -31,6 +35,7 @@ type Conn struct {
 	input    *bytes.Reader // &tlsConn.input or nil
 	rawInput *bytes.Buffer // &tlsConn.rawInput or nil
 
+	filterMu                   sync.Mutex
 	packetsToFilter            int
 	isTLS                      bool
 	isTLS12orAbove             bool
@@ -46,6 +51,10 @@ type Conn struct {
 	writeFilterApplicationData bool
 	writeDirect                bool
 	writeOnceUserUUID          []byte
+
+	// Atomic mirrors for lock-free Close()/Upstream()/Replaceable checks from concurrent goroutines.
+	readerDirect atomic.Bool
+	writerDirect atomic.Bool
 }
 
 func (vc *Conn) Read(b []byte) (int, error) {
@@ -61,129 +70,145 @@ func (vc *Conn) Read(b []byte) (int, error) {
 }
 
 func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
-	if vc.readRemainingBuffer != nil {
-		_, err := buffer.ReadOnceFrom(vc.readRemainingBuffer)
-		if vc.readRemainingBuffer.IsEmpty() {
-			vc.readRemainingBuffer.Release()
-			vc.readRemainingBuffer = nil
-		}
-		return err
-	}
-	if vc.readRemainingContent > 0 {
-		readSize := xrayBufSize          // at least read xrayBufSize
-		if buffer.FreeLen() > readSize { // input buffer larger than xrayBufSize, read as much as possible
-			readSize = buffer.FreeLen()
-		}
-		if readSize > vc.readRemainingContent { // don't read out of bounds
-			readSize = vc.readRemainingContent
-		}
-
-		readBuffer := buffer
-		if buffer.FreeLen() < readSize {
-			readBuffer = buf.NewSize(readSize)
-			vc.readRemainingBuffer = readBuffer
-		}
-		n, err := vc.ExtendedReader.Read(readBuffer.FreeBytes()[:readSize])
-		readBuffer.Truncate(n)
-		vc.readRemainingContent -= n
-		vc.FilterTLS(readBuffer.Bytes())
+	zeroContentFrames := 0
+	for {
 		if vc.readRemainingBuffer != nil {
-			innerErr := vc.ReadBuffer(buffer) // back to top but not losing err
-			if err != nil {
-				err = innerErr
+			_, err := buffer.ReadOnceFrom(vc.readRemainingBuffer)
+			if vc.readRemainingBuffer.IsEmpty() {
+				vc.readRemainingBuffer.Release()
+				vc.readRemainingBuffer = nil
 			}
-		}
-		return err
-	}
-	if vc.readRemainingPadding > 0 {
-		n, err := io.CopyN(io.Discard, vc.ExtendedReader, int64(vc.readRemainingPadding))
-		if err != nil {
 			return err
 		}
-		vc.readRemainingPadding -= int(n)
-	}
-	if vc.readProcess {
-		switch vc.readLastCommand {
-		case commandPaddingContinue:
-			//if vc.isTLS || vc.packetsToFilter > 0 {
-			need := PaddingHeaderLen
-			if !vc.readFilterUUID {
-				need = PaddingHeaderLen - uuid.Size
+		if vc.readRemainingContent > 0 {
+			readSize := xrayBufSize          // at least read xrayBufSize
+			if buffer.FreeLen() > readSize { // input buffer larger than xrayBufSize, read as much as possible
+				readSize = buffer.FreeLen()
 			}
-			var header []byte
-			if buffer.FreeLen() < need {
-				header = make([]byte, need)
-			} else {
-				header = buffer.FreeBytes()[:need]
+			if readSize > vc.readRemainingContent { // don't read out of bounds
+				readSize = vc.readRemainingContent
 			}
-			_, err := io.ReadFull(vc.ExtendedReader, header)
+
+			readBuffer := buffer
+			if buffer.FreeLen() < readSize {
+				readBuffer = buf.NewSize(readSize)
+				vc.readRemainingBuffer = readBuffer
+			}
+			n, err := vc.ExtendedReader.Read(readBuffer.FreeBytes()[:readSize])
+			readBuffer.Truncate(n)
+			vc.readRemainingContent -= n
+			vc.FilterTLS(readBuffer.Bytes())
+			if vc.readRemainingBuffer != nil {
+				_, innerErr := buffer.ReadOnceFrom(vc.readRemainingBuffer)
+				if vc.readRemainingBuffer.IsEmpty() {
+					vc.readRemainingBuffer.Release()
+					vc.readRemainingBuffer = nil
+				}
+				if err == nil {
+					err = innerErr
+				}
+			}
+			return err
+		}
+		if vc.readRemainingPadding > 0 {
+			n, err := io.CopyN(io.Discard, vc.ExtendedReader, int64(vc.readRemainingPadding))
+			vc.readRemainingPadding -= int(n)
 			if err != nil {
 				return err
 			}
-			if vc.readFilterUUID {
-				vc.readFilterUUID = false
-				if !bytes.Equal(vc.userUUID.Bytes(), header[:uuid.Size]) {
-					err = fmt.Errorf("XTLS Vision server responded unknown UUID: %s", uuid.FromBytesOrNil(header[:uuid.Size]))
-					log.Errorln(err.Error())
+		}
+		if vc.readProcess {
+			switch vc.readLastCommand {
+			case commandPaddingContinue:
+				//if vc.isTLS || vc.packetsToFilter > 0 {
+				need := PaddingHeaderLen
+				if !vc.readFilterUUID {
+					need = PaddingHeaderLen - uuid.Size
+				}
+				var header []byte
+				if buffer.FreeLen() < need {
+					header = make([]byte, need)
+				} else {
+					header = buffer.FreeBytes()[:need]
+				}
+				_, err := io.ReadFull(vc.ExtendedReader, header)
+				if err != nil {
 					return err
 				}
-				header = header[uuid.Size:]
-			}
-			vc.readRemainingPadding = int(binary.BigEndian.Uint16(header[3:]))
-			vc.readRemainingContent = int(binary.BigEndian.Uint16(header[1:]))
-			vc.readLastCommand = header[0]
-			log.Debugln("XTLS Vision read padding: command=%d, payloadLen=%d, paddingLen=%d",
-				vc.readLastCommand, vc.readRemainingContent, vc.readRemainingPadding)
-			return vc.ReadBuffer(buffer)
-			//}
-		case commandPaddingEnd:
-			vc.readProcess = false
-			return vc.ReadBuffer(buffer)
-		case commandPaddingDirect:
-			needReturn := false
-			if vc.input != nil {
-				_, err := buffer.ReadOnceFrom(vc.input)
-				if err != nil {
-					if !errors.Is(err, io.EOF) {
+				if vc.readFilterUUID {
+					vc.readFilterUUID = false
+					if !bytes.Equal(vc.userUUID.Bytes(), header[:uuid.Size]) {
+						err = fmt.Errorf("XTLS Vision server responded unknown UUID: %s", uuid.FromBytesOrNil(header[:uuid.Size]))
+						log.Errorln(err.Error())
 						return err
 					}
+					header = header[uuid.Size:]
 				}
-				if vc.input.Len() == 0 {
+				vc.readRemainingPadding = int(binary.BigEndian.Uint16(header[3:]))
+				vc.readRemainingContent = int(binary.BigEndian.Uint16(header[1:]))
+				vc.readLastCommand = header[0]
+				log.Debugln("XTLS Vision read padding: command=%d, payloadLen=%d, paddingLen=%d",
+					vc.readLastCommand, vc.readRemainingContent, vc.readRemainingPadding)
+				if vc.readLastCommand == commandPaddingContinue && vc.readRemainingContent == 0 {
+					zeroContentFrames++
+					if zeroContentFrames > maxZeroContentPaddingFrames {
+						return errors.New("XTLS Vision: too many consecutive empty padding frames")
+					}
+				} else {
+					zeroContentFrames = 0
+				}
+				continue
+				//}
+			case commandPaddingEnd:
+				vc.readProcess = false
+				continue
+			case commandPaddingDirect:
+				needReturn := false
+				if vc.input != nil {
+					_, err := buffer.ReadOnceFrom(vc.input)
+					if err != nil {
+						if !errors.Is(err, io.EOF) {
+							return err
+						}
+					}
+					if vc.input.Len() == 0 {
+						needReturn = true
+						*vc.input = bytes.Reader{} // full reset
+						vc.input = nil
+					} else { // buffer is full
+						return nil
+					}
+				}
+				if vc.rawInput != nil {
+					_, err := buffer.ReadOnceFrom(vc.rawInput)
+					if err != nil {
+						if !errors.Is(err, io.EOF) {
+							return err
+						}
+					}
 					needReturn = true
-					*vc.input = bytes.Reader{} // full reset
-					vc.input = nil
-				} else { // buffer is full
+					if vc.rawInput.Len() == 0 {
+						*vc.rawInput = bytes.Buffer{} // full reset
+						vc.rawInput = nil
+					}
+				}
+				if vc.input == nil && vc.rawInput == nil {
+					vc.readProcess = false
+					vc.ExtendedReader = N.NewExtendedReader(vc.netConn)
+					vc.readerDirect.Store(true)
+					log.Debugln("XTLS Vision direct read start")
+				}
+				if needReturn {
 					return nil
 				}
+			default:
+				err := fmt.Errorf("XTLS Vision read unknown command: %d", vc.readLastCommand)
+				log.Debugln(err.Error())
+				return err
 			}
-			if vc.rawInput != nil {
-				_, err := buffer.ReadOnceFrom(vc.rawInput)
-				if err != nil {
-					if !errors.Is(err, io.EOF) {
-						return err
-					}
-				}
-				needReturn = true
-				if vc.rawInput.Len() == 0 {
-					*vc.rawInput = bytes.Buffer{} // full reset
-					vc.rawInput = nil
-				}
-			}
-			if vc.input == nil && vc.rawInput == nil {
-				vc.readProcess = false
-				vc.ExtendedReader = N.NewExtendedReader(vc.netConn)
-				log.Debugln("XTLS Vision direct read start")
-			}
-			if needReturn {
-				return nil
-			}
-		default:
-			err := fmt.Errorf("XTLS Vision read unknown command: %d", vc.readLastCommand)
-			log.Debugln(err.Error())
-			return err
 		}
+		return vc.ExtendedReader.ReadBuffer(buffer)
 	}
-	return vc.ExtendedReader.ReadBuffer(buffer)
 }
 
 func (vc *Conn) Write(p []byte) (int, error) {
@@ -206,20 +231,26 @@ func (vc *Conn) WriteBuffer(buffer *buf.Buffer) (err error) {
 		for i, buffer := range buffers {
 			command := commandPaddingContinue
 			if applyPadding {
-				if vc.isTLS && buffer.Len() > 6 && bytes.Equal(tlsApplicationDataStart, buffer.To(3)) {
+				vc.filterMu.Lock()
+				isTLS := vc.isTLS
+				isTLS12orAbove := vc.isTLS12orAbove
+				enableXTLS := vc.enableXTLS
+				packetsToFilter := vc.packetsToFilter
+				vc.filterMu.Unlock()
+
+				if isTLS && buffer.Len() > 6 && bytes.Equal(tlsApplicationDataStart, buffer.To(3)) {
 					command = commandPaddingEnd
-					if vc.enableXTLS {
+					if enableXTLS {
 						command = commandPaddingDirect
-						vc.writeDirect = true
 					}
 					vc.writeFilterApplicationData = false
 					applyPadding = false
-				} else if !vc.isTLS12orAbove && vc.packetsToFilter <= 1 {
+				} else if !isTLS12orAbove && packetsToFilter <= 1 {
 					command = commandPaddingEnd
 					vc.writeFilterApplicationData = false
 					applyPadding = false
 				}
-				ApplyPadding(buffer, command, &vc.writeOnceUserUUID, vc.isTLS)
+				ApplyPadding(buffer, command, &vc.writeOnceUserUUID, isTLS)
 			}
 
 			err = vc.ExtendedWriter.WriteBuffer(buffer)
@@ -229,6 +260,8 @@ func (vc *Conn) WriteBuffer(buffer *buf.Buffer) (err error) {
 			}
 			if command == commandPaddingDirect {
 				vc.ExtendedWriter = N.NewExtendedWriter(vc.netConn)
+				vc.writeDirect = true
+				vc.writerDirect.Store(true)
 				log.Debugln("XTLS Vision direct write start")
 				//time.Sleep(5 * time.Millisecond)
 			}
@@ -273,8 +306,7 @@ func (vc *Conn) NeedAdditionalReadDeadline() bool {
 }
 
 func (vc *Conn) Upstream() any {
-	if vc.writeDirect ||
-		vc.readLastCommand == commandPaddingDirect {
+	if vc.writerDirect.Load() || vc.readerDirect.Load() {
 		return vc.netConn
 	}
 	return vc.Conn
@@ -285,11 +317,7 @@ func (vc *Conn) ReaderPossiblyReplaceable() bool {
 }
 
 func (vc *Conn) ReaderReplaceable() bool {
-	if !vc.readProcess &&
-		vc.readLastCommand == commandPaddingDirect {
-		return true
-	}
-	return false
+	return vc.readerDirect.Load()
 }
 
 func (vc *Conn) WriterPossiblyReplaceable() bool {
@@ -297,10 +325,7 @@ func (vc *Conn) WriterPossiblyReplaceable() bool {
 }
 
 func (vc *Conn) WriterReplaceable() bool {
-	if vc.writeDirect {
-		return true
-	}
-	return false
+	return vc.writerDirect.Load()
 }
 
 func (vc *Conn) Close() error {

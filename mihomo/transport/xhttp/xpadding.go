@@ -177,10 +177,15 @@ func ApplyPaddingToQuery(u *url.URL, key, value string) {
 	u.RawQuery = q.Encode()
 }
 
+const maxXPaddingBytes = 65535
+
 func (c *Config) GetNormalizedXPaddingBytes() (Range, error) {
 	r, err := ParseRange(c.XPaddingBytes, "100-1000")
 	if err != nil {
 		return Range{}, fmt.Errorf("invalid x-padding-bytes: %w", err)
+	}
+	if r.Max > maxXPaddingBytes {
+		return Range{}, fmt.Errorf("invalid x-padding-bytes: max %d exceeds limit %d", r.Max, maxXPaddingBytes)
 	}
 	return r, nil
 }

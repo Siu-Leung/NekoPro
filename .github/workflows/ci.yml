@@ -51,9 +51,9 @@ jobs:
       - name: Test libneko (-race)
         working-directory: libneko
         run: go test -race ./...
-      - name: Test mihomo CA, TLS, dialer, DNS, outbounds, XHTTP, MASQUE, and VLESS encryption (-race)
+      - name: Test mihomo CA, TLS, dialer, DNS, outbounds, XHTTP, MASQUE, and VLESS (-race)
         working-directory: mihomo
-        run: go test -race ./component/ca/... ./component/tls/... ./component/dialer/... ./dns/... ./adapter/outbound/... ./transport/xhttp/... ./transport/masque/... ./transport/vless/encryption/...
+        run: go test -race ./component/ca/... ./component/tls/... ./component/dialer/... ./dns/... ./adapter/outbound/... ./transport/xhttp/... ./transport/masque/... ./transport/vless/...
       - name: Test sing-box (-race on fork-critical packages + full sweep)
         working-directory: sing-box
         shell: bash
@@ -123,6 +123,12 @@ jobs:
         run: |
           bash ./init.sh
           bash ./build.sh
+      - name: Verify bundled WebUI archive checksums
+        run: |
+          printf '%s  %s\n' \
+            '50334de6f8b1ebc3251582fceda91b9b29a57567ab43eabe5a5c0f3fcfe4bd97' 'NekoBox/app/src/main/assets/metacubexd.zip' \
+            '8b0990b472b9d6db9fde6db08485201a7d7e004eacc10399886064f02f69980d' 'NekoBox/app/src/main/assets/yacd.zip' \
+            | sha256sum --check
       - name: Run unit tests, NewApi lint gate, and unsigned release compilation
         working-directory: NekoBox
         run: |
@@ -171,6 +177,12 @@ jobs:
         run: |
           bash ./init.sh
           bash ./build.sh
+      - name: Verify bundled WebUI archive checksums
+        run: |
+          printf '%s  %s\n' \
+            '50334de6f8b1ebc3251582fceda91b9b29a57567ab43eabe5a5c0f3fcfe4bd97' 'NekoBox/app/src/main/assets/metacubexd.zip' \
+            '8b0990b472b9d6db9fde6db08485201a7d7e004eacc10399886064f02f69980d' 'NekoBox/app/src/main/assets/yacd.zip' \
+            | sha256sum --check
       - name: Restore release keystore
         env:
           RELEASE_KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_B64 }}
@@ -188,6 +200,10 @@ jobs:
         run: |
           printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
           bash ./gradlew :app:testOssReleaseUnitTest :app:lintVitalOssRelease assembleOssRelease --no-daemon
+      - name: Wipe temporary release keystore
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/nekopro-release.keystore"
       - name: Verify APK signatures, DEX API 21-25 compatibility, 16 KB ELF alignment, and generate checksums
         working-directory: NekoBox/app/build/outputs/apk/oss/release
         shell: bash

@@ -86,6 +86,7 @@ type VlessOption struct {
 	NameCertVerify    string            `proxy:"name-cert-verify,omitempty"`
 	Fingerprint       string            `proxy:"fingerprint,omitempty"`
 	CustomCA          string            `proxy:"custom-ca,omitempty"`
+	CustomCAOnly      bool              `proxy:"-"`
 	Certificate       string            `proxy:"certificate,omitempty"`
 	PrivateKey        string            `proxy:"private-key,omitempty"`
 	ServerName        string            `proxy:"servername,omitempty"`
@@ -194,6 +195,7 @@ func (v *Vless) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.M
 					NameCertVerify:    v.option.NameCertVerify,
 					FingerPrint:       v.option.Fingerprint,
 					CustomCA:          v.option.CustomCA,
+					CustomCAOnly:      v.option.CustomCAOnly,
 					Certificate:       v.option.Certificate,
 					PrivateKey:        v.option.PrivateKey,
 					ClientFingerprint: v.option.ClientFingerprint,
@@ -216,6 +218,7 @@ func (v *Vless) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.M
 					Fingerprint:    v.option.Fingerprint,
 					NameCertVerify: v.option.NameCertVerify,
 					CustomCA:       v.option.CustomCA,
+					CustomCAOnly:   v.option.CustomCAOnly,
 					Certificate:    v.option.Certificate,
 					PrivateKey:     v.option.PrivateKey,
 				})
@@ -320,6 +323,7 @@ func (v *Vless) streamTLSConn(ctx context.Context, conn net.Conn, isH2 bool) (ne
 			NameCertVerify:    v.option.NameCertVerify,
 			FingerPrint:       v.option.Fingerprint,
 			CustomCA:          v.option.CustomCA,
+			CustomCAOnly:      v.option.CustomCAOnly,
 			Certificate:       v.option.Certificate,
 			PrivateKey:        v.option.PrivateKey,
 			ClientFingerprint: v.option.ClientFingerprint,
@@ -609,6 +613,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 				NameCertVerify:    option.NameCertVerify,
 				FingerPrint:       option.Fingerprint,
 				CustomCA:          option.CustomCA,
+				CustomCAOnly:      option.CustomCAOnly,
 				Certificate:       option.Certificate,
 				PrivateKey:        option.PrivateKey,
 				ClientFingerprint: option.ClientFingerprint,
@@ -707,6 +712,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 						NameCertVerify:    v.option.NameCertVerify,
 						FingerPrint:       v.option.Fingerprint,
 						CustomCA:          v.option.CustomCA,
+						CustomCAOnly:      v.option.CustomCAOnly,
 						Certificate:       v.option.Certificate,
 						PrivateKey:        v.option.PrivateKey,
 						ClientFingerprint: v.option.ClientFingerprint,
@@ -879,6 +885,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 								NameCertVerify:    downloadNameCertVerify,
 								FingerPrint:       downloadFingerprint,
 								CustomCA:          downloadCustomCA,
+								CustomCAOnly:      v.option.CustomCAOnly,
 								Certificate:       downloadCertificate,
 								PrivateKey:        downloadPrivateKey,
 								ClientFingerprint: downloadClientFingerprint,
@@ -911,6 +918,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 							NameCertVerify:    downloadNameCertVerify,
 							FingerPrint:       downloadFingerprint,
 							CustomCA:          downloadCustomCA,
+							CustomCAOnly:      v.option.CustomCAOnly,
 							Certificate:       downloadCertificate,
 							PrivateKey:        downloadPrivateKey,
 							ClientFingerprint: downloadClientFingerprint,

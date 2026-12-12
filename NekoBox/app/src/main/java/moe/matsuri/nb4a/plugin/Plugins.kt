@@ -25,7 +25,7 @@ object Plugins {
     const val METADATA_KEY_ID = "io.nekohasekai.sagernet.plugin.id"
     const val METADATA_KEY_EXECUTABLE_PATH = "io.nekohasekai.sagernet.plugin.executable_path"
 
-    private const val KEY_CERT_PIN_PREFIX = "pluginCertPin:"
+    internal const val KEY_CERT_PIN_PREFIX = "pluginCertPin:"
 
     fun isExe(pkg: PackageInfo): Boolean {
         if (pkg.providers?.isEmpty() == true) return false
@@ -177,8 +177,8 @@ object Plugins {
         PackageCache.awaitLoadSync()
         val pkgs = PackageCache.installedPluginPackages
             .map { it.value }
-            .filter { it.providers?.get(0)?.loadString(METADATA_KEY_ID) == pluginId }
-        return pkgs.mapNotNull { it.providers?.get(0) }
+            .filter { it.providers?.firstOrNull()?.loadString(METADATA_KEY_ID) == pluginId }
+        return pkgs.mapNotNull { it.providers?.firstOrNull() }
     }
 
     private fun buildUri(id: String, auth: String) = Uri.Builder()

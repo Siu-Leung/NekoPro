@@ -611,7 +611,7 @@ class V154ProtocolAndConfigRegressionTest {
     @Test
     fun protocolFmtRegressionsAndConfigBuilderMulticastOrder() {
         // JuicityFmt preserves '+' decoded as space in query parameter (normalized to URL-safe '-') and parses insecure=true
-        val base64PinWithPlus = "ab+cd/ef0123456789+/0123456789+/0123456789+="
+        val base64PinWithPlus = "ab+cd/ef0123456789+/0123456789+/01234567890="
         val juicity = parseJuicity(
             "juicity://00000000-0000-4000-8000-000000000001:pw@j.example:443?pinned_certchain_sha256=$base64PinWithPlus&insecure=true"
         )

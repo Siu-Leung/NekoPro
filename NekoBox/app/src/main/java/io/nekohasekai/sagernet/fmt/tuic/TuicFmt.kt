@@ -47,8 +47,10 @@ fun parseTuic(url: String): TuicBean {
         link.queryParameter("alpn")?.let {
             alpn = it
         }
+        val hasUnsupportedCertPin = !link.queryParameter("pinSHA256").isNullOrBlank() ||
+            !link.queryParameter("pcs").isNullOrBlank()
         (link.queryParameter("allow_insecure") ?: link.queryParameter("insecure"))?.let {
-            if (it == "1" || it.equals("true", ignoreCase = true)) allowInsecure = true
+            if (!hasUnsupportedCertPin && (it == "1" || it.equals("true", ignoreCase = true))) allowInsecure = true
         }
         link.queryParameter("disable_sni")?.let {
             if (it == "1" || it.equals("true", ignoreCase = true)) disableSNI = true

@@ -1,21 +1,23 @@
 #!/bin/bash
+set -euo pipefail
 
 EXEC=""
 TARGET="buildScript"
-declare -A PARAMS
-declare -i INDEX=0
+declare -a PARAMS=()
 
-for e in $@; do
+for e in "$@"; do
   TARGET="$TARGET/$e"
-  PARAMS[$INDEX]=$e
-  INDEX=$INDEX+1
-  shift
+  PARAMS+=("$e")
   if [ -x "${TARGET}.sh" ]; then
     EXEC="${TARGET}.sh"
     PARAMS=()
-    INDEX=0
   fi
 done
 
+if [ -z "$EXEC" ]; then
+  echo "No executable script found for target: $TARGET" >&2
+  exit 1
+fi
+
 echo ">> $EXEC"
-exec "$EXEC" $PARAMS
+exec "$EXEC" ${PARAMS[@]+"${PARAMS[@]}"}

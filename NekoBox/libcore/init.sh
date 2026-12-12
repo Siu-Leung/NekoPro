@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-chmod -R 777 .build 2>/dev/null || true
+chmod -R u+w .build 2>/dev/null || true
 rm -rf .build 2>/dev/null || true
 
 if [ -z "${GOPATH:-}" ]; then
@@ -11,7 +11,8 @@ fi
 # Immutable gomobile input; never execute a moving branch.
 GOMOBILE_REPOSITORY="https://github.com/MatsuriDayo/gomobile.git"
 GOMOBILE_COMMIT="17d6af34f6bd6d7e1e428e0c652c8b54a46bda4f"
-if [ ! -f "$GOPATH/bin/gomobile-matsuri" ] || [ ! -f "$GOPATH/bin/gobind-matsuri" ]; then
+GOMOBILE_STAMP="$GOPATH/bin/gomobile-matsuri.commit"
+if [ ! -f "$GOPATH/bin/gomobile-matsuri" ] || [ ! -f "$GOPATH/bin/gobind-matsuri" ] || [ ! -f "$GOMOBILE_STAMP" ] || [ "$(cat "$GOMOBILE_STAMP")" != "$GOMOBILE_COMMIT" ]; then
     rm -rf gomobile
     git clone --no-checkout "$GOMOBILE_REPOSITORY" gomobile
     pushd gomobile >/dev/null
@@ -28,6 +29,7 @@ if [ ! -f "$GOPATH/bin/gomobile-matsuri" ] || [ ! -f "$GOPATH/bin/gobind-matsuri
     rm -rf gomobile
     mv "$GOPATH/bin/gomobile" "$GOPATH/bin/gomobile-matsuri"
     mv "$GOPATH/bin/gobind" "$GOPATH/bin/gobind-matsuri"
+    printf '%s\n' "$GOMOBILE_COMMIT" > "$GOMOBILE_STAMP"
 fi
 
 export PATH="$GOPATH/bin:$PATH"

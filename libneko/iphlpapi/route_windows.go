@@ -56,6 +56,9 @@ func GetRoutes() ([]RouteRow, error) {
 
 	var r1 uintptr
 	for i := 0; i < 5; i++ {
+		if buf_len < 4 {
+			buf_len = 4
+		}
 		buf = make([]byte, buf_len)
 		r1, _, _ = proc_GetIpForwardTable.Call(uintptr(unsafe.Pointer(&buf[0])),
 			uintptr(unsafe.Pointer(&buf_len)), 0)
@@ -68,19 +71,21 @@ func GetRoutes() ([]RouteRow, error) {
 	if r1 != 0 {
 		return nil, fmt.Errorf("Failed to get the routing table, return value：%v", r1)
 	}
+	if len(buf) < 4 {
+		return nil, fmt.Errorf("System error: GetIpForwardTable returned truncated buffer (%d bytes)", len(buf))
+	}
 
 	num := *(*uint32)(unsafe.Pointer(&buf[0]))
-	routes := make([]RouteRow, num)
-	sr := uintptr(unsafe.Pointer(&buf[0])) + unsafe.Sizeof(num)
 	rowSize := unsafe.Sizeof(RouteRow{})
-
-	// 安全检查
-	if len(buf) < int((unsafe.Sizeof(num) + rowSize*uintptr(num))) {
+	maxRows := uint64(len(buf)-4) / uint64(rowSize)
+	if uint64(num) > maxRows {
 		return nil, fmt.Errorf("System error: GetIpForwardTable returns the number is too long, beyond the buffer。")
 	}
 
-	for i := uint32(0); i < num; i++ {
-		routes[i] = *((*RouteRow)(unsafe.Pointer(sr + (rowSize * uintptr(i)))))
+	routes := make([]RouteRow, num)
+	if num > 0 {
+		rows := unsafe.Slice((*RouteRow)(unsafe.Add(unsafe.Pointer(&buf[0]), unsafe.Sizeof(num))), num)
+		copy(routes, rows)
 	}
 
 	return routes, nil

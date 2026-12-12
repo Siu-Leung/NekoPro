@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -44,7 +45,21 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 	} else {
 		requestURL.Scheme = "wss"
 	}
-	requestURL.Host = serverAddr.String()
+	formatHostPort := func(host string, port uint16, isTLS bool) string {
+		cleanHost := strings.Trim(host, "[]")
+		if (isTLS && port == 443) || (!isTLS && port == 80) || port == 0 {
+			if strings.Contains(cleanHost, ":") {
+				return "[" + cleanHost + "]"
+			}
+			return cleanHost
+		}
+		return net.JoinHostPort(cleanHost, strconv.Itoa(int(port)))
+	}
+	if tlsConfig != nil && tlsConfig.ServerName() != "" {
+		requestURL.Host = formatHostPort(tlsConfig.ServerName(), serverAddr.Port, true)
+	} else {
+		requestURL.Host = formatHostPort(serverAddr.AddrString(), serverAddr.Port, tlsConfig != nil)
+	}
 	pathPart, rawQuery, _ := strings.Cut(options.Path, "?")
 	err := sHTTP.URLSetPath(&requestURL, pathPart)
 	if err != nil {
@@ -63,7 +78,8 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 		requestURL.Host = host
 	}
 	if headers.Get("User-Agent") == "" {
-		headers.Set("User-Agent", "Go-http-client/1.1")
+		// Avoid Go-http-client/1.1 which many CDN WAFs (e.g. Alibaba Cloud CDN) block with HTTP 403.
+		headers.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 	}
 	return &Client{
 		dialer,

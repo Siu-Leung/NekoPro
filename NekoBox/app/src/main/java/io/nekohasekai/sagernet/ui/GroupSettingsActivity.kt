@@ -542,6 +542,19 @@ class GroupSettingsActivity(
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        supportFragmentManager.registerFragmentLifecycleCallbacks(
+            object : androidx.fragment.app.FragmentManager.FragmentLifecycleCallbacks() {
+                override fun onFragmentStarted(
+                    fm: androidx.fragment.app.FragmentManager,
+                    f: androidx.fragment.app.Fragment,
+                ) {
+                    if (f is androidx.fragment.app.DialogFragment) {
+                        f.dialog?.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    }
+                }
+            },
+            true,
+        )
         setSupportActionBar(findViewById(R.id.toolbar))
         supportActionBar?.apply {
             setTitle(R.string.group_settings)

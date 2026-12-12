@@ -156,7 +156,9 @@ class ServiceNotification(
 
     private suspend fun useBuilder(f: (NotificationCompat.Builder) -> Unit) {
         buildLock.withLock {
-            f(builder)
+            synchronized(stateLock) {
+                f(builder)
+            }
         }
     }
 

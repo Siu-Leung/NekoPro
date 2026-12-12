@@ -23,9 +23,22 @@ private fun HttpUrl.rawQueryParameterPreservingPlus(name: String): String? {
     return null
 }
 
+private val VALID_NAIVE_PROTOS = setOf("https", "quic")
+
+private fun validateNaiveResolverHost(host: String): String {
+    val trimmed = host.trim()
+    require(trimmed.isNotEmpty() && trimmed.none { it.isWhitespace() || it == ',' || it.code < 0x20 || it.code == 0x7f }) {
+        "Invalid NaiveProxy host for host-resolver-rules"
+    }
+    return trimmed
+}
+
 fun parseNaive(link: String): NaiveBean {
     val trimmed = link.trim()
     val proto = trimmed.substringAfter("+").substringBefore("://").lowercase()
+    require(proto in VALID_NAIVE_PROTOS) {
+        "Unsupported NaiveProxy protocol: $proto (expected https or quic)"
+    }
     val url = ("https://" + trimmed.substringAfter("://")).toHttpUrlOrNull()
         ?: error("Invalid naive link: ${link.redactLink()}")
     return NaiveBean().also {
@@ -71,28 +84,31 @@ fun NaiveBean.toUri(proxyOnly: Boolean = false, hostOverride: String? = null): S
             builder.addQueryParameter("insecure-concurrency", "$insecureConcurrency")
         }
     }
-    return builder.toLink(if (proxyOnly) proto!! else "naive+$proto", false)
+    val safeProto = proto?.lowercase()?.takeIf { it in VALID_NAIVE_PROTOS } ?: "https"
+    return builder.toLink(if (proxyOnly) safeProto else "naive+$safeProto", false)
 }
 
 fun NaiveBean.buildNaiveConfig(port: Int): String {
     return JSONObject().apply {
         // process ipv6 using local variables without mutating the bean
-        val resolvedFinalAddress = finalAddress!!.wrapIPV6Host()
+        val resolvedFinalAddress = validateNaiveResolverHost(finalAddress!!.wrapIPV6Host())
         val rawServerAddress = serverAddress!!
         var proxyHost = resolvedFinalAddress
 
         // process sni
         if (sni!!.isNotBlank()) {
-            put("host-resolver-rules", "MAP $sni $resolvedFinalAddress")
-            proxyHost = sni!!
+            val safeSni = validateNaiveResolverHost(sni!!)
+            put("host-resolver-rules", "MAP $safeSni $resolvedFinalAddress")
+            proxyHost = safeSni
         } else {
             if (rawServerAddress.isIpAddress()) {
                 // for naive, using IP as SNI name hardly happens
                 // and host-resolver-rules cannot resolve the SNI problem
                 // so do nothing
             } else {
-                put("host-resolver-rules", "MAP $rawServerAddress $resolvedFinalAddress")
-                proxyHost = rawServerAddress
+                val safeServer = validateNaiveResolverHost(rawServerAddress)
+                put("host-resolver-rules", "MAP $safeServer $resolvedFinalAddress")
+                proxyHost = safeServer
             }
         }
 

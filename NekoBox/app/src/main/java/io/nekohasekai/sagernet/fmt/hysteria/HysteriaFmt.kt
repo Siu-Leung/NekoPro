@@ -101,8 +101,13 @@ fun parseHysteria2(url: String): HysteriaBean {
         link.queryParameter("insecure")?.also {
             allowInsecure = !hasUnsupportedPin && (it == "1" || it.equals("true", ignoreCase = true))
         }
-        link.queryParameter("obfs-password")?.also {
-            obfuscation = it
+        val obfsType = link.queryParameter("obfs")?.trim()?.lowercase()
+        val obfsPass = link.queryParameter("obfs-password")
+        if (!obfsType.isNullOrEmpty() && obfsType != "none" && obfsType != "salamander") {
+            error("Unsupported Hysteria2 obfs type: $obfsType")
+        }
+        if (obfsType == "salamander" && !obfsPass.isNullOrEmpty()) {
+            obfuscation = obfsPass
         }
         serverPort = getFirstPort(serverPorts!!)
     }

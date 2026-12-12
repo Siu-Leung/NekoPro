@@ -11,7 +11,7 @@ class TrojanBean : StandardV2RayBean() {
 
     override fun initializeDefaultValues() {
         super.initializeDefaultValues()
-        if (security.isNullOrEmpty()) security = "tls"
+        if (security.isNullOrEmpty() || security == "none") security = "tls"
         if (password == null) password = ""
     }
 

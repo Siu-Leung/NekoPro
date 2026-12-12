@@ -12,10 +12,11 @@ import android.os.Looper
 import io.nekohasekai.sagernet.SagerNet
 import io.nekohasekai.sagernet.ktx.Logs
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.GlobalScope
-import kotlinx.coroutines.channels.actor
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
 import java.net.UnknownHostException
 
 object DefaultNetworkListener {
@@ -34,52 +35,75 @@ object DefaultNetworkListener {
         class Lost(val network: Network) : NetworkMessage()
     }
 
-    private val networkActor = GlobalScope.actor<NetworkMessage>(Dispatchers.Unconfined) {
-        val listeners = mutableMapOf<Any, (Network?) -> Unit>()
-        var network: Network? = null
-        val pendingRequests = arrayListOf<NetworkMessage.Get>()
-        for (message in channel) when (message) {
-            is NetworkMessage.Start -> {
-                if (listeners.isEmpty()) register()
-                listeners[message.key] = message.listener
-                if (network != null) message.listener(network)
-            }
-            is NetworkMessage.Get -> {
-                check(listeners.isNotEmpty()) { "Getting network without any listeners is not supported" }
-                if (network == null) pendingRequests += message else message.response.complete(
-                    network
-                )
-            }
-            is NetworkMessage.Stop -> {
-                if (listeners.isNotEmpty() && // was not empty
-                    listeners.remove(message.key) != null && listeners.isEmpty()
-                ) {
-                    network = null
-                    unregister()
-                }
-                message.ack.complete(Unit)
-            }
+    private val channel = Channel<NetworkMessage>(Channel.UNLIMITED)
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val actorScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
 
-            is NetworkMessage.Put -> {
-                network = message.network
-                pendingRequests.forEach { it.response.complete(message.network) }
-                pendingRequests.clear()
-                listeners.values.forEach { it(network) }
-            }
-            is NetworkMessage.Update -> if (network == message.network) listeners.values.forEach {
-                it(
-                    network
-                )
-            }
-            is NetworkMessage.Lost -> if (network == message.network) {
-                network = null
-                listeners.values.forEach { it(null) }
+    init {
+        actorScope.launch {
+            val listeners = mutableMapOf<Any, (Network?) -> Unit>()
+            var network: Network? = null
+            val pendingRequests = arrayListOf<NetworkMessage.Get>()
+            for (message in channel) {
+                try {
+                    when (message) {
+                        is NetworkMessage.Start -> {
+                            if (listeners.isEmpty()) register()
+                            listeners[message.key] = message.listener
+                            if (network != null) message.listener(network)
+                        }
+                        is NetworkMessage.Get -> {
+                            if (listeners.isEmpty()) {
+                                message.response.completeExceptionally(
+                                    IllegalStateException("Getting network without any listeners is not supported")
+                                )
+                            } else if (network == null) {
+                                pendingRequests += message
+                            } else {
+                                message.response.complete(network)
+                            }
+                        }
+                        is NetworkMessage.Stop -> {
+                            if (listeners.isNotEmpty() && // was not empty
+                                listeners.remove(message.key) != null && listeners.isEmpty()
+                            ) {
+                                network = null
+                                unregister()
+                                val err = UnknownHostException("DefaultNetworkListener stopped")
+                                pendingRequests.forEach { it.response.completeExceptionally(err) }
+                                pendingRequests.clear()
+                            }
+                            message.ack.complete(Unit)
+                        }
+
+                        is NetworkMessage.Put -> {
+                            network = message.network
+                            pendingRequests.forEach { it.response.complete(message.network) }
+                            pendingRequests.clear()
+                            listeners.values.forEach { listener ->
+                                runCatching { listener(network) }.onFailure { Logs.w(it) }
+                            }
+                        }
+                        is NetworkMessage.Update -> if (network == message.network) listeners.values.forEach { listener ->
+                            runCatching { listener(network) }.onFailure { Logs.w(it) }
+                        }
+                        is NetworkMessage.Lost -> if (network == message.network) {
+                            network = null
+                            listeners.values.forEach { listener ->
+                                runCatching { listener(null) }.onFailure { Logs.w(it) }
+                            }
+                        }
+                    }
+                } catch (e: Throwable) {
+                    Logs.w("DefaultNetworkListener message handling failed", e)
+                }
             }
         }
     }
 
-    suspend fun start(key: Any, listener: (Network?) -> Unit) =
-        networkActor.send(NetworkMessage.Start(key, listener))
+    suspend fun start(key: Any, listener: (Network?) -> Unit) {
+        channel.send(NetworkMessage.Start(key, listener))
+    }
 
     @Suppress("DEPRECATION")
     suspend fun get() = if (fallback) {
@@ -95,34 +119,37 @@ object DefaultNetworkListener {
         }
         net ?: throw UnknownHostException() // failed to listen, return current if available
     } else NetworkMessage.Get().run {
-        networkActor.send(this)
+        channel.send(this)
         response.await()
     }
 
     suspend fun stop(key: Any) = NetworkMessage.Stop(key).run {
-        networkActor.send(this)
+        channel.send(this)
         ack.await()
     }
 
-    // NB: this runs in ConnectivityThread, and this behavior cannot be changed until API 26
+    // NB: this runs in ConnectivityThread on API < 26 and mainHandler on API 26+; never block here.
     private object Callback : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) =
-            runBlocking { networkActor.send(NetworkMessage.Put(network)) }
+        override fun onAvailable(network: Network) {
+            channel.trySend(NetworkMessage.Put(network))
+        }
 
         override fun onCapabilitiesChanged(
             network: Network, networkCapabilities: NetworkCapabilities
         ) { // it's a good idea to refresh capabilities
-            runBlocking { networkActor.send(NetworkMessage.Update(network)) }
+            channel.trySend(NetworkMessage.Update(network))
         }
 
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-            runBlocking { networkActor.send(NetworkMessage.Update(network)) }
+            channel.trySend(NetworkMessage.Update(network))
         }
 
-        override fun onLost(network: Network) =
-            runBlocking { networkActor.send(NetworkMessage.Lost(network)) }
+        override fun onLost(network: Network) {
+            channel.trySend(NetworkMessage.Lost(network))
+        }
     }
 
+    @Volatile
     private var fallback = false
     private val request = NetworkRequest.Builder().apply {
         addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)

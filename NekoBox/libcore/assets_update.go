@@ -128,8 +128,11 @@ func fetchOptionalGeoSHA256(client HTTPClient, assetURL string) ([]byte, bool, e
 	}
 	resp, err := req.Execute()
 	if err != nil {
-		// Checksum sidecar not hosted or unreachable on custom mirror; fall back to structural DB verification.
-		return nil, false, nil
+		if strings.Contains(err.Error(), "HTTP 404") {
+			// Checksum sidecar explicitly absent on mirror; fall back to structural DB verification.
+			return nil, false, nil
+		}
+		return nil, true, fmt.Errorf("fetch sha256sum: %w", err)
 	}
 	raw, err := resp.GetContentWithLimit(maxGeoSHA256Bytes)
 	if err != nil {

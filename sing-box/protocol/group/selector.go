@@ -159,8 +159,8 @@ func (s *Selector) SelectOutbound(tag string) bool {
 	if s.history != nil {
 		s.history.NotifyUpdated()
 	}
-	if nekoutils.Selector_OnProxySelected != nil {
-		nekoutils.Selector_OnProxySelected(s.Tag(), tag)
+	if onSelected := nekoutils.Selector_OnProxySelected; onSelected != nil {
+		onSelected(s.Tag(), tag)
 	}
 	return true
 }

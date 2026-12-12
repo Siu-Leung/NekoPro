@@ -31,6 +31,7 @@ type defaultFactory struct {
 	observer          *observable.Observer[Entry]
 	startAccess       sync.Mutex
 	started           atomic.Bool
+	closeOnce         sync.Once
 	pendingEntries    []pendingEntry
 }
 
@@ -101,18 +102,27 @@ func (f *defaultFactory) Start() error {
 }
 
 func (f *defaultFactory) Close() error {
-	f.startAccess.Lock()
-	f.pendingEntries = nil
-	f.startAccess.Unlock()
-	return common.Close(
-		common.PtrOrNil(f.file),
-		f.subscriber,
-	)
+	var closeErr error
+	f.closeOnce.Do(func() {
+		f.startAccess.Lock()
+		f.pendingEntries = nil
+		f.startAccess.Unlock()
+		closeErr = common.Close(
+			common.PtrOrNil(f.file),
+			f.subscriber,
+		)
+	})
+	return closeErr
 }
 
 func (f *defaultFactory) AttachPlatformWriter(writer PlatformWriter) {
-	writers := append(f.loadPlatformWriters(), writer)
-	f.platformWriters.Store(&writers)
+	f.startAccess.Lock()
+	defer f.startAccess.Unlock()
+	existing := f.loadPlatformWriters()
+	next := make([]PlatformWriter, len(existing)+1)
+	copy(next, existing)
+	next[len(existing)] = writer
+	f.platformWriters.Store(&next)
 }
 
 func (f *defaultFactory) loadPlatformWriters() []PlatformWriter {

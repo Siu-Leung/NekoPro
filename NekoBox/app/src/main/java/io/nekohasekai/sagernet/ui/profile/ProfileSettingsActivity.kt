@@ -133,6 +133,19 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        supportFragmentManager.registerFragmentLifecycleCallbacks(
+            object : androidx.fragment.app.FragmentManager.FragmentLifecycleCallbacks() {
+                override fun onFragmentStarted(
+                    fm: androidx.fragment.app.FragmentManager,
+                    f: androidx.fragment.app.Fragment,
+                ) {
+                    if (f is androidx.fragment.app.DialogFragment) {
+                        f.dialog?.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    }
+                }
+            },
+            true,
+        )
         setSupportActionBar(findViewById(R.id.toolbar))
         supportActionBar?.apply {
             setTitle(R.string.profile_config)
@@ -260,7 +273,12 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
                 }
                 ProfileManager.createProfile(editingGroup, bean)
             } else {
-                val entity = proxyEntity
+                // Always re-fetch the latest row from Room before saving so concurrent updates
+                // (latency, traffic stats, IP info, group/order changes) are never overwritten
+                // with a stale cached entity.
+                val entity = SagerDatabase.proxyDao.getById(editingId)
+                cachedProxyEntity = entity
+                cachedProxyEntityId = editingId
                 if (entity == null) {
                     finished = true
                     onMainDispatcher {
@@ -491,10 +509,12 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
                                     groupUpdate.text = getString(R.string.move)
                                     groupUpdate.setOnClickListener {
                                         runOnDefaultDispatcher {
-                                            val oldGroupId = ent.groupId
+                                            val latest = SagerDatabase.proxyDao.getById(ent.id)
+                                                ?: return@runOnDefaultDispatcher
+                                            val oldGroupId = latest.groupId
                                             val newGroupId = group.id
-                                            ent.groupId = newGroupId
-                                            ProfileManager.updateProfile(ent)
+                                            latest.groupId = newGroupId
+                                            ProfileManager.updateProfile(latest)
                                             GroupManager.postUpdate(oldGroupId) // reload
                                             GroupManager.postUpdate(newGroupId)
                                             DataStore.editingGroup = newGroupId // post switch animation

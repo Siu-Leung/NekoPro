@@ -14,6 +14,7 @@ import (
 	"sync"
 
 	"github.com/metacubex/mihomo/adapter/outbound"
+	tlsC "github.com/metacubex/mihomo/component/tls"
 	C "github.com/metacubex/mihomo/constant"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -45,22 +46,40 @@ type Outbound struct {
 	closeOnce sync.Once
 }
 
-func parseFingerprint(fp, clientFP string) (certFingerprint string, browserFingerprint string) {
+func isRecognizedBrowserFingerprint(fp string) bool {
+	if strings.EqualFold(fp, "none") {
+		return true
+	}
+	_, ok := tlsC.GetFingerprint(fp)
+	return ok
+}
+
+func parseFingerprintStrict(fp, clientFP string) (certFingerprint string, browserFingerprint string, err error) {
 	browserFingerprint = strings.TrimSpace(clientFP)
+	if browserFingerprint != "" && !isRecognizedBrowserFingerprint(browserFingerprint) {
+		return "", "", fmt.Errorf("vless_xhttp: unrecognized client_fingerprint %q", browserFingerprint)
+	}
 	fp = strings.TrimSpace(fp)
 	if fp == "" {
-		return
+		return "", browserFingerprint, nil
 	}
 	clean := strings.ReplaceAll(fp, ":", "")
 	if len(clean) == 64 {
-		if _, err := hex.DecodeString(clean); err == nil {
-			certFingerprint = fp
-			return
+		if _, decErr := hex.DecodeString(clean); decErr == nil {
+			return fp, browserFingerprint, nil
 		}
 	}
-	if browserFingerprint == "" {
-		browserFingerprint = fp
+	if browserFingerprint != "" {
+		return "", "", fmt.Errorf("vless_xhttp: invalid TLS certificate SHA-256 fingerprint %q (expected 64 hex chars)", fp)
 	}
+	if !isRecognizedBrowserFingerprint(fp) {
+		return "", "", fmt.Errorf("vless_xhttp: unrecognized fingerprint %q (expected 64-hex SHA-256 cert pin or valid uTLS fingerprint)", fp)
+	}
+	return "", fp, nil
+}
+
+func parseFingerprint(fp, clientFP string) (certFingerprint string, browserFingerprint string) {
+	certFingerprint, browserFingerprint, _ = parseFingerprintStrict(fp, clientFP)
 	return
 }
 
@@ -166,7 +185,13 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if clientFP == "" {
 		clientFP = options.ClientFingerprintAlt
 	}
-	certFP, browserFP := parseFingerprint(options.Fingerprint, clientFP)
+	certFP, browserFP, err := parseFingerprintStrict(options.Fingerprint, clientFP)
+	if err != nil {
+		return nil, err
+	}
+	if strings.EqualFold(browserFP, "none") {
+		browserFP = ""
+	}
 	if options.RealityPublicKey != "" && browserFP == "" {
 		browserFP = "chrome"
 	}
@@ -180,6 +205,14 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if customCA != "" {
 		if !x509.NewCertPool().AppendCertsFromPEM([]byte(customCA)) {
 			return nil, errors.New("vless_xhttp: failed to parse custom CA certificate PEM")
+		}
+	}
+	if strings.TrimSpace(options.RealityPublicKey) != "" {
+		if certFP != "" {
+			return nil, errors.New("vless_xhttp: TLS certificate fingerprint cannot be combined with REALITY")
+		}
+		if customCA != "" {
+			return nil, errors.New("vless_xhttp: custom CA certificate cannot be combined with REALITY")
 		}
 	}
 
@@ -204,6 +237,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		ServerName:        options.ServerName,
 		Fingerprint:       certFP,
 		CustomCA:          customCA,
+		CustomCAOnly:      customCA != "",
 		ClientFingerprint: browserFP,
 		SkipCertVerify:    options.SkipCertVerify,
 	}

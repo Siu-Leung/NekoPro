@@ -154,11 +154,12 @@ func (s *Server) downloadExternalUI() error {
 		return E.New("external UI archive exceeds compressed size limit")
 	}
 
-	parentDir := filepath.Dir(targetDir)
+	resolvedTargetDir := filemanager.BasePath(baseCtx, targetDir)
+	parentDir := filepath.Dir(resolvedTargetDir)
 	if err := filemanager.MkdirAll(baseCtx, parentDir, 0o755); err != nil {
 		return err
 	}
-	stageDir, err := os.MkdirTemp(parentDir, "."+filepath.Base(targetDir)+".stage-*")
+	stageDir, err := os.MkdirTemp(parentDir, "."+filepath.Base(resolvedTargetDir)+".stage-*")
 	if err != nil {
 		return err
 	}
@@ -176,7 +177,7 @@ func (s *Server) downloadExternalUI() error {
 	if len(entries) == 0 {
 		return E.New("external UI archive contained no files")
 	}
-	return swapExternalUIDirectory(baseCtx, stageDir, targetDir)
+	return swapExternalUIDirectory(baseCtx, stageDir, resolvedTargetDir)
 }
 
 func swapExternalUIDirectory(ctx context.Context, stageDir string, targetDir string) error {
@@ -204,6 +205,10 @@ const (
 )
 
 func (s *Server) downloadZIP(body io.Reader, output string) error {
+	baseCtx := s.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
 	targetRoot := output
 	if strings.TrimSpace(targetRoot) == "" {
 		targetRoot = s.externalUI
@@ -214,11 +219,11 @@ func (s *Server) downloadZIP(body io.Reader, output string) error {
 	}
 	baseDirPrefix := baseDir + string(os.PathSeparator)
 
-	tempFile, err := filemanager.CreateTemp(s.ctx, "external-ui.zip")
+	tempFile, err := filemanager.CreateTemp(baseCtx, "external-ui.zip")
 	if err != nil {
 		return err
 	}
-	defer filemanager.Remove(s.ctx, tempFile.Name())
+	defer filemanager.Remove(baseCtx, tempFile.Name())
 	copiedCompressed, err := io.Copy(tempFile, io.LimitReader(body, maxExternalUICompressedBytes+1))
 	closeErr := tempFile.Close()
 	if err != nil {
@@ -290,11 +295,11 @@ func (s *Server) downloadZIP(body io.Reader, output string) error {
 		if !strings.HasPrefix(saveDirectory+string(os.PathSeparator), baseDirPrefix) {
 			return E.New("illegal directory path in external UI archive: ", file.Name)
 		}
-		err = filemanager.MkdirAll(s.ctx, saveDirectory, 0o755)
+		err = filemanager.MkdirAll(baseCtx, saveDirectory, 0o755)
 		if err != nil {
 			return err
 		}
-		written, err := downloadZIPEntryBounded(s.ctx, file, targetPath, entryLimit)
+		written, err := downloadZIPEntryBounded(baseCtx, file, targetPath, entryLimit)
 		if err != nil {
 			return err
 		}

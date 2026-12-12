@@ -431,6 +431,9 @@ func (s *SpeedTestSession) signalDone() {
 
 // GetResult returns a copy so callers cannot mutate live session state.
 func (s *SpeedTestSession) GetResult() *SpeedTestResult {
+	if s == nil {
+		return &SpeedTestResult{}
+	}
 	s.access.RLock()
 	defer s.access.RUnlock()
 	result := s.result

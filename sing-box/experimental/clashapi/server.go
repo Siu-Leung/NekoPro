@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -63,6 +64,7 @@ type Server struct {
 	externalUIDownloadURL    string
 	externalUIDownloadDetour string
 	externalUIMu             sync.Mutex
+	controllerPort           atomic.Pointer[string]
 }
 
 func NewServer(ctx context.Context, logFactory log.ObservableFactory, options option.ClashAPIOptions) (adapter.LifecycleService, error) {
@@ -99,6 +101,8 @@ func NewServer(ctx context.Context, logFactory log.ObservableFactory, options op
 		externalUIDownloadURL:    options.ExternalUIDownloadURL,
 		externalUIDownloadDetour: options.ExternalUIDownloadDetour,
 	}
+	initialPort := extractControllerPort(options.ExternalController)
+	s.controllerPort.Store(&initialPort)
 	//goland:noinspection GoDeprecation
 	//nolint:staticcheck
 	if options.StoreMode || options.StoreSelected || options.StoreFakeIP || options.CacheFile != "" || options.CacheID != "" {
@@ -117,7 +121,12 @@ func NewServer(ctx context.Context, logFactory log.ObservableFactory, options op
 	})
 	chiRouter.Use(cors.Handler)
 	chiRouter.Group(func(r chi.Router) {
-		r.Use(authenticationWithPort(options.Secret, extractControllerPort(options.ExternalController)))
+		r.Use(authenticationWithPortProvider(options.Secret, func() string {
+			if p := s.controllerPort.Load(); p != nil && *p != "" {
+				return *p
+			}
+			return defaultClashControllerPort
+		}))
 		r.Get("/", hello(options.ExternalUI != ""))
 		r.Get("/logs", getLogs(s.ctx, logFactory))
 		r.Get("/traffic", traffic(s.ctx, trafficManager))
@@ -170,6 +179,9 @@ func (s *Server) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 		if err != nil {
 			return E.Cause(err, "external controller listen error")
+		}
+		if _, boundPort, splitErr := net.SplitHostPort(listener.Addr().String()); splitErr == nil && boundPort != "" && boundPort != "0" {
+			s.controllerPort.Store(&boundPort)
 		}
 		scope.Add(s.httpServer.Close)
 		s.logger.Info("restful api listening at ", listener.Addr())
@@ -224,32 +236,38 @@ func isAllowedLoopbackOrigin(rawURL string, expectedPort string, allowPath bool)
 		return false
 	}
 	host := parsed.Hostname()
-	if host != "127.0.0.1" && !strings.EqualFold(host, "localhost") {
+	if host != "127.0.0.1" && host != "::1" && !strings.EqualFold(host, "localhost") {
 		return false
 	}
-	return parsed.Port() == expectedPort
+	port := parsed.Port()
+	if port == "" {
+		port = "80"
+	}
+	return port == expectedPort
 }
 
 func hasValidSameOriginCookieContext(r *http.Request, controllerPort string) bool {
-	if secFetchSite := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); secFetchSite != "" {
-		if !strings.EqualFold(secFetchSite, "same-origin") && !strings.EqualFold(secFetchSite, "none") {
-			return false
-		}
+	secFetchSite := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))
+	if secFetchSite != "" && !strings.EqualFold(secFetchSite, "same-origin") {
+		return false
 	}
 
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	referer := strings.TrimSpace(r.Header.Get("Referer"))
-	requireOrigin := isWebSocketUpgrade(r) || (r.Method != http.MethodGet && r.Method != http.MethodHead)
+	requireOriginOrReferer := isWebSocketUpgrade(r) || (r.Method != http.MethodGet && r.Method != http.MethodHead)
 
 	if origin != "" {
 		return isAllowedLoopbackOrigin(origin, controllerPort, false)
 	}
-	if requireOrigin {
-		// WHY: Same-origin WebView state-changing requests that omit Origin still
-		// carry a loopback Referer, while cross-origin CSRF or DNS-rebinding requests cannot.
-		return referer != "" && isAllowedLoopbackOrigin(referer, controllerPort, true)
+	if referer != "" {
+		return isAllowedLoopbackOrigin(referer, controllerPort, true)
 	}
-	return referer == "" || isAllowedLoopbackOrigin(referer, controllerPort, true)
+	if requireOriginOrReferer {
+		return false
+	}
+	// For GET/HEAD without Origin or Referer, require Sec-Fetch-Site: same-origin so
+	// cross-site top-level navigations or no-referrer requests cannot trigger side-effecting GETs.
+	return strings.EqualFold(secFetchSite, "same-origin")
 }
 
 func authentication(serverSecret string) func(next http.Handler) http.Handler {
@@ -260,8 +278,18 @@ func authenticationWithPort(serverSecret string, controllerPort string) func(nex
 	if controllerPort == "" {
 		controllerPort = defaultClashControllerPort
 	}
+	return authenticationWithPortProvider(serverSecret, func() string { return controllerPort })
+}
+
+func authenticationWithPortProvider(serverSecret string, portProvider func() string) func(next http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		fn := func(w http.ResponseWriter, r *http.Request) {
+			controllerPort := defaultClashControllerPort
+			if portProvider != nil {
+				if p := portProvider(); p != "" {
+					controllerPort = p
+				}
+			}
 			if serverSecret == "" {
 				next.ServeHTTP(w, r)
 				return

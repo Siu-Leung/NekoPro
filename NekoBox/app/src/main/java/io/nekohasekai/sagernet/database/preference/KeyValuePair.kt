@@ -59,19 +59,20 @@ class KeyValuePair() : Parcelable {
     var value: ByteArray = ByteArray(0)
 
     val boolean: Boolean?
-        get() = if (valueType == TYPE_BOOLEAN) ByteBuffer.wrap(value).get() != 0.toByte() else null
+        get() = if (valueType == TYPE_BOOLEAN && value.isNotEmpty()) ByteBuffer.wrap(value).get() != 0.toByte() else null
     val float: Float?
-        get() = if (valueType == TYPE_FLOAT) ByteBuffer.wrap(value).float else null
+        get() = if (valueType == TYPE_FLOAT && value.size >= 4) ByteBuffer.wrap(value).float else null
 
     @Suppress("DEPRECATION")
     @Deprecated("Use long.", ReplaceWith("long"))
     val int: Int?
-        get() = if (valueType == TYPE_INT) ByteBuffer.wrap(value).int else null
+        get() = if (valueType == TYPE_INT && value.size >= 4) ByteBuffer.wrap(value).int else null
     val long: Long?
         get() = when (valueType) {
-            @Suppress("DEPRECATION") TYPE_INT,
-            -> ByteBuffer.wrap(value).int.toLong()
-            TYPE_LONG -> ByteBuffer.wrap(value).long
+            @Suppress("DEPRECATION") TYPE_INT ->
+                if (value.size >= 4) ByteBuffer.wrap(value).int.toLong() else null
+            TYPE_LONG ->
+                if (value.size >= 8) ByteBuffer.wrap(value).long else null
             else -> null
         }
     val string: String?
@@ -89,6 +90,32 @@ class KeyValuePair() : Parcelable {
             }
             result
         } else null
+
+    fun isPayloadValid(): Boolean = when (valueType) {
+        TYPE_UNINITIALIZED -> true
+        TYPE_BOOLEAN -> value.size >= 1
+        TYPE_FLOAT, @Suppress("DEPRECATION") TYPE_INT -> value.size >= 4
+        TYPE_LONG -> value.size >= 8
+        TYPE_STRING -> true
+        TYPE_STRING_SET -> {
+            val buffer = ByteBuffer.wrap(value)
+            var ok = true
+            while (buffer.hasRemaining()) {
+                if (buffer.remaining() < 4) {
+                    ok = false
+                    break
+                }
+                val len = buffer.int
+                if (len < 0 || len > buffer.remaining()) {
+                    ok = false
+                    break
+                }
+                buffer.position(buffer.position() + len)
+            }
+            ok
+        }
+        else -> false
+    }
 
     @Ignore
     constructor(key: String) : this() {

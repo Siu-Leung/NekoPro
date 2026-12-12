@@ -113,8 +113,11 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
                 .setMessage(R.string.reset_settings_message)
                 .setNegativeButton(R.string.no, null)
                 .setPositiveButton(R.string.yes) { _, _ ->
-                    DataStore.configurationStore.reset()
-                    triggerFullRestart(requireContext())
+                    val appCtx = requireContext().applicationContext
+                    runOnDefaultDispatcher {
+                        DataStore.configurationStore.reset()
+                        triggerFullRestart(appCtx)
+                    }
                 }
                 .show()
         }
@@ -218,8 +221,10 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
             }
             if (setting) {
                 put("settings", JSONArray().apply {
-                    PublicDatabase.kvPairDao.all().forEach {
-                        put(it.toBase64Str())
+                    PublicDatabase.kvPairDao.all().forEach { pair ->
+                        if (!isExcludedBackupSettingKey(pair.key)) {
+                            put(pair.toBase64Str())
+                        }
                     }
                 })
             }
@@ -313,6 +318,13 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
                     val importSettings = import.backupSettings.isChecked
                     runOnDefaultDispatcher {
                         runCatching {
+                            val stopDeadlineNs = System.nanoTime() + 3_000_000_000L
+                            while ((DataStore.serviceState.started ||
+                                DataStore.serviceState == io.nekohasekai.sagernet.bg.BaseService.State.Stopping) &&
+                                System.nanoTime() < stopDeadlineNs
+                            ) {
+                                delay(100L)
+                            }
                             finishImport(
                                 parsed,
                                 importProfiles,
@@ -432,8 +444,19 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
             }
         } else null
         val settings = if (setting && parsed.settings != null) {
-            decodeParcelEntries(parsed.settings) { parcel ->
+            val decoded = decodeParcelEntries(parsed.settings) { parcel ->
                 KeyValuePair.CREATOR.createFromParcel(parcel)
+            }
+            val seenKeys = HashSet<String>(decoded.size)
+            decoded.mapNotNull { pair ->
+                require(pair.key.isNotBlank()) { "Backup settings entry has blank key" }
+                require(pair.isPayloadValid()) {
+                    "Backup settings entry '${pair.key}' has corrupted payload for valueType=${pair.valueType}"
+                }
+                require(seenKeys.add(pair.key)) {
+                    "Backup settings contains duplicate key '${pair.key}'"
+                }
+                pair.takeUnless { isExcludedBackupSettingKey(it.key) }
             }
         } else null
 
@@ -476,6 +499,14 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
     companion object {
         internal const val MAX_BACKUP_ENTRY_BYTES = 4 * 1024 * 1024
         internal const val MAX_BACKUP_IMPORT_TOTAL_BYTES = 256L * 1024L * 1024L
+
+        internal fun isExcludedBackupSettingKey(key: String): Boolean {
+            return key.startsWith(moe.matsuri.nb4a.plugin.Plugins.KEY_CERT_PIN_PREFIX) ||
+                key == io.nekohasekai.sagernet.Key.ALLOW_FAKETCP_ROOT ||
+                key == io.nekohasekai.sagernet.Key.GLOBAL_ALLOW_INSECURE ||
+                key == io.nekohasekai.sagernet.Key.ALLOW_INSECURE_ON_REQUEST ||
+                key == io.nekohasekai.sagernet.Key.ALLOW_ACCESS
+        }
     }
 
 }

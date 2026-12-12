@@ -22,7 +22,11 @@ class NaiveBean : AbstractBean(), UdpOverTcpConfigurable {
     override fun initializeDefaultValues() {
         if (serverPort == null) serverPort = 443
         super.initializeDefaultValues()
-        if (proto == null) proto = "https"
+        if (proto.isNullOrBlank() || (!proto.equals("https", ignoreCase = true) && !proto.equals("quic", ignoreCase = true))) {
+            proto = "https"
+        } else {
+            proto = proto!!.lowercase()
+        }
         if (username == null) username = ""
         if (password == null) password = ""
         if (extraHeaders == null) extraHeaders = ""

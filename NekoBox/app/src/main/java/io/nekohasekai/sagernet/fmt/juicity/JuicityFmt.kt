@@ -27,10 +27,9 @@ fun parseJuicity(url: String): JuicityBean {
         link.queryParameter("sni")?.let {
             sni = it
         }
-        link.queryParameter("pinned_certchain_sha256")?.let {
-            normalizePinnedCertChainHash(it.replace(' ', '+'))?.let { hash ->
-                pinnedCertchainSha256 = hash
-            }
+        link.queryParameter("pinned_certchain_sha256")?.takeIf { it.isNotBlank() }?.let { rawPin ->
+            pinnedCertchainSha256 = normalizePinnedCertChainHash(rawPin.replace(' ', '+'))
+                ?: throw IllegalArgumentException("Invalid Juicity pinned_certchain_sha256")
         }
         (link.queryParameter("allow_insecure") ?: link.queryParameter("insecure"))?.let {
             if (it == "1" || it.equals("true", ignoreCase = true)) allowInsecure = true
@@ -81,9 +80,11 @@ fun buildSingBoxOutboundJuicityBean(bean: JuicityBean): Outbound_JuicityOptions 
             congestion_control = it
         }
 
-        val normalizedPin = bean.pinnedCertchainSha256
-            ?.takeIf { it.isNotBlank() }
-            ?.let { normalizePinnedCertChainHash(it.listByLineOrComma().firstOrNull()) }
+        val rawPin = bean.pinnedCertchainSha256?.takeIf { it.isNotBlank() }?.listByLineOrComma()?.firstOrNull()
+        val normalizedPin = rawPin?.let {
+            normalizePinnedCertChainHash(it)
+                ?: throw IllegalArgumentException("Invalid Juicity pinned_certchain_sha256")
+        }
 
         tls = SingBoxOptions.OutboundTLSOptions().apply {
             enabled = true
@@ -111,6 +112,19 @@ private fun normalizePinnedCertChainHash(rawHash: String?): String? {
                 .toByteString().base64Url()
         }.getOrNull()
         certChainHash.length == 64 -> null
-        else -> certChainHash.replace('/', '_').replace('+', '-')
+        else -> {
+            // Validate standard Base64 or Base64URL decodes to an exact 32-byte SHA-256 digest.
+            val stdB64 = certChainHash.replace('-', '+').replace('_', '/').let { s ->
+                when (s.length % 4) {
+                    0 -> s
+                    2 -> "$s=="
+                    3 -> "$s="
+                    else -> return null
+                }
+            }
+            val decoded = okio.ByteString.Companion.run { stdB64.decodeBase64() } ?: return null
+            if (decoded.size != 32) return null
+            decoded.base64Url()
+        }
     }
 }

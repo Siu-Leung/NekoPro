@@ -85,14 +85,28 @@ class SagerNet : Application(),
             Theme.applyNightTheme()
             runOnDefaultDispatcher {
                 runCatching {
+                    val now = System.currentTimeMillis()
                     java.io.File(cacheDir, "share_backup").listFiles()?.forEach { it.delete() }
                     val pendingExport = java.io.File(cacheDir, "pending_backup_export.json")
-                    if (pendingExport.isFile && System.currentTimeMillis() - pendingExport.lastModified() > 3_600_000L) {
+                    if (pendingExport.isFile && now - pendingExport.lastModified() > 3_600_000L) {
                         pendingExport.delete()
+                    }
+                    java.io.File(cacheDir, "config_edit_drafts").listFiles()?.forEach { file ->
+                        if (file.isFile && now - file.lastModified() > 3_600_000L) {
+                            file.delete()
+                        }
                     }
                 }
                 DefaultNetworkListener.start(this) {
                     underlyingNetwork = it
+                }
+            }
+        }
+
+        if (isBgProcess) {
+            runOnDefaultDispatcher {
+                runCatching {
+                    java.io.File(cacheDir, "tmpcfg").listFiles()?.forEach { it.deleteRecursively() }
                 }
             }
         }

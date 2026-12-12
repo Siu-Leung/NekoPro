@@ -377,6 +377,9 @@ class BaseService {
             if (DataStore.baseService === this) {
                 DataStore.baseService = null
             }
+            if (DataStore.vpnService === this) {
+                DataStore.vpnService = null
+            }
             data.connectingJob?.cancel()
             data.connectingJob = null
             data.notification?.destroy()
@@ -385,10 +388,25 @@ class BaseService {
                 runCatching { (this as Context).unregisterReceiver(data.receiver) }
                 data.closeReceiverRegistered = false
             }
-            runCatching { killProcesses() }.onFailure { Logs.w(it) }
+            val proxyToClose = data.proxy
             data.proxy = null
+            val wakeLockToRelease = wakeLock
+            wakeLock = null
+            upstreamInterfaceName = null
+            lastConnectedInterfaceName = null
+            data.lastConnectedNetwork = null
             data.close()
             data.binder.close()
+            val serviceInterface = this
+            runOnIoDispatcher {
+                runCatching { proxyToClose?.close() }.onFailure { Logs.w(it) }
+                runCatching {
+                    wakeLockToRelease?.apply {
+                        if (isHeld) release()
+                    }
+                }.onFailure { Logs.w(it) }
+                runCatching { DefaultNetworkListener.stop(serviceInterface) }.onFailure { Logs.w(it) }
+            }
         }
 
         fun stopRunner(restart: Boolean = false, msg: String? = null) {

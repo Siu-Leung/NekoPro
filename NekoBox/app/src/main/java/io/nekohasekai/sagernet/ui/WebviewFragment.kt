@@ -255,31 +255,42 @@ internal fun shouldMigratePublicDemoDashboardUrl(configuredUrl: String): Boolean
  */
 internal fun hasDisallowedLocalBootstrapParams(targetUrl: String): Boolean {
     val parsed = runCatching { URI(targetUrl.trim()) }.getOrNull() ?: return true
-    val rawQuery = parsed.rawQuery ?: return false
-    for (pair in rawQuery.split('&')) {
-        if (pair.isEmpty()) continue
-        val key = runCatching {
-            URLDecoder.decode(pair.substringBefore('='), Charsets.UTF_8.name())
-        }.getOrNull()?.lowercase(Locale.ROOT) ?: continue
-        val rawValue = pair.substringAfter('=', "")
-        val value = runCatching {
-            URLDecoder.decode(rawValue, Charsets.UTF_8.name())
-        }.getOrNull()?.trim() ?: return true
-        when (key) {
-            "hostname", "host" -> {
-                val lowerHost = value.lowercase(Locale.ROOT)
-                if (lowerHost != LOCAL_DASHBOARD_HOST_IP && lowerHost != LOCAL_DASHBOARD_HOST_NAME) {
-                    return true
-                }
+    val querySegments = buildList {
+        parsed.rawQuery?.takeIf { it.isNotEmpty() }?.let { add(it) }
+        val rawFragment = parsed.rawFragment
+        if (!rawFragment.isNullOrEmpty()) {
+            val qIdx = rawFragment.indexOf('?')
+            if (qIdx >= 0 && qIdx + 1 < rawFragment.length) {
+                add(rawFragment.substring(qIdx + 1))
             }
-            "port" -> {
-                if (value != LOCAL_DASHBOARD_PORT.toString()) {
-                    return true
+        }
+    }
+    for (rawQuery in querySegments) {
+        for (pair in rawQuery.split('&')) {
+            if (pair.isEmpty()) continue
+            val key = runCatching {
+                URLDecoder.decode(pair.substringBefore('='), Charsets.UTF_8.name())
+            }.getOrNull()?.lowercase(Locale.ROOT) ?: continue
+            val rawValue = pair.substringAfter('=', "")
+            val value = runCatching {
+                URLDecoder.decode(rawValue, Charsets.UTF_8.name())
+            }.getOrNull()?.trim() ?: return true
+            when (key) {
+                "hostname", "host" -> {
+                    val lowerHost = value.lowercase(Locale.ROOT)
+                    if (lowerHost != LOCAL_DASHBOARD_HOST_IP && lowerHost != LOCAL_DASHBOARD_HOST_NAME) {
+                        return true
+                    }
                 }
-            }
-            "baseurl", "url" -> {
-                if (!isSameLocalDashboardOrigin(value)) {
-                    return true
+                "port" -> {
+                    if (value != LOCAL_DASHBOARD_PORT.toString()) {
+                        return true
+                    }
+                }
+                "baseurl", "url" -> {
+                    if (!isSameLocalDashboardOrigin(value)) {
+                        return true
+                    }
                 }
             }
         }
@@ -1106,7 +1117,11 @@ class WebviewFragment : ToolbarFragment(R.layout.layout_webview), Toolbar.OnMenu
                         }
                         return true
                     }
-                } else if (!isSameLocalDashboardOrigin(targetUrl)) {
+                } else {
+                    if (isSameLocalDashboardOrigin(targetUrl)) {
+                        Logs.w("Blocked external dashboard navigation to local controller origin")
+                        return true
+                    }
                     clearLocalAuthCookies()
                 }
                 return false

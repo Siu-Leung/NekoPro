@@ -166,3 +166,24 @@ func TestDiscoverAndBehaviorTestRejectWrongTypeAndMissingMappedAddr(t *testing.T
 		}
 	})
 }
+
+func TestValidateFollowupSTUNAddrBlocksPrivateTargets(t *testing.T) {
+	publicPrimary := &net.UDPAddr{IP: net.ParseIP("198.51.100.1"), Port: 3478}
+	loopbackPrimary := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3478}
+
+	if err := validateFollowupSTUNAddr(publicPrimary, &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3478}); err == nil {
+		t.Fatal("expected loopback CHANGED-ADDRESS from public STUN server to be rejected")
+	}
+	if err := validateFollowupSTUNAddr(publicPrimary, &net.UDPAddr{IP: net.ParseIP("10.0.0.1"), Port: 3478}); err == nil {
+		t.Fatal("expected RFC1918 CHANGED-ADDRESS from public STUN server to be rejected")
+	}
+	if err := validateFollowupSTUNAddr(publicPrimary, &net.UDPAddr{IP: net.ParseIP("198.51.100.2"), Port: 0}); err == nil {
+		t.Fatal("expected port-0 CHANGED-ADDRESS to be rejected")
+	}
+	if err := validateFollowupSTUNAddr(publicPrimary, &net.UDPAddr{IP: net.ParseIP("198.51.100.2"), Port: 3479}); err != nil {
+		t.Fatalf("expected valid public CHANGED-ADDRESS to be allowed, got %v", err)
+	}
+	if err := validateFollowupSTUNAddr(loopbackPrimary, &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3479}); err != nil {
+		t.Fatalf("expected loopback CHANGED-ADDRESS for loopback test server to be allowed, got %v", err)
+	}
+}

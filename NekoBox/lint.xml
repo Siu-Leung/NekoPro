@@ -18,7 +18,6 @@
     <issue id="MissingQuantity" severity="ignore" />
 
     <issue id="SelectableText" severity="ignore" />
-    <issue id="InsecureBaseConfiguration" severity="ignore" />
     <issue id="NotifyDataSetChanged" severity="ignore" />
     <issue id="UselessParent" severity="ignore" />
     <issue id="SyntheticAccessor" severity="ignore" />
@@ -33,7 +32,6 @@
     <issue id="RestrictedApi" severity="ignore" />
 
     <issue id="InvalidPackage" severity="ignore" />
-    <issue id="TrustAllX509TrustManager" severity="ignore" />
 
     <!-- Enforce minSdk=21 API safety inside lintVitalRelease so API 26+ calls (e.g. java.util.Base64) fail CI. -->
     <issue id="NewApi" severity="fatal" />

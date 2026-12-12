@@ -7,6 +7,7 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 
 	"github.com/matsuridayo/libneko/neko_common"
 	"github.com/matsuridayo/libneko/syscallw"
@@ -18,8 +19,39 @@ var TruncateOnStart = true
 var NB4AGuiLogWriter io.Writer
 var MaxLogFiles = 3
 
+var (
+	setupMu           sync.Mutex
+	logWriterPtr      atomic.Pointer[logWriter]
+	logWriterDisabled atomic.Bool
+)
+
+// GetLogWriter returns the initialized log writer safely across goroutines.
+func GetLogWriter() *logWriter {
+	if w := logWriterPtr.Load(); w != nil {
+		return w
+	}
+	setupMu.Lock()
+	defer setupMu.Unlock()
+	return LogWriter
+}
+
+// SetLogWriterDisable updates the log disable flag safely across goroutines.
+func SetLogWriterDisable(disabled bool) {
+	setupMu.Lock()
+	LogWriterDisable = disabled
+	logWriterDisabled.Store(disabled)
+	setupMu.Unlock()
+}
+
+func isLogWriterDisabled() bool {
+	return logWriterDisabled.Load()
+}
+
 func SetupLog(maxSize int, path string) (err error) {
+	setupMu.Lock()
+	defer setupMu.Unlock()
 	if LogWriter != nil {
+		logWriterPtr.Store(LogWriter)
 		return
 	}
 	if maxSize <= 0 {
@@ -101,7 +133,7 @@ func SetupLog(maxSize int, path string) (err error) {
 		return err
 	}
 
-	LogWriter = &logWriter{
+	lw := &logWriter{
 		path:           path,
 		maxSize:        int64(maxSize),
 		maxFiles:       MaxLogFiles,
@@ -110,13 +142,15 @@ func SetupLog(maxSize int, path string) (err error) {
 		redirectStderr: redirectStderr,
 	}
 	if neko_common.RunMode == neko_common.RunMode_NekoBoxForAndroid {
-		LogWriter.writers = []io.Writer{NB4AGuiLogWriter, f}
+		lw.writers = []io.Writer{NB4AGuiLogWriter, f}
 	} else {
-		LogWriter.writers = []io.Writer{os.Stdout, f}
+		lw.writers = []io.Writer{os.Stdout, f}
 	}
+	LogWriter = lw
+	logWriterPtr.Store(lw)
 	// setup std log
 	log.SetFlags(log.LstdFlags | log.LUTC)
-	log.SetOutput(LogWriter)
+	log.SetOutput(lw)
 
 	return
 }
@@ -194,7 +228,7 @@ func (w *logWriter) Write(p []byte) (int, error) {
 	if w.closed {
 		return 0, os.ErrClosed
 	}
-	if LogWriterDisable {
+	if isLogWriterDisabled() {
 		return len(p), nil
 	}
 

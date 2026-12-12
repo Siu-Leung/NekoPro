@@ -39,7 +39,7 @@ import io.nekohasekai.sagernet.ui.VpnRequestActivity
 
 @Suppress("DEPRECATION")
 class QuickToggleShortcut : Activity(), SagerConnection.Callback {
-    private val connection = SagerConnection(SagerConnection.CONNECTION_ID_SHORTCUT)
+    private val connection = SagerConnection(SagerConnection.CONNECTION_ID_SHORTCUT, listenForDeath = true)
     private var profileId = -1L
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -92,6 +92,14 @@ class QuickToggleShortcut : Activity(), SagerConnection.Callback {
                 }
             }
         }
+        finish()
+    }
+
+    override fun onServiceDisconnected() {
+        finish()
+    }
+
+    override fun onBinderDied() {
         finish()
     }
 

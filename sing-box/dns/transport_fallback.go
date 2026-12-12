@@ -143,7 +143,7 @@ func (t *fallbackTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*m
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if attemptErr != nil {
+		if attemptErr != nil && (err != nil || response == nil) {
 			response, err = nil, attemptErr
 		}
 		var rcode RcodeError

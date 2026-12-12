@@ -28,6 +28,8 @@ import (
 
 	"github.com/sagernet/quic-go"
 	"github.com/sagernet/quic-go/http3"
+	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/protocol/socks"
 	"github.com/sagernet/sing/protocol/socks/socks5"
@@ -419,6 +421,86 @@ func validateSocks5RedirectTarget(addr string) error {
 	return nil
 }
 
+// resolveSocks5RedirectTarget validates cross-origin redirected targets before dialing
+// through local SOCKS5. When the active main BoxInstance is running and host is a domain,
+// it resolves via the box's remote DNS router (never OS DNS) so a domain pointing at
+// loopback/LAN/cloud-metadata cannot bypass literal IP checks.
+func resolveSocks5RedirectTarget(ctx context.Context, addr string) ([]string, error) {
+	if err := validateSocks5RedirectTarget(addr); err != nil {
+		return nil, err
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	cleanHost := strings.ToLower(strings.TrimSuffix(strings.Trim(host, "[]"), "."))
+	if _, parseErr := netip.ParseAddr(cleanHost); parseErr == nil {
+		return []string{addr}, nil
+	}
+	mainInstanceAccess.RLock()
+	b := mainInstance
+	mainInstanceAccess.RUnlock()
+	if b == nil {
+		return []string{addr}, nil
+	}
+	_, instCtx, release, err := b.acquireActiveBox()
+	if err != nil {
+		return []string{addr}, nil
+	}
+	defer release()
+	if b.dnsRouter == nil || b.dnsTransportManager == nil {
+		return []string{addr}, nil
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if instCtx != nil {
+		stop := context.AfterFunc(instCtx, cancel)
+		defer stop()
+	}
+	var queryOpts adapter.DNSQueryOptions
+	if tr, loaded := b.dnsTransportManager.Transport("dns-remote"); loaded && tr != nil && tr.Type() != C.DNSTypeFakeIP {
+		queryOpts.Transport = tr
+	} else if def := b.dnsTransportManager.Default(); def != nil &&
+		def.Type() != C.DNSTypeFakeIP &&
+		def.Type() != C.DNSTypeLocal &&
+		def.Tag() != "dns-local" &&
+		def.Tag() != "dns-direct" {
+		queryOpts.Transport = def
+	} else {
+		return []string{addr}, nil
+	}
+	addrs, lookupErr := b.dnsRouter.Lookup(lookupCtx, cleanHost, queryOpts)
+	if lookupErr != nil || len(addrs) == 0 {
+		// Fall back to domain dial when remote DNS lookup fails transiently (e.g. proxy-only domain),
+		// unless a non-public IP was observed.
+		return []string{addr}, nil
+	}
+	targets := make([]string, 0, len(addrs))
+	for _, ip := range addrs {
+		unmapped := ip.Unmap()
+		if isForbiddenRedirectAddr(unmapped) {
+			return nil, fmt.Errorf("%w: redirected host %q resolved to non-public IP %s", errUnsafeRedirect, host, unmapped)
+		}
+		targets = append(targets, net.JoinHostPort(unmapped.String(), port))
+	}
+	return targets, nil
+}
+
+func dialSocks5Targets(ctx context.Context, dialer *net.Dialer, socksAddr string, targets []string) (net.Conn, error) {
+	var lastErr error
+	for _, target := range targets {
+		conn, err := dialSocks5Target(ctx, dialer, socksAddr, target)
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, lastErr
+}
+
 func (c *httpClient) TrySocks5(port int32) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -428,16 +510,15 @@ func (c *httpClient) TrySocks5(port int32) {
 		c.mu.Lock()
 		tryH3 := c.tryH3Direct
 		c.mu.Unlock()
+		targets := []string{addr}
 		if requiresPublicDialAddr(ctx) {
-			// WHY: Reject forbidden/private/FakeIP literal targets before touching SOCKS5,
-			// but never call local OS DNS (net.DefaultResolver) on the SOCKS5 hop so
-			// cross-origin redirects (e.g. GitHub Releases -> objects.githubusercontent.com)
-			// do not leak ISP DNS or fail behind censored networks / FakeIP.
-			if err := validateSocks5RedirectTarget(addr); err != nil {
+			resolvedTargets, err := resolveSocks5RedirectTarget(ctx, addr)
+			if err != nil {
 				return nil, err
 			}
+			targets = resolvedTargets
 		}
-		if socksConn, err := dialSocks5Target(ctx, dialer, socksAddr, addr); err == nil {
+		if socksConn, err := dialSocks5Targets(ctx, dialer, socksAddr, targets); err == nil {
 			return socksConn, nil
 		} else if tryH3 {
 			return nil, errFailConnectSocks5
@@ -463,15 +544,15 @@ func (c *httpClient) ForceSocks5(port int32) {
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	socksAddr := "127.0.0.1:" + strconv.Itoa(int(port))
 	dialFn := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		targets := []string{addr}
 		if requiresPublicDialAddr(ctx) {
-			// WHY: Block forbidden/private/FakeIP literals while passing public domain
-			// names directly to SOCKS5 (ATYP=DOMAINNAME) to avoid local OS DNS leaks and
-			// preserve proxy remote DNS + sing-box domain routing.
-			if err := validateSocks5RedirectTarget(addr); err != nil {
+			resolvedTargets, err := resolveSocks5RedirectTarget(ctx, addr)
+			if err != nil {
 				return nil, err
 			}
+			targets = resolvedTargets
 		}
-		socksConn, err := dialSocks5Target(ctx, dialer, socksAddr, addr)
+		socksConn, err := dialSocks5Targets(ctx, dialer, socksAddr, targets)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", errFailConnectSocks5, err)
 		}
@@ -806,6 +887,13 @@ func (r *httpRequest) doH3Direct() (HTTPResponse, error) {
 				tlsConn, err := echTls.Client(ctx, c)
 				if err != nil {
 					_ = c.Close()
+					return nil, err
+				}
+				hsCtx, hsCancel := context.WithTimeout(ctx, handshakeTimeout)
+				err = tlsConn.HandshakeContext(hsCtx)
+				hsCancel()
+				if err != nil {
+					_ = tlsConn.Close()
 					return nil, err
 				}
 				return tlsConn, nil

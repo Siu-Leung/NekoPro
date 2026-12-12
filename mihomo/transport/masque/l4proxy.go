@@ -103,6 +103,8 @@ func (c *L4Client) DialContext(ctx context.Context, network, address string) (ne
 		stream.CancelWrite(0)
 		_ = stream.Close()
 	}
+	stop := contextutils.AfterFunc(ctx, closeStream)
+	defer stop()
 	req, err := http.NewRequestWithContext(ctx, http.MethodConnect, "https://"+address, nil)
 	if err != nil {
 		closeStream()
@@ -124,6 +126,9 @@ func (c *L4Client) DialContext(ctx context.Context, network, address string) (ne
 		}
 		closeStream()
 		return nil, fmt.Errorf("CONNECT rejected with status %d", response.StatusCode)
+	}
+	if !stop() {
+		return nil, ctx.Err()
 	}
 	return &l4StreamConn{RequestStream: stream, quicConn: quicConn}, nil
 }

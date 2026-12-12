@@ -53,7 +53,11 @@ func NewLocalRuleSet(ctx context.Context, logger logger.Logger, tag string, opti
 		}
 	} else {
 		if strings.HasPrefix(options.LocalOptions.Path, "geoip:") {
-			rules, err := nekoutils.GetGeoIPHeadlessRules(strings.TrimPrefix(options.LocalOptions.Path, "geoip:"))
+			provider := nekoutils.GetGeoIPHeadlessRules
+			if provider == nil {
+				return nil, E.New("geoip rule-set provider is not initialized")
+			}
+			rules, err := provider(strings.TrimPrefix(options.LocalOptions.Path, "geoip:"))
 			if err != nil {
 				return nil, err
 			}
@@ -64,7 +68,11 @@ func NewLocalRuleSet(ctx context.Context, logger logger.Logger, tag string, opti
 			return ruleSet, nil
 		}
 		if strings.HasPrefix(options.LocalOptions.Path, "geosite:") {
-			rules, err := nekoutils.GetGeoSiteHeadlessRules(strings.TrimPrefix(options.LocalOptions.Path, "geosite:"))
+			provider := nekoutils.GetGeoSiteHeadlessRules
+			if provider == nil {
+				return nil, E.New("geosite rule-set provider is not initialized")
+			}
+			rules, err := provider(strings.TrimPrefix(options.LocalOptions.Path, "geosite:"))
 			if err != nil {
 				return nil, err
 			}

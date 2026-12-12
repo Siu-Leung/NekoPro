@@ -113,42 +113,66 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		if dnsRouter == nil || transports == nil {
 			return nil, E.New("missing DNS router or transport manager for mieru domain_resolver: ", options.DomainResolver.Server)
 		}
-		if _, loaded := transports.Transport(options.DomainResolver.Server); !loaded {
+		tr, loaded := transports.Transport(options.DomainResolver.Server)
+		if !loaded {
 			return nil, E.New("domain resolver not found: ", options.DomainResolver.Server)
 		}
+		if tr.Type() == boxConstant.DNSTypeFakeIP {
+			return nil, E.New("fakeip DNS transport cannot be used as mieru domain_resolver: ", options.DomainResolver.Server)
+		}
+		queryOptions, err := dialer.NewDNSQueryOptions(ctx, options.DomainResolver, false)
+		if err != nil {
+			return nil, err
+		}
+		queryOptions.Strategy = strategy
+		queryOptions.LookupStrategy = strategy
 		mieruOpt.Resolver = &singBoxMieruResolver{
-			router:     dnsRouter,
-			transports: transports,
-			serverTag:  options.DomainResolver.Server,
-			queryOptions: adapter.DNSQueryOptions{
-				Strategy:       strategy,
-				LookupStrategy: strategy,
-			},
+			router:       dnsRouter,
+			transports:   transports,
+			serverTag:    options.DomainResolver.Server,
+			queryOptions: queryOptions,
 		}
 	} else if resolveDialer, ok := outboundDialer.(dialer.ResolveDialer); ok {
 		if dnsRouter := service.FromContext[adapter.DNSRouter](ctx); dnsRouter != nil {
-			mieruOpt.Resolver = &singBoxMieruResolver{
-				router:       dnsRouter,
-				transports:   service.FromContext[adapter.DNSTransportManager](ctx),
-				queryOptions: resolveDialer.QueryOptions(),
+			queryOptions := resolveDialer.QueryOptions()
+			if queryOptions.Transport != nil && queryOptions.Transport.Type() == boxConstant.DNSTypeFakeIP {
+				return nil, E.New("fakeip DNS transport cannot be used as mieru domain_resolver")
+			}
+			if queryOptions.Transport != nil {
+				mieruOpt.Resolver = &singBoxMieruResolver{
+					router:       dnsRouter,
+					transports:   service.FromContext[adapter.DNSTransportManager](ctx),
+					queryOptions: queryOptions,
+				}
+			} else if strategy == boxConstant.DomainStrategyAsIS && queryOptions.Strategy != boxConstant.DomainStrategyAsIS {
+				strategy = queryOptions.Strategy
 			}
 		}
-	} else if dnsRouter := service.FromContext[adapter.DNSRouter](ctx); dnsRouter != nil {
-		if transports := service.FromContext[adapter.DNSTransportManager](ctx); transports != nil {
-			serverTag := ""
-			if _, ok := transports.Transport("dns-direct"); ok {
-				serverTag = "dns-direct"
-			} else if _, ok := transports.Transport("dns-local"); ok {
-				serverTag = "dns-local"
-			}
-			mieruOpt.Resolver = &singBoxMieruResolver{
-				router:     dnsRouter,
-				transports: transports,
-				serverTag:  serverTag,
-				queryOptions: adapter.DNSQueryOptions{
-					Strategy:       strategy,
-					LookupStrategy: strategy,
-				},
+	}
+	if mieruOpt.Resolver == nil {
+		if dnsRouter := service.FromContext[adapter.DNSRouter](ctx); dnsRouter != nil {
+			if transports := service.FromContext[adapter.DNSTransportManager](ctx); transports != nil {
+				var queryOptions adapter.DNSQueryOptions
+				serverTag := ""
+				if tr, ok := transports.Transport("dns-direct"); ok && tr.Type() != boxConstant.DNSTypeFakeIP {
+					serverTag = "dns-direct"
+					queryOptions.Transport = tr
+				} else if tr, ok := transports.Transport("dns-local"); ok && tr.Type() != boxConstant.DNSTypeFakeIP {
+					serverTag = "dns-local"
+					queryOptions.Transport = tr
+				} else if def := transports.Default(); def != nil && def.Type() != boxConstant.DNSTypeFakeIP {
+					queryOptions.Transport = def
+				}
+				if queryOptions.Transport != nil {
+					queryOptions.Strategy = strategy
+					queryOptions.LookupStrategy = strategy
+					mieruOpt.Resolver = &singBoxMieruResolver{
+						router:       dnsRouter,
+						transports:   transports,
+						serverTag:    serverTag,
+						queryOptions: queryOptions,
+					}
+				}
 			}
 		}
 	}
@@ -322,10 +346,13 @@ func (r *singBoxMieruResolver) LookupIP(ctx context.Context, network, host strin
 			return nil, os.ErrNotExist
 		}
 		tr, loaded := r.transports.Transport(r.serverTag)
-		if !loaded {
+		if !loaded || tr == nil || tr.Type() == boxConstant.DNSTypeFakeIP {
 			return nil, os.ErrNotExist
 		}
 		queryOptions.Transport = tr
+	}
+	if queryOptions.Transport != nil && queryOptions.Transport.Type() == boxConstant.DNSTypeFakeIP {
+		return nil, os.ErrNotExist
 	}
 	switch network {
 	case "ip4":

@@ -123,6 +123,7 @@ type Option struct {
 	NameCertVerify string
 	ZeroTrust      bool
 	CustomCA       string
+	CustomCAOnly   bool
 	Certificate    string
 	PrivateKey     string
 }
@@ -136,7 +137,9 @@ func GetTLSConfig(opt Option) (tlsConfig *tls.Config, err error) {
 
 	if customCA := strings.TrimSpace(opt.CustomCA); customCA != "" {
 		var pool *x509.CertPool
-		if opt.ZeroTrust {
+		if opt.CustomCAOnly {
+			pool = x509.NewCertPool()
+		} else if opt.ZeroTrust {
 			if base := zeroTrustCertPool(); base != nil {
 				pool = base.Clone()
 			} else {

@@ -274,6 +274,8 @@ func NewMasque(option MasqueOption) (*Masque, error) {
 	mtu := option.MTU
 	if mtu == 0 {
 		mtu = 1280
+	} else if mtu < 576 || mtu > 65535 {
+		return nil, fmt.Errorf("invalid masque mtu: %d (must be 0 or 576..65535)", mtu)
 	}
 
 	var has6 bool
@@ -313,12 +315,30 @@ func NewMasque(option MasqueOption) (*Masque, error) {
 		if err != nil {
 			return nil, err
 		}
+		var defaultBootstrap []dns.NameServer
 		for i := range nss {
+			if nss[i].Net == "system" || nss[i].Net == "dhcp" {
+				return nil, fmt.Errorf("masque remote-dns-resolve does not allow %q DNS server", nss[i].Net)
+			}
 			nss[i].ProxyAdapter = outbound
+			// Collect IP-literal nameservers (including DoH/H3 URLs like https://1.1.1.1/dns-query)
+			// as in-tunnel bootstrap resolvers so domain-based servers never fall back to SystemResolver.
+			host := nss[i].Addr
+			if strings.Contains(host, "://") {
+				if u, uErr := url.Parse(host); uErr == nil {
+					host = u.Hostname()
+				}
+			} else if h, _, splitErr := net.SplitHostPort(host); splitErr == nil {
+				host = h
+			}
+			if _, parseErr := netip.ParseAddr(strings.Trim(host, "[]")); parseErr == nil {
+				defaultBootstrap = append(defaultBootstrap, nss[i])
+			}
 		}
 		outbound.resolver = dns.NewResolver(dns.Config{
-			Main: nss,
-			IPv6: has6,
+			Main:    nss,
+			Default: defaultBootstrap,
+			IPv6:    has6,
 		})
 	}
 

@@ -4644,6 +4644,7 @@ public class SingBoxOptions {
 
         public String path;
 
+        public Map<String, String> headers;
 
     }
 

@@ -83,3 +83,30 @@ func TestGetTLSConfigCustomCAVsMTLS(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, mtlsCfg.GetClientCertificate)
 }
+
+func TestGetTLSConfigCustomCAOnlyIsolatesFromGlobalPool(t *testing.T) {
+	ca1, _, ca1PEM, _ := generateTestCAPEM(t, "pinned-ca.example")
+	ca2, _, _, _ := generateTestCAPEM(t, "other-ca.example")
+
+	cfg, err := GetTLSConfig(Option{
+		CustomCA:     ca1PEM,
+		CustomCAOnly: true,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, cfg.RootCAs)
+
+	// Must trust the configured custom CA.
+	_, err = ca1.Verify(x509.VerifyOptions{
+		DNSName: "pinned-ca.example",
+		Roots:   cfg.RootCAs,
+	})
+	require.NoError(t, err)
+
+	// Must NOT trust unrelated CAs or global system roots.
+	_, err = ca2.Verify(x509.VerifyOptions{
+		DNSName: "other-ca.example",
+		Roots:   cfg.RootCAs,
+	})
+	require.Error(t, err)
+	require.False(t, cfg.RootCAs.Equal(GetCertPool()))
+}

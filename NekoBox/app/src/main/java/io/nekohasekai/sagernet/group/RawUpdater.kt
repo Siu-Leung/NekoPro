@@ -28,7 +28,6 @@ import moe.matsuri.nb4a.proxy.anytls.AnyTLSBean
 import moe.matsuri.nb4a.proxy.config.ConfigBean
 import moe.matsuri.nb4a.utils.Util
 import moe.matsuri.nb4a.utils.listByLineOrComma
-import org.ini4j.Ini
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
@@ -36,7 +35,6 @@ import org.yaml.snakeyaml.LoaderOptions
 import org.yaml.snakeyaml.Yaml
 import org.yaml.snakeyaml.constructor.SafeConstructor
 import org.yaml.snakeyaml.error.YAMLException
-import java.io.StringReader
 import androidx.core.net.toUri
 import androidx.room.withTransaction
 import kotlinx.coroutines.CancellationException
@@ -56,6 +54,82 @@ object RawUpdater : GroupUpdater() {
     private const val MAX_SUBSCRIPTION_BYTES = 8L * 1024 * 1024
     private const val MAX_YAML_ALIASES = 8
     private const val MAX_YAML_NESTING_DEPTH = 20
+    private const val MAX_JSON_NESTING_DEPTH = 32
+    private val EXCLUDED_SINGBOX_OUTBOUND_TYPES = setOf("dns", "block", "direct", "selector", "urltest")
+    private val SUBSCRIPTION_STRIPPED_OUTBOUND_FIELDS = setOf(
+        "detour",
+        "domain_resolver",
+        "tag",
+        "bind_interface",
+        "routing_mark",
+        "inet4_bind_address",
+        "inet6_bind_address",
+    )
+
+    internal fun sanitizeSubscriptionBeans(beans: List<AbstractBean>): List<AbstractBean> {
+        val sanitized = ArrayList<AbstractBean>(beans.size)
+        for (bean in beans) {
+            if (bean is ConfigBean) {
+                if (bean.type != 1) {
+                    // Reject full sing-box root configs (or unset type defaulting to 0) from untrusted subscriptions.
+                    continue
+                }
+                val rawConfig = bean.config?.trim().orEmpty()
+                if (rawConfig.isEmpty()) continue
+                val sanitizedObj = runCatching {
+                    validateJsonNestingDepth(rawConfig)
+                    val parsed = com.google.gson.JsonParser.parseString(rawConfig)
+                    if (!parsed.isJsonObject) return@runCatching null
+                    val obj = parsed.asJsonObject
+                    val outType = obj.get("type")?.takeIf { it.isJsonPrimitive }?.asString?.lowercase()?.trim()
+                    if (outType.isNullOrBlank() || outType in EXCLUDED_SINGBOX_OUTBOUND_TYPES) {
+                        return@runCatching null
+                    }
+                    sanitizeSingBoxOutboundJsonObject(obj, forSubscription = true)
+                }.getOrNull() ?: continue
+                bean.config = sanitizedObj.toString()
+            }
+            bean.customConfigJson = ""
+            bean.customOutboundJson = ""
+            sanitized.add(bean)
+        }
+        return sanitized
+    }
+
+    internal fun validateJsonNestingDepth(raw: String, maxDepth: Int = MAX_JSON_NESTING_DEPTH) {
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (i in raw.indices) {
+            val ch = raw[i]
+            if (inString) {
+                if (escaped) {
+                    escaped = false
+                } else if (ch == '\\') {
+                    escaped = true
+                } else if (ch == '"') {
+                    inString = false
+                }
+                continue
+            }
+            when (ch) {
+                '"' -> inString = true
+                '{', '[' -> {
+                    depth++
+                    if (depth > maxDepth) {
+                        throw IllegalArgumentException("JSON nesting depth exceeds limit ($maxDepth)")
+                    }
+                }
+                '}', ']' -> {
+                    if (depth > 0) depth--
+                }
+            }
+        }
+    }
+
+    internal fun escapeSip003PluginOpt(value: String): String =
+        value.replace("\\", "\\\\").replace(";", "\\;")
+
     private val KNOWN_UNSUPPORTED_CLASH_TYPES = setOf(
         "ssr", "ssh", "shadowtls", "naive", "direct", "reject", "reject-drop", "pass", "dns",
     )
@@ -378,6 +452,9 @@ object RawUpdater : GroupUpdater() {
             downloadedRawText = contentText
             winningUserAgent = "content-uri"
         } else {
+            require(link.startsWith("http://", true) || link.startsWith("https://", true)) {
+                "Unsupported subscription URL scheme"
+            }
             // WHY: Always prioritize FlClash / Clash Verge / clash-meta User-Agents ahead of bare
             // `NekoPro/Android/...` when no custom UA is configured. Otherwise commercial panels
             // fall back to stripped Base64 node links without `dns:` or Clash protocol metadata.
@@ -877,7 +954,7 @@ object RawUpdater : GroupUpdater() {
     private val clashProxiesKey = Regex("""(?m)^[\t ]*(?:\{[\t ]*)?(?:proxies|"proxies"|'proxies')[\t ]*:""")
 
     @Suppress("UNCHECKED_CAST")
-    private suspend fun parseRaw(rawText: String, fileName: String, forSubscription: Boolean): List<AbstractBean>? {
+    internal suspend fun parseRaw(rawText: String, fileName: String, forSubscription: Boolean): List<AbstractBean>? {
         val text = rawText.removePrefix("\uFEFF")
         val proxies = mutableListOf<AbstractBean>()
         val hasClashDeclaration = forSubscription && clashProxiesKey.containsMatchIn(text)
@@ -936,7 +1013,7 @@ object RawUpdater : GroupUpdater() {
                                 }
                                 val server = proxy.optStr("server")?.trim()?.removeSurrounding("[", "]")
                                     ?.takeIf { it.isNotEmpty() } ?: return@runCatching
-                                val port = proxy.optInt("port") ?: return@runCatching
+                                val port = proxy.optInt("port")?.takeIf { it in 1..65535 } ?: return@runCatching
                                 proxies.add(SOCKSBean().apply {
                                     serverAddress = server
                                     serverPort = port
@@ -949,7 +1026,7 @@ object RawUpdater : GroupUpdater() {
                             "http" -> {
                                 val server = proxy.optStr("server")?.trim()?.removeSurrounding("[", "]")
                                     ?.takeIf { it.isNotEmpty() } ?: return@runCatching
-                                val port = proxy.optInt("port") ?: return@runCatching
+                                val port = proxy.optInt("port")?.takeIf { it in 1..65535 } ?: return@runCatching
                                 val hasDroppedCertPin = proxy.hasCertSha256Pin()
                                 proxies.add(HttpBean().apply {
                                     serverAddress = server
@@ -966,7 +1043,7 @@ object RawUpdater : GroupUpdater() {
                             "ss" -> {
                                 val server = proxy.optStr("server")?.trim()?.removeSurrounding("[", "]")
                                     ?.takeIf { it.isNotEmpty() } ?: return@runCatching
-                                val port = proxy.optInt("port") ?: return@runCatching
+                                val port = proxy.optInt("port")?.takeIf { it in 1..65535 } ?: return@runCatching
                                 val cipher = proxy.optStr("cipher") ?: return@runCatching
                                 val ssPlugin = mutableListOf<String>()
                                 val pluginName = proxy.optStr("plugin")?.trim()
@@ -977,10 +1054,10 @@ object RawUpdater : GroupUpdater() {
                                             ssPlugin.apply {
                                                 add("obfs-local")
                                                 opts.optStr("mode")?.trim()?.takeIf { it.isNotEmpty() }?.let {
-                                                    add("obfs=$it")
+                                                    add("obfs=${escapeSip003PluginOpt(it)}")
                                                 }
                                                 opts.optStr("host")?.trim()?.takeIf { it.isNotEmpty() }?.let {
-                                                    add("obfs-host=$it")
+                                                    add("obfs-host=${escapeSip003PluginOpt(it)}")
                                                 }
                                             }
                                         }
@@ -989,14 +1066,14 @@ object RawUpdater : GroupUpdater() {
                                             ssPlugin.apply {
                                                 add("v2ray-plugin")
                                                 opts.optStr("mode")?.trim()?.takeIf { it.isNotEmpty() }?.let {
-                                                    add("mode=$it")
+                                                    add("mode=${escapeSip003PluginOpt(it)}")
                                                 }
                                                 if (opts.optBool("tls")) add("tls")
                                                 opts.optStr("host")?.trim()?.takeIf { it.isNotEmpty() }?.let {
-                                                    add("host=$it")
+                                                    add("host=${escapeSip003PluginOpt(it)}")
                                                 }
                                                 opts.optStr("path")?.trim()?.takeIf { it.isNotEmpty() }?.let {
-                                                    add("path=$it")
+                                                    add("path=${escapeSip003PluginOpt(it)}")
                                                 }
                                                 if (opts.optBool("mux")) add("mux=8")
                                             }
@@ -1037,7 +1114,7 @@ object RawUpdater : GroupUpdater() {
 
                                 bean.serverAddress = proxy.optStr("server")?.trim()?.removeSurrounding("[", "]")
                                     ?.takeIf { it.isNotEmpty() } ?: return@runCatching
-                                bean.serverPort = proxy.optInt("port") ?: return@runCatching
+                                bean.serverPort = proxy.optInt("port")?.takeIf { it in 1..65535 } ?: return@runCatching
 
                                 var rawNetwork = "tcp"
                                 bean.type = "tcp"
@@ -1217,17 +1294,35 @@ object RawUpdater : GroupUpdater() {
 
                                     "ws", "httpupgrade" -> {
                                         val wsOpts = (proxy["ws-opts"] ?: proxy["http-upgrade-opts"]) as? Map<*, *>
+                                        val extraHeaders = LinkedHashMap<String, String>()
+                                        fun consumeHeadersMap(map: Map<*, *>?) {
+                                            map?.forEach { (rawK, rawV) ->
+                                                val hk = rawK?.toString()?.trim()?.replace("\r", "")?.replace("\n", "").orEmpty()
+                                                if (hk.isEmpty()) return@forEach
+                                                val hv = when (rawV) {
+                                                    is List<*> -> rawV.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }.firstOrNull()
+                                                    else -> rawV?.toString()?.trim()
+                                                }?.replace("\r", "")?.replace("\n", "").orEmpty()
+                                                if (hv.isEmpty()) return@forEach
+                                                if (hk.equals("host", ignoreCase = true)) {
+                                                    bean.host = hv
+                                                } else {
+                                                    extraHeaders[hk] = hv
+                                                }
+                                            }
+                                        }
+                                        // Support legacy Clash top-level ws-path / ws-headers alongside ws-opts.
+                                        proxy["ws-path"]?.toString()?.takeIf { it.isNotBlank() }?.let {
+                                            bean.path = it
+                                        }
+                                        consumeHeadersMap(proxy["ws-headers"] as? Map<*, *>)
                                         wsOpts?.also { ws ->
                                             for ((wk, wv) in ws) {
                                                 when (wk?.toString()) {
-                                                    "headers" -> (wv as? Map<*, *>)?.forEach { (key, value) ->
-                                                        if (key?.toString()?.lowercase() == "host") {
-                                                            bean.host = value?.toString()
-                                                        }
-                                                    }
+                                                    "headers" -> consumeHeadersMap(wv as? Map<*, *>)
 
                                                     "host" -> if (bean.host.isNullOrBlank()) {
-                                                        bean.host = wv?.toString()
+                                                        bean.host = wv?.toString()?.trim()?.replace("\r", "")?.replace("\n", "")
                                                     }
 
                                                     "path" -> bean.path = wv?.toString()
@@ -1248,6 +1343,9 @@ object RawUpdater : GroupUpdater() {
                                                 }
                                             }
                                         }
+                                        if (extraHeaders.isNotEmpty()) {
+                                            bean.headers = extraHeaders.entries.joinToString("\n") { (k, v) -> "$k: $v" }
+                                        }
                                     }
 
                                     "h2" -> {
@@ -1265,23 +1363,30 @@ object RawUpdater : GroupUpdater() {
 
                                     "http" -> {
                                         (proxy["http-opts"] as? Map<*, *>)?.also { http ->
+                                            val extraHeaders = LinkedHashMap<String, String>()
                                             for ((hk, hv) in http) {
                                                 when (hk?.toString()) {
                                                     "method" -> bean.httpMethod = hv?.toString()
                                                     "path" -> bean.path = (hv as? List<*>)?.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }?.firstOrNull()
                                                         ?: hv?.toString()
-
-                                                    "headers" -> {
-                                                        (hv as? Map<*, *>)?.forEach { (key, value) ->
-                                                            if (key?.toString()?.lowercase() == "host") {
-                                                                bean.host = when (value) {
-                                                                    is List<*> -> value.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }.joinToString(",")
-                                                                    else -> value?.toString()
-                                                                }
-                                                            }
+                                                    "headers" -> (hv as? Map<*, *>)?.forEach { (rk, rv) ->
+                                                        val k = rk?.toString()?.trim()?.replace("\r", "")?.replace("\n", "").orEmpty()
+                                                        if (k.isEmpty()) return@forEach
+                                                        val v = when (rv) {
+                                                            is List<*> -> rv.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }.joinToString(",")
+                                                            else -> rv?.toString()?.trim().orEmpty()
+                                                        }.replace("\r", "").replace("\n", "")
+                                                        if (v.isEmpty()) return@forEach
+                                                        if (k.equals("host", ignoreCase = true)) {
+                                                            bean.host = v
+                                                        } else {
+                                                            extraHeaders[k] = v
                                                         }
                                                     }
                                                 }
+                                            }
+                                            if (extraHeaders.isNotEmpty()) {
+                                                bean.headers = extraHeaders.entries.joinToString("\n") { (k, v) -> "$k: $v" }
                                             }
                                         }
                                     }
@@ -1313,7 +1418,7 @@ object RawUpdater : GroupUpdater() {
                                     when (rawKey?.toString()?.replace("_", "-")) {
                                         "name" -> bean.name = rawVal.toString()
                                         "server" -> bean.serverAddress = rawVal.toString().trim().removeSurrounding("[", "]")
-                                        "port" -> bean.serverPort = rawVal.toString().toIntOrNull() ?: 443
+                                        "port" -> bean.serverPort = rawVal.toString().toIntOrNull()?.takeIf { it in 1..65535 } ?: return@runCatching
                                         "psk" -> bean.psk = rawVal.toString()
                                         "userkey", "user-key" -> bean.userkey = rawVal.toString()
                                         "version" -> bean.version = rawVal.toString().toIntOrNull() ?: 4
@@ -1358,7 +1463,7 @@ object RawUpdater : GroupUpdater() {
                                 }
                                 if (bean.serverAddress.isNullOrBlank()) return@runCatching
                                 if (bean.username.isNullOrBlank() || bean.password.isNullOrBlank()) return@runCatching
-                                if ((bean.serverPort ?: 0) <= 0 && bean.portRange.isNullOrBlank()) return@runCatching
+                                if ((bean.serverPort ?: 0) !in 1..65535 && bean.portRange.isNullOrBlank()) return@runCatching
                                 proxies.add(bean)
                             }
 
@@ -1369,7 +1474,7 @@ object RawUpdater : GroupUpdater() {
                                     when (rawKey?.toString()?.replace("_", "-")) {
                                         "name" -> bean.name = rawVal.toString()
                                         "server" -> bean.serverAddress = rawVal.toString().trim().removeSurrounding("[", "]")
-                                        "port" -> bean.serverPort = rawVal.toString().toIntOrNull() ?: 443
+                                        "port" -> bean.serverPort = rawVal.toString().toIntOrNull()?.takeIf { it in 1..65535 } ?: return@runCatching
                                         "uuid" -> bean.uuid = rawVal.toString()
                                         "password" -> bean.password = rawVal.toString()
                                         "sni", "servername" -> bean.sni = rawVal.toString()
@@ -1389,7 +1494,7 @@ object RawUpdater : GroupUpdater() {
                                     when (rawKey?.toString()?.replace("_", "-")) {
                                         "name" -> bean.name = rawVal.toString()
                                         "server" -> bean.serverAddress = rawVal.toString().trim().removeSurrounding("[", "]")
-                                        "port" -> bean.serverPort = rawVal.toString().toIntOrNull() ?: 443
+                                        "port" -> bean.serverPort = rawVal.toString().toIntOrNull()?.takeIf { it in 1..65535 } ?: return@runCatching
                                         "private-key" -> bean.privateKey = rawVal.toString()
                                         "public-key", "endpoint-public-key" -> bean.publicKey = rawVal.toString()
                                         "ip", "local-address" -> bean.localAddress = rawVal.toString()
@@ -1411,6 +1516,9 @@ object RawUpdater : GroupUpdater() {
                                     }
                                 }
                                 if (bean.serverAddress.isNullOrBlank()) return@runCatching
+                                if (proxy.hasCertSha256Pin()) {
+                                    bean.allowInsecure = false
+                                }
                                 proxies.add(bean)
                             }
 
@@ -1422,7 +1530,7 @@ object RawUpdater : GroupUpdater() {
                                     when (rawKey?.toString()?.replace("_", "-")) {
                                         "name" -> bean.name = rawVal.toString()
                                         "server" -> bean.serverAddress = rawVal.toString().trim().removeSurrounding("[", "]")
-                                        "port" -> bean.serverPort = rawVal.toString().toIntOrNull() ?: return@runCatching
+                                        "port" -> bean.serverPort = rawVal.toString().toIntOrNull()?.takeIf { it in 1..65535 } ?: return@runCatching
                                         "password" -> bean.password = rawVal.toString()
                                         "client-fingerprint" -> {
                                             explicitClientFpSpecified = true
@@ -1568,6 +1676,8 @@ object RawUpdater : GroupUpdater() {
                                 val bean = HysteriaBean()
                                 bean.protocolVersion = 2
                                 var hopPorts = ""
+                                var obfsType = ""
+                                var obfsPassword = ""
                                 for ((rawKey, rawVal) in proxy) {
                                     if (rawVal == null) continue
                                     when (rawKey?.toString()?.replace("_", "-")) {
@@ -1579,7 +1689,8 @@ object RawUpdater : GroupUpdater() {
                                             bean.hopInterval = it
                                         }
 
-                                        "obfs-password" -> bean.obfuscation = rawVal.toString()
+                                        "obfs" -> obfsType = rawVal.toString().trim().lowercase()
+                                        "obfs-password" -> obfsPassword = rawVal.toString()
 
                                         "password" -> bean.authPayload = rawVal.toString()
 
@@ -1596,6 +1707,13 @@ object RawUpdater : GroupUpdater() {
                                     }
                                 }
                                 if (bean.serverAddress.isNullOrBlank()) return@runCatching
+                                if (obfsType.isNotEmpty() && obfsType != "none" && obfsType != "salamander") {
+                                    skippedKnownUnsupported++
+                                    return@runCatching
+                                }
+                                if (obfsType == "salamander" && obfsPassword.isNotEmpty()) {
+                                    bean.obfuscation = obfsPassword
+                                }
                                 if (proxy.hasCertSha256Pin()) {
                                     bean.allowInsecure = false
                                 }
@@ -1617,7 +1735,7 @@ object RawUpdater : GroupUpdater() {
                                         "name" -> bean.name = rawVal.toString()
                                         "server" -> bean.serverAddress = rawVal.toString().trim().removeSurrounding("[", "]")
                                         "ip" -> ip = rawVal.toString().trim().removeSurrounding("[", "]")
-                                        "port" -> bean.serverPort = rawVal.toString().toIntOrNull() ?: return@runCatching
+                                        "port" -> bean.serverPort = rawVal.toString().toIntOrNull()?.takeIf { it in 1..65535 } ?: return@runCatching
                                         "version" -> explicitVersion = rawVal.toString().trim().toIntOrNull()
 
                                         "token" -> {
@@ -1796,13 +1914,21 @@ object RawUpdater : GroupUpdater() {
         }
         if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
             try {
+                validateJsonNestingDepth(trimmed)
                 if (trimmed.startsWith("{")) {
-                    parseSingBoxJsonOutboundsAndEndpoints(trimmed)?.let { return it }
+                    parseSingBoxJsonOutboundsAndEndpoints(trimmed, forSubscription = forSubscription)?.let {
+                        return if (forSubscription) sanitizeSubscriptionBeans(it) else it
+                    }
                 }
                 val json = JSONTokener(trimmed).nextValue()
-                return parseJSON(json, forSubscription = forSubscription)
+                val parsed = parseJSON(json, forSubscription = forSubscription)
+                return if (forSubscription) sanitizeSubscriptionBeans(parsed) else parsed
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: StackOverflowError) {
+                if (forSubscription) {
+                    throw IllegalStateException("Malformed JSON subscription: nesting depth exceeded", e)
+                }
             } catch (e: Exception) {
                 if (forSubscription) {
                     throw IllegalStateException("Malformed JSON subscription: ${e.message}", e)
@@ -1840,8 +1966,9 @@ object RawUpdater : GroupUpdater() {
 
         if (isExplicitPlainText) {
             try {
-                return parseProxies(text, forSubscription = forSubscription)
-                    .takeIf { it.isNotEmpty() } ?: error("Not found")
+                val parsed = parseProxies(text, forSubscription = forSubscription)
+                val safe = if (forSubscription) sanitizeSubscriptionBeans(parsed) else parsed
+                return safe.takeIf { it.isNotEmpty() } ?: error("Not found")
             } catch (e: SubscriptionFoundException) {
                 throw e
             } catch (e: SubscriptionParseException) {
@@ -1855,9 +1982,9 @@ object RawUpdater : GroupUpdater() {
             if (forSubscription && isLikelyHtmlDocument(decoded)) {
                 error("HTML response cannot be imported as a subscription")
             }
-            return parseProxies(decoded, forSubscription = forSubscription)
-                .takeIf { it.isNotEmpty() }
-                ?: error("Not found")
+            val parsed = parseProxies(decoded, forSubscription = forSubscription)
+            val safe = if (forSubscription) sanitizeSubscriptionBeans(parsed) else parsed
+            return safe.takeIf { it.isNotEmpty() } ?: error("Not found")
         } catch (e: SubscriptionFoundException) {
             throw e
         } catch (e: SubscriptionParseException) {
@@ -1867,8 +1994,9 @@ object RawUpdater : GroupUpdater() {
         }
 
         try {
-            return parseProxies(text, forSubscription = forSubscription)
-                .takeIf { it.isNotEmpty() } ?: error("Not found")
+            val parsed = parseProxies(text, forSubscription = forSubscription)
+            val safe = if (forSubscription) sanitizeSubscriptionBeans(parsed) else parsed
+            return safe.takeIf { it.isNotEmpty() } ?: error("Not found")
         } catch (e: SubscriptionFoundException) {
             throw e
         } catch (e: SubscriptionParseException) {
@@ -1919,31 +2047,61 @@ object RawUpdater : GroupUpdater() {
         }
     }
 
+    private fun parseWireGuardIniSections(conf: String): Map<String, List<Map<String, List<String>>>> {
+        val sections = LinkedHashMap<String, MutableList<LinkedHashMap<String, MutableList<String>>>>()
+        var currentSection: LinkedHashMap<String, MutableList<String>>? = null
+        var lineCount = 0
+        for (rawLine in conf.lineSequence()) {
+            lineCount++
+            if (lineCount > 10_000) error("WireGuard configuration exceeds maximum line count")
+            val commentIdx = rawLine.indexOfAny(charArrayOf('#', ';'))
+            val trimmed = (if (commentIdx >= 0) rawLine.substring(0, commentIdx) else rawLine).trim()
+            if (trimmed.isEmpty()) continue
+            if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+                val sectionName = trimmed.substring(1, trimmed.length - 1).trim()
+                if (sectionName.isNotEmpty()) {
+                    val map = LinkedHashMap<String, MutableList<String>>()
+                    sections.getOrPut(sectionName) { ArrayList() }.add(map)
+                    currentSection = map
+                }
+                continue
+            }
+            val eqIdx = trimmed.indexOf('=')
+            if (eqIdx <= 0 || currentSection == null) continue
+            val key = trimmed.substring(0, eqIdx).trim()
+            val value = trimmed.substring(eqIdx + 1).trim()
+            if (key.isNotEmpty()) {
+                currentSection.getOrPut(key) { ArrayList() }.add(value)
+            }
+        }
+        return sections
+    }
+
     fun parseWireGuard(conf: String): List<WireGuardBean> {
-        val ini = Ini(StringReader(conf))
-        val iface = ini["Interface"] ?: error("Missing 'Interface' selection")
+        val sections = parseWireGuardIniSections(conf)
+        val iface = sections["Interface"]?.firstOrNull() ?: error("Missing 'Interface' selection")
         val bean = WireGuardBean().applyDefaultValues()
-        val localAddresses = iface.getAll("Address")
+        val localAddresses = iface["Address"]
         if (localAddresses.isNullOrEmpty()) error("Empty address in 'Interface' selection")
-        bean.localAddress = localAddresses.flatMap { it.split(",") }.joinToString("\n")
-        bean.privateKey = iface["PrivateKey"]
-        iface["MTU"]?.toIntOrNull()?.let { bean.mtu = it }
-        val peers = ini.getAll("Peer")
+        bean.localAddress = localAddresses.flatMap { it.split(",") }.map { it.trim() }.filter { it.isNotEmpty() }.joinToString("\n")
+        bean.privateKey = iface["PrivateKey"]?.lastOrNull()
+        iface["MTU"]?.lastOrNull()?.toIntOrNull()?.let { bean.mtu = it }
+        val peers = sections["Peer"]
         if (peers.isNullOrEmpty()) error("Missing 'Peer' selections")
         val beans = mutableListOf<WireGuardBean>()
         for (peer in peers) {
-            val endpoint = peer["Endpoint"]
+            val endpoint = peer["Endpoint"]?.lastOrNull()
             if (endpoint.isNullOrBlank() || !endpoint.contains(":")) {
                 continue
             }
 
             val peerBean = bean.clone()
             peerBean.serverAddress = endpoint.substringBeforeLast(":").trim().removeSurrounding("[", "]")
-            peerBean.serverPort = endpoint.substringAfterLast(":").trim().toIntOrNull() ?: continue
-            peerBean.peerPublicKey = peer["PublicKey"] ?: continue
-            peerBean.peerPreSharedKey = peer["PresharedKey"]
+            peerBean.serverPort = endpoint.substringAfterLast(":").trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: continue
+            peerBean.peerPublicKey = peer["PublicKey"]?.lastOrNull() ?: continue
+            peerBean.peerPreSharedKey = peer["PresharedKey"]?.lastOrNull()
             // Collect all AllowedIPs entries across repeated INI lines (matches Address handling).
-            val allowedIpsEntries = peer.getAll("AllowedIPs")
+            val allowedIpsEntries = peer["AllowedIPs"]
                 ?.flatMap { it.split(",") }
                 ?.map { it.trim() }
                 ?.filter { it.isNotEmpty() }
@@ -1951,7 +2109,7 @@ object RawUpdater : GroupUpdater() {
             if (allowedIpsEntries.isNotEmpty()) {
                 peerBean.allowedIps = allowedIpsEntries.joinToString(",")
             }
-            peer["PersistentKeepalive"]?.trim()?.toIntOrNull()?.takeIf { it in 1..65535 }?.let {
+            peer["PersistentKeepalive"]?.lastOrNull()?.trim()?.toIntOrNull()?.takeIf { it in 1..65535 }?.let {
                 peerBean.persistentKeepalive = it
             }
             beans.add(peerBean.applyDefaultValues())
@@ -1960,7 +2118,29 @@ object RawUpdater : GroupUpdater() {
         return beans
     }
 
-    internal fun parseSingBoxJsonOutboundsAndEndpoints(rawJson: String): List<AbstractBean>? {
+    private fun sanitizeSingBoxOutboundJsonObject(entry: com.google.gson.JsonObject, forSubscription: Boolean): com.google.gson.JsonObject {
+        if (!forSubscription) return entry
+        val copy = entry.deepCopy()
+        for (field in SUBSCRIPTION_STRIPPED_OUTBOUND_FIELDS) {
+            copy.remove(field)
+        }
+        return copy
+    }
+
+    private fun sanitizeSingBoxOutboundOrgJson(entry: JSONObject, forSubscription: Boolean): JSONObject {
+        if (!forSubscription) return entry
+        val copy = JSONObject(entry.toString())
+        for (field in SUBSCRIPTION_STRIPPED_OUTBOUND_FIELDS) {
+            copy.remove(field)
+        }
+        return copy
+    }
+
+    internal fun parseSingBoxJsonOutboundsAndEndpoints(
+        rawJson: String,
+        forSubscription: Boolean = false,
+    ): List<AbstractBean>? {
+        validateJsonNestingDepth(rawJson)
         val elem = com.google.gson.JsonParser.parseString(rawJson)
         if (!elem.isJsonObject) return null
         val obj = elem.asJsonObject
@@ -1971,11 +2151,12 @@ object RawUpdater : GroupUpdater() {
             if (!item.isJsonObject) return@forEach
             val entry = item.asJsonObject
             val ty = entry.get("type")?.takeIf { it.isJsonPrimitive }?.asString?.lowercase()
-            if (!ty.isNullOrBlank() && ty !in setOf("dns", "block", "direct", "selector", "urltest")) {
+            if (!ty.isNullOrBlank() && ty !in EXCLUDED_SINGBOX_OUTBOUND_TYPES) {
+                val safeEntry = sanitizeSingBoxOutboundJsonObject(entry, forSubscription)
                 results.add(ConfigBean().apply {
                     applyDefaultValues()
                     type = 1
-                    config = prettyGson.toJson(entry)
+                    config = prettyGson.toJson(safeEntry)
                     name = entry.get("tag")?.takeIf { it.isJsonPrimitive }?.asString
                 })
             }
@@ -1985,10 +2166,11 @@ object RawUpdater : GroupUpdater() {
             val entry = item.asJsonObject
             val ty = entry.get("type")?.takeIf { it.isJsonPrimitive }?.asString?.lowercase()
             if (ty == "wireguard" || ty == "tailscale") {
+                val safeEntry = sanitizeSingBoxOutboundJsonObject(entry, forSubscription)
                 results.add(ConfigBean().apply {
                     applyDefaultValues()
                     type = 1
-                    config = prettyGson.toJson(entry)
+                    config = prettyGson.toJson(safeEntry)
                     name = entry.get("tag")?.takeIf { it.isJsonPrimitive }?.asString
                 })
             }
@@ -1996,9 +2178,12 @@ object RawUpdater : GroupUpdater() {
         return results
     }
 
-    fun parseJSON(json: Any): List<AbstractBean> = parseJSON(json, forSubscription = false)
+    fun parseJSON(json: Any): List<AbstractBean> = parseJSON(json, forSubscription = false, depth = 0)
 
-    internal fun parseJSON(json: Any, forSubscription: Boolean): List<AbstractBean> {
+    internal fun parseJSON(json: Any, forSubscription: Boolean, depth: Int = 0): List<AbstractBean> {
+        if (depth > MAX_JSON_NESTING_DEPTH) {
+            throw IllegalArgumentException("JSON nesting depth exceeds limit ($MAX_JSON_NESTING_DEPTH)")
+        }
         val proxies = ArrayList<AbstractBean>()
 
         if (json is JSONObject) {
@@ -2048,13 +2233,12 @@ object RawUpdater : GroupUpdater() {
                         ?.filterIsInstance<JSONObject>()
                         ?.forEach { obj ->
                             val ty = obj.getStr("type")?.lowercase()
-                            if (!ty.isNullOrBlank() &&
-                                ty !in setOf("dns", "block", "direct", "selector", "urltest")
-                            ) {
+                            if (!ty.isNullOrBlank() && ty !in EXCLUDED_SINGBOX_OUTBOUND_TYPES) {
+                                val safeObj = sanitizeSingBoxOutboundOrgJson(obj, forSubscription)
                                 results.add(ConfigBean().apply {
                                     applyDefaultValues()
                                     type = 1
-                                    config = obj.toStringPretty()
+                                    config = safeObj.toStringPretty()
                                     name = obj.getStr("tag")
                                 })
                             }
@@ -2064,10 +2248,11 @@ object RawUpdater : GroupUpdater() {
                         ?.forEach { obj ->
                             val ty = obj.getStr("type")?.lowercase()
                             if (ty == "wireguard" || ty == "tailscale") {
+                                val safeObj = sanitizeSingBoxOutboundOrgJson(obj, forSubscription)
                                 results.add(ConfigBean().apply {
                                     applyDefaultValues()
                                     type = 1
-                                    config = obj.toStringPretty()
+                                    config = safeObj.toStringPretty()
                                     name = obj.getStr("tag")
                                 })
                             }
@@ -2076,17 +2261,22 @@ object RawUpdater : GroupUpdater() {
                 }
 
                 json.has("server") && json.has("server_port") -> {
-                    return listOf(ConfigBean().applyDefaultValues().apply {
-                        type = 1
-                        config = json.toStringPretty()
-                    })
+                    val ty = json.getStr("type")?.lowercase()
+                    if (!ty.isNullOrBlank() && ty !in EXCLUDED_SINGBOX_OUTBOUND_TYPES) {
+                        val safeObj = sanitizeSingBoxOutboundOrgJson(json, forSubscription)
+                        return listOf(ConfigBean().applyDefaultValues().apply {
+                            type = 1
+                            config = safeObj.toStringPretty()
+                            name = json.getStr("tag")
+                        })
+                    }
                 }
             }
         } else if (json is JSONArray) {
             for (index in 0 until json.length()) {
                 val item = json.opt(index)
                 if (item != null && isJsonObjectValid(item)) {
-                    proxies.addAll(parseJSON(item, forSubscription = forSubscription))
+                    proxies.addAll(parseJSON(item, forSubscription = forSubscription, depth = depth + 1))
                 } else if (forSubscription) {
                     error("Malformed JSON array subscription entry at index $index")
                 }

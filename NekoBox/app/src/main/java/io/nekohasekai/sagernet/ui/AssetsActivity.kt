@@ -398,7 +398,9 @@ class AssetsActivity : ThemedActivity() {
 
             if (tagName.isNotEmpty() && tagName == localVersion) {
                 onMainDispatcher {
-                    snackbar(R.string.route_asset_no_update).show()
+                    if (!isFinishing && !isDestroyed) {
+                        snackbar(R.string.route_asset_no_update).show()
+                    }
                 }
                 return
             }
@@ -459,11 +461,13 @@ class AssetsActivity : ThemedActivity() {
             adapter.reloadAssets()
 
             onMainDispatcher {
-                val bar = snackbar(R.string.route_asset_updated)
-                if (DataStore.serviceState.started) {
-                    bar.setAction(R.string.apply) { SagerNet.reloadService() }
+                if (!isFinishing && !isDestroyed) {
+                    val bar = snackbar(R.string.route_asset_updated)
+                    if (DataStore.serviceState.started) {
+                        bar.setAction(R.string.apply) { SagerNet.reloadService() }
+                    }
+                    bar.show()
                 }
-                bar.show()
             }
         } finally {
             client.close()

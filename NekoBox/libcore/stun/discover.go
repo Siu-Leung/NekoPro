@@ -140,6 +140,10 @@ func (c *Client) discover(conn net.PacketConn, addr *net.UDPAddr) (_ NATType, _ 
 		c.logger.Debugf("ResolveUDPAddr error: %v", err)
 		return NATError, mappedAddr, err, fakeFullCone
 	}
+	if err := validateFollowupSTUNAddr(addr, caddr); err != nil {
+		c.logger.Debugf("Rejected changedAddr: %v", err)
+		return NATError, mappedAddr, err, fakeFullCone
+	}
 	resp, err = c.test1(conn, caddr)
 	if err != nil {
 		return NATError, mappedAddr, err, fakeFullCone
@@ -189,6 +193,32 @@ func (c *Client) discover(conn net.PacketConn, addr *net.UDPAddr) (_ NATType, _ 
 	return NATSymmetric, mappedAddr, nil, fakeFullCone
 }
 
+func isPublicSTUNIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return false
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		// Reject 0.0.0.0/8, CGNAT 100.64.0.0/10, FakeIP/benchmark 198.18.0.0/15, and multicast/reserved/broadcast 224.0.0.0/3.
+		if ip4[0] == 0 || ip4[0] >= 224 || (ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127) || (ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19)) {
+			return false
+		}
+	}
+	return true
+}
+
+func validateFollowupSTUNAddr(initial, followup *net.UDPAddr) error {
+	if followup == nil || followup.IP == nil || followup.Port <= 0 || followup.Port > 65535 {
+		return errors.New("Server error: invalid follow-up STUN address.")
+	}
+	if initial != nil && isPublicSTUNIP(initial.IP) && !isPublicSTUNIP(followup.IP) {
+		return errors.New("Server error: follow-up STUN address points to non-public IP.")
+	}
+	return nil
+}
+
 func (c *Client) behaviorTest(conn net.PacketConn, addr *net.UDPAddr) (*NATBehavior, error) {
 	natBehavior := &NATBehavior{}
 
@@ -228,6 +258,9 @@ func (c *Client) behaviorTest(conn net.PacketConn, addr *net.UDPAddr) (*NATBehav
 		return nil, errors.New("Server error: invalid other address.")
 	}
 	tmpAddr := &net.UDPAddr{IP: otherIP, Port: addr.Port}
+	if err := validateFollowupSTUNAddr(addr, tmpAddr); err != nil {
+		return nil, err
+	}
 	resp2, err := c.test(conn, tmpAddr)
 	if err != nil {
 		return nil, err
@@ -249,6 +282,9 @@ func (c *Client) behaviorTest(conn net.PacketConn, addr *net.UDPAddr) (*NATBehav
 	if natBehavior.MappingType == BehaviorTypeUnknown {
 		c.logger.Debugln("Do Test3")
 		tmpAddr.Port = int(otherAddr.Port())
+		if err := validateFollowupSTUNAddr(addr, tmpAddr); err != nil {
+			return nil, err
+		}
 		resp3, err := c.test(conn, tmpAddr)
 		if err != nil {
 			return nil, err

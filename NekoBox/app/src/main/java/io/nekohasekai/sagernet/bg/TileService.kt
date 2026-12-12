@@ -126,7 +126,30 @@ class TileService : BaseTileService(), SagerConnection.Callback {
         val state = BaseService.State.values().getOrNull(stateOrdinal) ?: return
         when {
             state.canStop -> SagerNet.stopService()
-            state == BaseService.State.Stopped -> SagerNet.startService()
+            state == BaseService.State.Stopped -> {
+                if (io.nekohasekai.sagernet.database.DataStore.serviceMode == io.nekohasekai.sagernet.Key.MODE_VPN &&
+                    android.net.VpnService.prepare(this) != null
+                ) {
+                    val intent = android.content.Intent(
+                        this,
+                        io.nekohasekai.sagernet.ui.VpnRequestActivity::class.java,
+                    ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                    if (android.os.Build.VERSION.SDK_INT >= 34) {
+                        val pending = android.app.PendingIntent.getActivity(
+                            this,
+                            0,
+                            intent,
+                            android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT,
+                        )
+                        startActivityAndCollapse(pending)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        startActivityAndCollapse(intent)
+                    }
+                } else {
+                    SagerNet.startService()
+                }
+            }
         }
     }
 }

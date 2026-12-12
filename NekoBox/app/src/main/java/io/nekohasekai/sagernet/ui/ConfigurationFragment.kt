@@ -294,6 +294,13 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
         return if (::adapter.isInitialized) adapter.groupFragments[groupId] else null
     }
 
+    internal fun detachGroupFragment(groupId: Long, fragment: GroupFragment) {
+        if (!::adapter.isInitialized) return
+        if (adapter.groupFragments[groupId] === fragment) {
+            adapter.groupFragments.remove(groupId)
+        }
+    }
+
     fun getCurrentGroupFragment(): GroupFragment? {
         return try {
             findGroupFragment(DataStore.selectedGroup)
@@ -550,6 +557,9 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
 
     override fun onPreferenceDataStoreChanged(store: PreferenceDataStore, key: String) {
         runOnMainDispatcher {
+            if (!isAdded || view == null || !::adapter.isInitialized || !::groupPager.isInitialized) {
+                return@runOnMainDispatcher
+            }
             // editingGroup
             if (key == Key.PROFILE_GROUP) {
                 val targetId = DataStore.editingGroup
@@ -2690,11 +2700,13 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
 
         var selectedGroupIndex = 0
         var groupList: ArrayList<ProxyGroup> = ArrayList()
+        @Volatile
+        private var groupListSnapshot: List<ProxyGroup> = emptyList()
         var groupFragments: HashMap<Long, GroupFragment> = HashMap()
 
         fun reload(now: Boolean = false) {
 
-            if (!select) {
+            if (!select && ::groupPager.isInitialized) {
                 groupPager.unregisterOnPageChangeCallback(updateSelectedCallback)
             }
 
@@ -2710,24 +2722,37 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                     }
                 }
 
+                val currentGroups = groupListSnapshot
                 var selectedGroup = selectedItem?.groupId ?: DataStore.currentGroupId()
                 var set = false
                 if (selectedGroup > 0L) {
                     selectedGroupIndex = newGroupList.indexOfFirst { it.id == selectedGroup }
-                    set = true
-                } else if (groupList.size == 1) {
-                    selectedGroup = groupList[0].id
+                    set = selectedGroupIndex >= 0
+                } else if (currentGroups.size == 1) {
+                    selectedGroup = currentGroups[0].id
                     if (DataStore.selectedGroup != selectedGroup) {
                         DataStore.selectedGroup = selectedGroup
                     }
                 }
 
-                val runFunc = if (now) activity?.let { it::runOnUiThread } else groupPager::post
+                val runFunc = if (now) {
+                    activity?.let { it::runOnUiThread }
+                } else if (::groupPager.isInitialized) {
+                    groupPager::post
+                } else {
+                    null
+                }
                 if (runFunc != null) {
                     runFunc {
+                        if (!isAdded || view == null || !::groupPager.isInitialized || !::tabLayout.isInitialized) {
+                            return@runFunc
+                        }
                         groupList = newGroupList
+                        groupListSnapshot = newGroupList.toList()
                         notifyDataSetChanged()
-                        if (set) groupPager.setCurrentItem(selectedGroupIndex, false)
+                        if (set && selectedGroupIndex in groupList.indices) {
+                            groupPager.setCurrentItem(selectedGroupIndex, false)
+                        }
                         val hideTab = groupList.size < 2
                         tabLayout.isGone = hideTab
                         groupTabDivider?.isGone = hideTab
@@ -2768,10 +2793,14 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
 
         override suspend fun groupAdd(group: ProxyGroup) {
             tabLayout.post {
+                if (!isAdded || view == null) return@post
                 groupList.add(group)
+                groupListSnapshot = groupList.toList()
 
                 if (groupList.any { !it.ungrouped }) tabLayout.post {
-                    tabLayout.visibility = View.VISIBLE
+                    if (isAdded && view != null) {
+                        tabLayout.visibility = View.VISIBLE
+                    }
                 }
 
                 notifyItemInserted(groupList.size - 1)
@@ -2781,18 +2810,23 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
 
         override suspend fun groupRemoved(groupId: Long) {
             tabLayout.post {
+                if (!isAdded || view == null) return@post
                 val index = groupList.indexOfFirst { it.id == groupId }
                 if (index < 0) return@post
                 groupList.removeAt(index)
+                groupListSnapshot = groupList.toList()
+                groupFragments.remove(groupId)
                 notifyItemRemoved(index)
             }
         }
 
         override suspend fun groupUpdated(group: ProxyGroup) {
             tabLayout.post {
+                if (!isAdded || view == null) return@post
                 val index = groupList.indexOfFirst { it.id == group.id }
                 if (index < 0) return@post
                 groupList[index] = group
+                groupListSnapshot = groupList.toList()
                 tabLayout.getTabAt(index)?.text = group.displayName()
             }
         }
@@ -2800,7 +2834,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
         override suspend fun groupUpdated(groupId: Long) = Unit
 
         override suspend fun onAdd(profile: ProxyEntity) {
-            if (groupList.find { it.id == profile.groupId } == null) {
+            if (groupListSnapshot.find { it.id == profile.groupId } == null) {
                 DataStore.selectedGroup = profile.groupId
                 reload()
             }
@@ -2811,7 +2845,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
         override suspend fun onUpdated(profile: ProxyEntity, noTraffic: Boolean) = Unit
 
         override suspend fun onRemoved(groupId: Long, profileId: Long) {
-            val group = groupList.find { it.id == groupId } ?: return
+            val group = groupListSnapshot.find { it.id == groupId } ?: return
             if (group.ungrouped && SagerDatabase.proxyDao.countByGroup(groupId) == 0L) {
                 reload()
             }
@@ -3021,6 +3055,8 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
             }
         }
 
+        private var itemTouchHelper: ItemTouchHelper? = null
+
         override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
             if (!::proxyGroup.isInitialized) return
 
@@ -3028,6 +3064,8 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                 ProfileManager.removeListener(it)
                 GroupManager.removeListener(it)
             }
+            itemTouchHelper?.attachToRecyclerView(null)
+            itemTouchHelper = null
             configurationListView = view.findViewById(R.id.configuration_list)
             applyLayoutMode()
             adapter = ConfigurationAdapter()
@@ -3040,7 +3078,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                 val hostActivity = activity as? MainActivity ?: return
                 undoManager = UndoSnackbarManager(hostActivity, adapter!!)
 
-                ItemTouchHelper(object : ItemTouchHelper.SimpleCallback(
+                itemTouchHelper = ItemTouchHelper(object : ItemTouchHelper.SimpleCallback(
                     ItemTouchHelper.UP or ItemTouchHelper.DOWN, ItemTouchHelper.START
                 ) {
                     override fun getSwipeDirs(
@@ -3090,13 +3128,22 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                         super.clearView(recyclerView, viewHolder)
                         adapter?.commitMove()
                     }
-                }).attachToRecyclerView(configurationListView)
+                }).also {
+                    it.attachToRecyclerView(configurationListView)
+                }
 
             }
 
         }
 
+        private fun detachFromParentGroupMap() {
+            if (!::proxyGroup.isInitialized) return
+            (parentFragment as? ConfigurationFragment)?.detachGroupFragment(proxyGroup.id, this)
+        }
+
         override fun onDestroyView() {
+            itemTouchHelper?.attachToRecyclerView(null)
+            itemTouchHelper = null
             adapter?.let {
                 ProfileManager.removeListener(it)
                 GroupManager.removeListener(it)
@@ -3108,10 +3155,13 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
         }
 
         override fun onDestroy() {
+            itemTouchHelper?.attachToRecyclerView(null)
+            itemTouchHelper = null
             adapter?.let {
                 ProfileManager.removeListener(it)
                 GroupManager.removeListener(it)
             }
+            detachFromParentGroupMap()
 
             super.onDestroy()
 

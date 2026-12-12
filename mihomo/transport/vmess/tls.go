@@ -22,6 +22,7 @@ type TLSConfig struct {
 	NameCertVerify    string
 	FingerPrint       string
 	CustomCA          string
+	CustomCAOnly      bool
 	Certificate       string
 	PrivateKey        string
 	ClientFingerprint string
@@ -45,6 +46,7 @@ func (cfg *TLSConfig) ToStdConfig() (*tls.Config, error) {
 		Fingerprint:    cfg.FingerPrint,
 		NameCertVerify: cfg.NameCertVerify,
 		CustomCA:       cfg.CustomCA,
+		CustomCAOnly:   cfg.CustomCAOnly,
 		Certificate:    cfg.Certificate,
 		PrivateKey:     cfg.PrivateKey,
 	})

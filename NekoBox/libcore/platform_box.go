@@ -316,7 +316,9 @@ func (w *boxPlatformLogWriterWrapper) WriteMessage(level sblog.Level, message st
 	if !strings.HasSuffix(cleaned, "\n") {
 		cleaned += "\n"
 	}
-	_, _ = neko_log.LogWriter.Write([]byte(cleaned))
+	if lw := neko_log.GetLogWriter(); lw != nil {
+		_, _ = lw.Write([]byte(cleaned))
+	}
 }
 
 // stripAnsiEscapeCodes removes VT100/ANSI CSI escape sequences (e.g. "\x1b[38;5;193m", "\x1b[0m")

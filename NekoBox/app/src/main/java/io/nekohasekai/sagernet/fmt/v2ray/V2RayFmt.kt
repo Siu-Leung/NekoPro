@@ -3,6 +3,7 @@ package io.nekohasekai.sagernet.fmt.v2ray
 import com.google.gson.Gson
 import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.fmt.http.HttpBean
+import io.nekohasekai.sagernet.fmt.toUniversalLink
 import io.nekohasekai.sagernet.fmt.trojan.TrojanBean
 import io.nekohasekai.sagernet.ktx.*
 import moe.matsuri.nb4a.SingBoxOptions.*
@@ -240,7 +241,8 @@ fun StandardV2RayBean.parseDuckSoft(url: HttpUrl) {
 
     val rawSecurity = url.queryParameter("security")?.trim()?.lowercase()
     security = when {
-        rawSecurity.isNullOrBlank() -> if (this is TrojanBean) "tls" else "none"
+        this is TrojanBean -> "tls"
+        rawSecurity.isNullOrBlank() -> "none"
         rawSecurity == "reality" -> "tls"
         else -> rawSecurity
     }
@@ -271,6 +273,15 @@ fun StandardV2RayBean.parseDuckSoft(url: HttpUrl) {
             }
             url.queryParameter("sid")?.let {
                 realityShortId = it
+            }
+            url.queryParameter("ech")?.trim()?.takeIf { it.isNotEmpty() }?.let { rawEch ->
+                if (rawEch == "0" || rawEch.equals("false", ignoreCase = true)) {
+                    enableECH = false
+                    echConfig = ""
+                } else {
+                    enableECH = true
+                    echConfig = if (rawEch == "1" || rawEch.equals("true", ignoreCase = true)) "" else rawEch
+                }
             }
         }
     }
@@ -379,14 +390,21 @@ private fun tryResolveVmess4Kitsunebi(server: String): VMessBean {
         throw IllegalStateException("invalid kitsunebi format")
     }
     val arr21 = arr1[0].split(':')
-    val arr22 = arr1[1].split(':')
     if (arr21.count() != 2) {
         throw IllegalStateException("invalid kitsunebi format")
     }
+    val hostPort = arr1[1]
+    val lastColon = hostPort.lastIndexOf(':')
+    if (lastColon <= 0 || lastColon == hostPort.lastIndex) {
+        throw IllegalStateException("invalid kitsunebi format")
+    }
+    val parsedHost = hostPort.substring(0, lastColon).removeSurrounding("[", "]")
+    val parsedPort = hostPort.substring(lastColon + 1).toIntOrNull()?.takeIf { it in 1..65535 }
+        ?: throw IllegalStateException("invalid kitsunebi format")
 
     return VMessBean().apply {
-        serverAddress = arr22[0]
-        serverPort = NGUtil.parseInt(arr22[1])
+        serverAddress = parsedHost
+        serverPort = parsedPort
         uuid = arr21[1]
         encryption = arr21[0]
         if (indexSplit < 0) return@apply
@@ -545,6 +563,10 @@ fun VMessBean.toV2rayN(): String {
 fun StandardV2RayBean.toUriVMessVLESSTrojan(isTrojan: Boolean): String {
     // VMess
     if (this is VMessBean && !isVLESS) {
+        // v2rayN JSON cannot represent Reality keys or ECH; fall back to universal link to avoid silent downgrade/corruption.
+        if (isTLS() && (!realityPubKey.isNullOrBlank() || enableECH == true)) {
+            return toUniversalLink()
+        }
         return toV2rayN()
     }
 
@@ -629,6 +651,10 @@ fun StandardV2RayBean.toUriVMessVLESSTrojan(isTrojan: Boolean): String {
                 if (utlsFingerprint!!.isNotBlank()) {
                     builder.addQueryParameter("fp", utlsFingerprint!!)
                 }
+                if (enableECH == true) {
+                    val rawEch = echConfig?.trim().orEmpty()
+                    builder.addQueryParameter("ech", if (rawEch.isNotEmpty()) rawEch else "1")
+                }
                 if (realityPubKey!!.isNotBlank()) {
                     builder.setQueryParameter("security", "reality")
                     builder.addQueryParameter("pbk", realityPubKey!!)
@@ -663,7 +689,50 @@ fun StandardV2RayBean.toUriVMessVLESSTrojan(isTrojan: Boolean): String {
     return builder.toLink(if (isTrojan) "trojan" else "vless")
 }
 
+private val HTTP_HEADER_NAME_REGEX = Regex("^[!#$%&'*+\\-.^_`|~0-9A-Za-z]+$")
+private val RESERVED_V2RAY_TRANSPORT_HEADERS = setOf(
+    "host",
+    "connection",
+    "upgrade",
+    "sec-websocket-key",
+    "sec-websocket-version",
+    "content-length",
+    "transfer-encoding",
+)
+
+private fun sanitizeHttpHeaderValue(raw: String?): String? {
+    val trimmed = raw?.trim().orEmpty()
+    if (trimmed.isEmpty()) return null
+    for (ch in trimmed) {
+        if ((ch.code < 0x20 && ch != '\t') || ch.code == 0x7F) return null
+    }
+    return trimmed
+}
+
+internal fun parseV2RayCustomHeaders(raw: String?): Map<String, String> {
+    if (raw.isNullOrBlank()) return emptyMap()
+    val result = LinkedHashMap<String, String>()
+    val canonicalKeyByLower = HashMap<String, String>()
+    for (line in raw.lineSequence()) {
+        val trimmed = line.trim()
+        if (trimmed.isEmpty()) continue
+        val sep = trimmed.indexOf(':')
+        if (sep <= 0) continue
+        val key = trimmed.substring(0, sep).trim()
+        if (!HTTP_HEADER_NAME_REGEX.matches(key)) continue
+        val lower = key.lowercase()
+        if (lower in RESERVED_V2RAY_TRANSPORT_HEADERS) continue
+        val value = sanitizeHttpHeaderValue(trimmed.substring(sep + 1)) ?: continue
+        canonicalKeyByLower.remove(lower)?.let { prevKey -> result.remove(prevKey) }
+        canonicalKeyByLower[lower] = key
+        result[key] = value
+    }
+    return result
+}
+
 fun buildSingBoxOutboundStreamSettings(bean: StandardV2RayBean): V2RayTransportOptions? {
+    val customHeaders = parseV2RayCustomHeaders(bean.headers)
+    val sniHostFallback = if (bean.isTLS()) sanitizeHttpHeaderValue(bean.sni) else null
     when (bean.type) {
         "tcp" -> {
             return null
@@ -672,10 +741,14 @@ fun buildSingBoxOutboundStreamSettings(bean: StandardV2RayBean): V2RayTransportO
         "ws" -> {
             return V2RayTransportOptions_WebsocketOptions().apply {
                 type = "ws"
-                headers = mutableMapOf()
+                headers = linkedMapOf()
+                for ((k, v) in customHeaders) {
+                    headers[k] = v
+                }
 
-                if (bean.host!!.isNotBlank()) {
-                    headers["Host"] = bean.host!!
+                val effectiveHost = sanitizeHttpHeaderValue(bean.host) ?: sniHostFallback
+                if (!effectiveHost.isNullOrBlank()) {
+                    headers["Host"] = effectiveHost
                 }
 
                 val rawPath = bean.path.orEmpty()
@@ -731,6 +804,12 @@ fun buildSingBoxOutboundStreamSettings(bean: StandardV2RayBean): V2RayTransportO
                     host = bean.host!!.listByLineOrComma()
                 }
                 path = bean.path!!.takeIf { it.isNotBlank() } ?: "/"
+                if (customHeaders.isNotEmpty()) {
+                    headers = linkedMapOf()
+                    for ((k, v) in customHeaders) {
+                        headers[k] = v
+                    }
+                }
             }
         }
 
@@ -750,8 +829,14 @@ fun buildSingBoxOutboundStreamSettings(bean: StandardV2RayBean): V2RayTransportO
         "httpupgrade" -> {
             return V2RayTransportOptions_HTTPUpgradeOptions().apply {
                 type = "httpupgrade"
-                host = bean.host
+                host = sanitizeHttpHeaderValue(bean.host) ?: sniHostFallback
                 path = bean.path
+                if (customHeaders.isNotEmpty()) {
+                    headers = linkedMapOf()
+                    for ((k, v) in customHeaders) {
+                        headers[k] = v
+                    }
+                }
             }
         }
     }

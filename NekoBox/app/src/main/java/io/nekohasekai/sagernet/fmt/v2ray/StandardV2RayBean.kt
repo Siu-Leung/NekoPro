@@ -18,6 +18,7 @@ abstract class StandardV2RayBean : AbstractBean() {
     @JvmField var host: String? = null
     @JvmField var path: String? = null
     @JvmField var httpMethod: String? = null
+    @JvmField var headers: String? = null
     // xhttp 专用: mode = auto / packet-up / stream-up / stream-one
     @JvmField var xhttpMode: String? = null
     @JvmField var xhttpExtra: String? = null
@@ -60,6 +61,7 @@ abstract class StandardV2RayBean : AbstractBean() {
         if (JavaUtil.isNullOrBlank(host)) host = ""
         if (JavaUtil.isNullOrBlank(path)) path = ""
         if (httpMethod == null) httpMethod = ""
+        if (headers == null) headers = ""
         if (vlessEncryption == null) vlessEncryption = ""
         security = if (JavaUtil.isNullOrBlank(security)) {
             if (this is TrojanBean) "tls" else "none"
@@ -88,7 +90,7 @@ abstract class StandardV2RayBean : AbstractBean() {
     }
 
     override fun serialize(output: ByteBufferOutput) {
-        output.writeInt(9)
+        output.writeInt(10)
         super.serialize(output)
         output.writeString(uuid)
         output.writeString(encryption)
@@ -134,6 +136,7 @@ abstract class StandardV2RayBean : AbstractBean() {
         output.writeString(xhttpExtra)
         output.writeString(httpMethod)
         output.writeString(vlessEncryption)
+        output.writeString(headers)
     }
 
     override fun deserialize(input: ByteBufferInput) {
@@ -191,11 +194,11 @@ abstract class StandardV2RayBean : AbstractBean() {
             }
         } else if (version == 0) {
             val position = input.byteBuffer.position()
-            val tmpEnableECH = input.readBoolean()
+            input.readBoolean()
             val tmpPacketEncoding = input.readInt()
             input.setPosition(position)
             if (tmpPacketEncoding != 1 && tmpPacketEncoding != 2) {
-                enableECH = tmpEnableECH
+                enableECH = input.readBoolean()
                 if (enableECH == true) {
                     input.readBoolean()
                     input.readBoolean()
@@ -220,6 +223,7 @@ abstract class StandardV2RayBean : AbstractBean() {
         }
         if (version >= 8) httpMethod = input.readString()
         if (version >= 9) vlessEncryption = input.readString()
+        if (version >= 10) headers = input.readString()
     }
 
     open fun applyFeatureSettings(other: StandardV2RayBean) {
@@ -237,6 +241,7 @@ abstract class StandardV2RayBean : AbstractBean() {
         xhttpExtra = other.xhttpExtra
         httpMethod = other.httpMethod
         vlessEncryption = other.vlessEncryption
+        headers = other.headers
     }
 
     val isVLESS: Boolean

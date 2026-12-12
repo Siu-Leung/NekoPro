@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"strconv"
 	"strings"
@@ -318,10 +319,14 @@ type Range struct {
 }
 
 func (r Range) Rand() int {
-	if r.Min == r.Max {
+	if r.Min >= r.Max {
 		return r.Min
 	}
-	return r.Min + randv2.IntN(r.Max-r.Min+1)
+	span := uint64(r.Max) - uint64(r.Min)
+	if span >= uint64(math.MaxInt) {
+		return r.Min + randv2.IntN(math.MaxInt)
+	}
+	return r.Min + randv2.IntN(int(span+1))
 }
 
 func ParseRange(s string, fallback string) (Range, error) {
@@ -338,6 +343,9 @@ func parseRange(s string) (Range, error) {
 		if err != nil {
 			return Range{}, err
 		}
+		if v < 0 {
+			return Range{}, fmt.Errorf("invalid range: %s", s)
+		}
 		return Range{v, v}, nil
 	}
 	if len(parts) != 2 {
@@ -352,7 +360,7 @@ func parseRange(s string) (Range, error) {
 	if err != nil {
 		return Range{}, err
 	}
-	if minVal < 0 || maxVal < minVal {
+	if minVal < 0 || maxVal < minVal || maxVal == math.MaxInt {
 		return Range{}, fmt.Errorf("invalid range: %s", s)
 	}
 	return Range{minVal, maxVal}, nil
@@ -589,13 +597,25 @@ func (c *Config) FillPacketRequest(request *http.Request, sessionId string, seqS
 	return nil
 }
 
+const (
+	maxSessionLength = 1024
+	minSessionRoom   = 2 << 30
+)
+
 func roomSize(tableSize int, min, max int) *big.Int {
+	if tableSize <= 0 || min < 0 || max < min {
+		return new(big.Int)
+	}
+	limit := big.NewInt(minSessionRoom)
 	base := big.NewInt(int64(tableSize))
 	sum := new(big.Int)
 	term := new(big.Int)
 	for k := min; k <= max; k++ {
 		term.Exp(base, big.NewInt(int64(k)), nil)
 		sum.Add(sum, term)
+		if sum.Cmp(limit) >= 0 {
+			return sum
+		}
 	}
 	return sum
 }
@@ -633,13 +653,16 @@ func (c *Config) GetGenerateSessionID() (func() string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid session-length: %w", err)
 		}
-		room := roomSize(len(sessionTable), sessionLength.Min, sessionLength.Max)
-		// 2.1B possiblities should be enough
-		if room.Cmp(big.NewInt(2<<30)) < 0 {
-			return nil, errors.New("session-table or session-length is too small")
-		}
 		if sessionLength.Min <= 0 {
 			return nil, errors.New("session-length must be greater than 0")
+		}
+		if sessionLength.Max > maxSessionLength {
+			return nil, fmt.Errorf("session-length max %d exceeds limit %d", sessionLength.Max, maxSessionLength)
+		}
+		room := roomSize(len(sessionTable), sessionLength.Min, sessionLength.Max)
+		// 2.1B possiblities should be enough
+		if room.Cmp(big.NewInt(minSessionRoom)) < 0 {
+			return nil, errors.New("session-table or session-length is too small")
 		}
 		for i := 0; i < len(sessionTable); i++ {
 			if sessionTable[i] >= 0x80 {

@@ -345,16 +345,25 @@ func (b *BoxInstance) Sleep() {
 	if b == nil {
 		return
 	}
+	_, _, release, err := b.acquireActiveBox()
+	if err != nil {
+		return
+	}
+	defer release()
 	if b.pauseManager != nil {
 		b.pauseManager.DevicePause()
 	}
-	// _ = b.Box.Router().ResetNetwork()
 }
 
 func (b *BoxInstance) Wake() {
 	if b == nil {
 		return
 	}
+	_, _, release, err := b.acquireActiveBox()
+	if err != nil {
+		return
+	}
+	defer release()
 	if b.pauseManager != nil {
 		b.pauseManager.DeviceWake()
 	}

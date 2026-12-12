@@ -61,6 +61,7 @@ class MainActivity : ThemedActivity(),
 
     lateinit var binding: LayoutMainBinding
     lateinit var navigation: NavigationView
+    private var groupInterfaceAdapter: GroupInterfaceAdapter? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -111,7 +112,8 @@ class MainActivity : ThemedActivity(),
         changeState(BaseService.State.Idle)
         connection.connect(this, this)
         DataStore.configurationStore.registerChangeListener(this)
-        GroupManager.userInterface = GroupInterfaceAdapter(this)
+        groupInterfaceAdapter = GroupInterfaceAdapter(this)
+        GroupManager.userInterface = groupInterfaceAdapter
 
         if (savedInstanceState == null) intent?.let(::handleImportIntent)
 
@@ -639,7 +641,10 @@ class MainActivity : ThemedActivity(),
 
     override fun onDestroy() {
         super.onDestroy()
-        GroupManager.userInterface = null
+        if (GroupManager.userInterface === groupInterfaceAdapter) {
+            GroupManager.userInterface = null
+        }
+        groupInterfaceAdapter = null
         DataStore.configurationStore.unregisterChangeListener(this)
         connection.disconnect(this)
     }

@@ -217,11 +217,17 @@ func DecodeHeader(h []byte) (l int, err error) {
 	return
 }
 
+const (
+	maxPaddingGapMs      = 10000
+	maxTotalPaddingGapMs = 30000
+)
+
 func ParsePadding(padding string, paddingLens, paddingGaps *[][3]int) (err error) {
 	if padding == "" {
 		return
 	}
 	maxLen := 0
+	maxGapMs := 0
 	for i, s := range strings.Split(padding, ".") {
 		x := strings.Split(s, "-")
 		if len(x) < 3 || x[0] == "" || x[1] == "" || x[2] == "" {
@@ -237,6 +243,9 @@ func ParsePadding(padding string, paddingLens, paddingGaps *[][3]int) (err error
 		if y[2], err = strconv.Atoi(x[2]); err != nil {
 			return
 		}
+		if y[0] < 0 || y[1] < 0 || y[2] < 0 {
+			return errors.New("negative padding length/gap parameter: " + s)
+		}
 		if i == 0 && (y[0] < 100 || y[1] < 18+17 || y[2] < 18+17) {
 			return errors.New("first padding length must not be smaller than 35")
 		}
@@ -244,6 +253,14 @@ func ParsePadding(padding string, paddingLens, paddingGaps *[][3]int) (err error
 			*paddingLens = append(*paddingLens, y)
 			maxLen += max(y[1], y[2])
 		} else {
+			gapMax := max(y[1], y[2])
+			if gapMax > maxPaddingGapMs {
+				return errors.New("padding gap must not be larger than 10000ms")
+			}
+			maxGapMs += gapMax
+			if maxGapMs > maxTotalPaddingGapMs {
+				return errors.New("total padding gap must not be larger than 30000ms")
+			}
 			*paddingGaps = append(*paddingGaps, y)
 		}
 	}

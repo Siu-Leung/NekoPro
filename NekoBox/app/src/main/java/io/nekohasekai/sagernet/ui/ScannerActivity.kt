@@ -81,9 +81,13 @@ class ScannerActivity : ThemedActivity(),
             }
         } else {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            contentResolver.openInputStream(uri)?.use { input ->
+            val openedBounds = contentResolver.openInputStream(uri)?.use { input ->
                 BitmapFactory.decodeStream(input, null, bounds)
-            } ?: return null
+                true
+            } ?: false
+            if (!openedBounds || bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                return null
+            }
             val opts = BitmapFactory.Options().apply {
                 inSampleSize = computeBitmapSampleSize(
                     bounds.outWidth,

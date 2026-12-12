@@ -22,10 +22,17 @@ import (
 
 type fakeMieruTransport struct {
 	adapter.DNSTransport
-	tag string
+	tag           string
+	transportType string
 }
 
 func (f *fakeMieruTransport) Tag() string { return f.tag }
+func (f *fakeMieruTransport) Type() string {
+	if f.transportType != "" {
+		return f.transportType
+	}
+	return boxConstant.DNSTypeUDP
+}
 
 type fakeMieruTransportMgr struct {
 	adapter.DNSTransportManager
@@ -92,6 +99,16 @@ func TestSingBoxMieruResolverFiltersNetworkAndFailsClosedOnNilTransports(t *test
 	}
 	if router.lastStrategy != boxConstant.DomainStrategyIPv6Only {
 		t.Fatalf("unexpected strategy=%v", router.lastStrategy)
+	}
+
+	fakeIPTr := &fakeMieruTransport{tag: "dns-fakeip", transportType: boxConstant.DNSTypeFakeIP}
+	rFake := &singBoxMieruResolver{
+		router:     router,
+		transports: &fakeMieruTransportMgr{byTag: map[string]adapter.DNSTransport{"dns-fakeip": fakeIPTr}},
+		serverTag:  "dns-fakeip",
+	}
+	if _, err := rFake.LookupIP(context.Background(), "ip4", "node.example"); err != os.ErrNotExist {
+		t.Fatalf("expected os.ErrNotExist for FakeIP transport, got %v", err)
 	}
 }
 

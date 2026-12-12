@@ -2,6 +2,25 @@
 
 本文件归档 **NekoPro** 历次版本的完整改动日志。当前最新正式版说明亦可参见 [`README.md`](README.md)。
 
+### v1.5.5 正式版改动日志 (2026-12-12)
+
+- **VLESS+WebSocket CDN 403 兼容修复、绕过局域网路由补全、节点编辑与老安卓扫码修复**：
+  - 修复 `sing-box` WebSocket 传输在未显式配置 `Host` 头时默认附带 `:443`/`:80` 端口且忽略 TLS `SNI` 回退、以及硬编码 `User-Agent: Go-http-client/1.1` 导致阿里云 CDN 等边缘返回 `unexpected HTTP response status: 403` 的问题；同时新增 `StandardV2RayBean` 向后兼容 Kryo v10 `headers` 字段，完整保留并校验透传 Clash YAML `ws-opts`/`http-upgrade-opts`/`http-opts`/`ws-headers` 中的自定义请求头（如 `Referer`、`User-Agent`、`Origin` 等）。
+  - 修复 `arrays.xml` 中 `bypass_private_route` 路由表遗漏 `112.124.47.0/24` 与 `114.114.114.0/24` 两段公网 IPv4 导致流量绕过 VPN 泄漏的问题（合并规范为 `112.0.0.0/8` 与 `114.0.0.0/8`，保留全部 RFC 私有/特殊网段绕过）。
+  - 修复节点编辑器（`ProfileSettingsActivity`）保存与移动分组时直接写回陈旧缓存 `ProxyEntity`、覆盖后台延迟/流量/IP 拓扑/排序更新的问题（改为写入前重新读取最新数据库行），并补齐节点与分组编辑页所有子对话框的 `FLAG_SECURE` 防截屏保护。
+  - 修复 Android 5–8.1（API 21–27）相册二维码扫描中 `inJustDecodeBounds = true` 恒返回 `null` 导致误判「无法解码图片」的分支缺陷。
+- **双内核加密/TLS/传输与控制面全量安全审计修复（`mihomo` / `sing-box` / `libcore` / `libneko`）**：
+  - 修复 `mihomo` uTLS ECH 配置列表赋值方向写反导致 ECH 静默丢失、自定义 CA 未隔离系统根证书池（新增 `CustomCAOnly` 严格隔离）、REALITY 验签改用常量时间 `hmac.Equal`、MASQUE 配置 `peerPubKey` 时 `insecure` 误绕过公钥固定、MASQUE `l4proxy` 取消竞态及 `remote-dns-resolve` 允许 `system`/`dhcp` 与 DoH/H3 IP 字面量引导遗漏。
+  - 修复 `mihomo` XHTTP HTTP/3 拨号 `gotConn` 永久死锁与取消路径响应体泄漏、`ReuseManager` 并发关闭竞态、`Range.Rand()` 整数溢出与 `session-length`/`x-padding-bytes`/VLESS Encryption padding 拒绝服务上限；修复 VLESS `recvResponse` 丢错、Vision `ReadBuffer` 递归改迭代并限制空填充帧上限（64 帧）、补齐 `FilterTLS` 互斥锁与直连切换顺序。
+  - 修复 `sing-box` `mihomo_adapter` 以 `failClosedResolver` 替换 `SystemResolver` 杜绝明文 DNS 泄漏、`vless_xhttp` 严格校验无效证书指纹/uTLS 指纹及与 REALITY 的冲突、`mieru` 拒绝 FakeIP 传输、`LocalRuleSet` 与 `Selector` 回调空指针/竞态、`fallback` DNS 响应覆盖与 `observable` 关闭竞态；收紧 Clash API Cookie `GET`/`HEAD` CSRF 校验（拒绝 `cross-site`/`none`）、支持动态端口与 `::1` 回环来源，并修复外部 UI 下载临时目录路径。
+  - 修复 `libcore` SOCKS5 重定向解析支持多 IP 校验回退并联动 `BoxInstance` 关闭取消、`assets_update` 仅对显式 HTTP 404 跳过 `.sha256sum`（网络错误改为 fail-closed）、STUN 拒绝公网服务器回传私有/广播/0 端口 `CHANGED-ADDRESS`/`OTHER-ADDRESS`、`BoxInstance.Sleep/Wake` 与 `Close()` 并发安全、`SpeedTestSession.GetResult()` 空指针防护及 `neko_log` 并发安全无锁读取。
+- **协议解析、订阅消毒、备份安全与运行时稳定性加固**：
+  - 订阅导入强制拒绝全量配置 `ConfigBean(type != 1)`、对 `ConfigBean(type == 1)`（含 `sn://config`）剥离 `detour`/`domain_resolver`/`tag`/`bind_interface`/`routing_mark` 等特权字段并限制 JSON 嵌套深度防 `StackOverflowError`；移除未维护的 `ini4j` 依赖改用有界 WireGuard INI 解析器（支持行内注释）；加固 Clash YAML 端口范围、SIP003 参数转义与 `http`/`https` 协议校验。
+  - 修复 Trojan `?security=none` 明文降级、VLESS/Trojan ECH 参数往返、Juicity 畸形证书指纹 fail-closed、NaiveProxy 拒绝 `naive+http` 与 `host-resolver-rules` 注入、Hysteria2 `obfs` 类型校验、TUIC 丢弃不支持指纹时禁用 `allowInsecure`、Kryo v0 `StandardV2RayBean` 1 字节错位、Shadowsocks 导出误替换主机端口子串及 `isJsonObjectValid` 非字符串崩溃。
+  - 备份导出与导入排除高危安全键（`pluginCertPin:*`、`allowFakeTcpRoot`、`globalAllowInsecure`、`allowInsecureOnRequest`、`allowAccess`），导入前严格校验所有 `KeyValuePair` 载荷并等待活跃服务停止；修复 `WebviewFragment` 忽略 Hash 路由查询参数及外部面板跳入本地控制器的问题；修复 `BaseService.onDestroyCleanup` 主线程 ANR、`ServiceNotification` 构建并发冲突、`DefaultNetworkListener` 改用单线程 IO 协程与 `Channel.UNLIMITED`、`TileService` Android 10+ BAL 授权弹窗、`ConfigurationFragment`/`RouteFragment`/`MainActivity`/`AssetsActivity`/`BlankActivity`/`QRCodeDialog`/`QuickToggleShortcut` 生命周期竞态，并在启动时清理陈旧 `tmpcfg` 与编辑草稿缓存。
+- **构建链、依赖与 CI 供应链加固**：
+  - 升级 Guava 至 `33.3.1-android`（修复 CVE-2023-2976）、移除 `ini4j`、将 JitPack 仓库严格限定至仅使用的两个模块并从 `buildSrc` 移除、恢复 `lint.xml` 中的 `TrustAllX509TrustManager` 与 `InsecureBaseConfiguration` 安全规则；加固 `libcore/init.sh`（去除 `chmod 777` 并校验 `gomobile` 提交哈希）与 `NekoBox/run`；CI 流程增加内置 WebUI 归档 SHA-256 校验、签名后立即销毁临时 keystore 及 `mihomo/transport/vless/...` `-race` 测试。
+
 ### v1.5.4 正式版改动日志 (2026-12-11)
 
 - **核心运行时稳定性、流量结算与服务生命周期修复**：修复 `SagerConnection` 重启 `:bg`（`CONNECTION_ID_RESTART_BG`）路径在 `DeadObjectException` 后提前返回导致的无限重启循环，并补齐死亡监听解绑、陈旧 `binderDied` 过滤与跨线程可见性；修复代理链重复累加导致全局流量 3 倍虚高的问题，同时修复 Selector 模式下路由规则 `extraProxies` 节点流量漏计、关机回调 `ACTION_SHUTDOWN` 空实现丢尾段流量与 `ProxyInstance.close()` 并发竞态；修复 `SubscriptionConfigFileStore` 同进程并发绕过文件锁及协程取消导致的分组锁泄漏；补齐 `:bg` 进程启动期通知渠道初始化与 `PackageCache` 冷启动竞态防护。
