@@ -431,7 +431,7 @@
     <string name="backup">备份</string>
     <string name="backup_groups_and_configurations">分组和配置</string>
     <string name="backup_import">导入</string>
-    <string name="backup_summary">如果规则指定了具体节点，请将「分组和配置」与「路由规则」一起备份和恢复。</string>
+    <string name="backup_summary">如果规则指定了具体节点，又不与配置一起备份，就无法单独恢复这些规则。请将「分组和配置」与「路由规则」一起备份和恢复。</string>
     <string name="backup_settings">设置</string>
     <string name="backup_not_file">不是一个备份文件，预期 .json，但 %s</string>
     <string name="backup_rules">路由规则</string>
