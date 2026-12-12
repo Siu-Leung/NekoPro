@@ -36,6 +36,9 @@ func readIPSet(reader varbin.Reader) (*netipx.IPSet, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := reserveItems(reader, length); err != nil {
+		return nil, err
+	}
 	mySet := &myIPSet{}
 	for range length {
 		var from, to netip.Addr

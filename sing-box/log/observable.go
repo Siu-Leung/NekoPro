@@ -26,7 +26,7 @@ type defaultFactory struct {
 	platformWriters   atomic.Pointer[[]PlatformWriter]
 	needConsole       bool
 	needObservable    bool
-	level             Level
+	level             atomic.Uint32
 	subscriber        *observable.Subscriber[Entry]
 	observer          *observable.Observer[Entry]
 	startAccess       sync.Mutex
@@ -63,9 +63,9 @@ func NewDefaultFactory(
 		filePath:       filePath,
 		needConsole:    writer != io.Discard || filePath != "",
 		needObservable: needObservable,
-		level:          LevelTrace,
 		subscriber:     observable.NewSubscriber[Entry](128),
 	}
+	factory.level.Store(uint32(LevelTrace))
 	if platformWriter != nil {
 		factory.platformWriters.Store(&[]PlatformWriter{platformWriter})
 	}
@@ -134,11 +134,11 @@ func (f *defaultFactory) loadPlatformWriters() []PlatformWriter {
 }
 
 func (f *defaultFactory) Level() Level {
-	return f.level
+	return Level(f.level.Load())
 }
 
 func (f *defaultFactory) SetLevel(level Level) {
-	f.level = level
+	f.level.Store(uint32(level))
 }
 
 func (f *defaultFactory) Logger() ContextLogger {
@@ -164,7 +164,8 @@ func (f *defaultFactory) UnSubscribe(sub observable.Subscription[Entry]) {
 }
 
 func (f *defaultFactory) output(ctx context.Context, level Level, tag string, message string, timestamp time.Time) {
-	if level <= f.level && (f.needConsole || level == LevelPanic || level == LevelFatal) {
+	currentLevel := f.Level()
+	if level <= currentLevel && (f.needConsole || level == LevelPanic || level == LevelFatal) {
 		formatted := f.formatter.Format(ctx, level, tag, message, timestamp)
 		if level == LevelPanic {
 			panic(formatted)
@@ -178,7 +179,7 @@ func (f *defaultFactory) output(ctx context.Context, level Level, tag string, me
 		f.subscriber.Emit(Entry{level, f.formatter.FormatSimple(ctx, tag, message)})
 	}
 	platformWriters := f.loadPlatformWriters()
-	if level <= f.level && len(platformWriters) > 0 {
+	if level <= currentLevel && len(platformWriters) > 0 {
 		platformMessage := f.platformFormatter.Format(ctx, level, tag, message, timestamp)
 		for _, platformWriter := range platformWriters {
 			platformWriter.WriteMessage(level, platformMessage)
@@ -197,7 +198,7 @@ func (l *observableLogger) Log(ctx context.Context, level Level, args []any) {
 	level = OverrideLevelFromContext(level, ctx)
 	// WHY: Drop suppressed log entries before string formatting and pending buffering
 	// even when PlatformWriters are attached so TRACE/DEBUG never floods neko.log.
-	if level > l.level && !l.needObservable {
+	if level > l.Level() && !l.needObservable {
 		return
 	}
 	nowTime := time.Now()

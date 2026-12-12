@@ -1,5 +1,6 @@
 package io.nekohasekai.sagernet.ui
 
+import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import java.net.URI
@@ -64,6 +65,14 @@ data class AppReleaseInfo(
     val version: SemVer,
 )
 
+data class ResolvedReleaseAsset(
+    val tagName: String,
+    val effectiveVersion: String,
+    val browserDownloadUrl: String,
+    val checksumDownloadUrl: String?,
+    val checksumRequired: Boolean,
+)
+
 object AppUpdatePolicy {
     const val REPOSITORY_OWNER = "Siu-Leung"
     const val REPOSITORY_NAME = "NekoPro"
@@ -79,6 +88,8 @@ object AppUpdatePolicy {
     private val SAFE_REPO_SLUG_REGEX = Regex("""^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$""")
     private val SAFE_TAG_SEGMENT_REGEX = Regex("""^[A-Za-z0-9._+-]{1,128}$""")
     private val SHA256_HEX_REGEX = Regex("""^[0-9a-fA-F]{64}$""")
+    private val HTTP_404_REGEX = Regex("""\bHTTP\s+404\b""", RegexOption.IGNORE_CASE)
+    private val ISO_UTC_TIMESTAMP_REGEX = Regex("""^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})""")
 
     /**
      * Checks whether [rawPath] contains literal or percent-encoded path traversal segments.
@@ -137,6 +148,133 @@ object AppUpdatePolicy {
         return msg.contains("rate limit", ignoreCase = true) ||
             msg.contains("HTTP 403", ignoreCase = true) ||
             msg.contains("HTTP 429", ignoreCase = true)
+    }
+
+    /**
+     * Returns `true` strictly when [error] represents an explicit HTTP 404 Not Found response
+     * (such as `/releases/latest` on prerelease-only repos or an absent optional `.sha256sum` sidecar).
+     */
+    fun isHttpNotFoundError(error: Throwable?): Boolean {
+        val msg = error?.message.orEmpty()
+        return HTTP_404_REGEX.containsMatchIn(msg) ||
+            msg.contains("status code 404", ignoreCase = true) ||
+            msg.contains("status 404", ignoreCase = true)
+    }
+
+    /**
+     * Normalizes an ISO-8601 timestamp (`2026-12-12T06:15:30Z`) into a 14-digit compact stamp
+     * (`20261212061530`) for chronological asset version comparison on rolling `"latest"` tags.
+     */
+    internal fun normalizeIsoTimestampToCompactDigits(iso: String?): String? {
+        val trimmed = iso?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        val match = ISO_UTC_TIMESTAMP_REGEX.find(trimmed) ?: return null
+        val compact = (1..6).joinToString("") { idx -> match.groupValues[idx] }
+        return compact.takeIf { it.length == 14 && it.startsWith("20") }
+    }
+
+    /**
+     * Parses a GitHub REST API `/releases/latest` JSON object or `/releases?per_page=5` JSON array
+     * (supporting prerelease-only rule repositories like `MetaCubeX/meta-rules-dat`), validates
+     * download URLs, derives a monotonic `effectiveVersion` for rolling `"latest"` tags, and marks
+     * `checksumRequired = true` whenever `$fileName.sha256sum` is advertised in `assets`.
+     */
+    fun parseReleaseAssetFromApiPayload(jsonText: String, fileName: String): ResolvedReleaseAsset {
+        val parsed = JsonParser.parseString(jsonText)
+        val candidates: List<JsonObject> = when {
+            parsed.isJsonObject -> {
+                val obj = parsed.asJsonObject
+                if (!obj.has("assets")) {
+                    val apiMsg = obj.stringOrEmpty("message")
+                    error(apiMsg.ifEmpty { "Release response missing assets" })
+                }
+                listOf(obj)
+            }
+            parsed.isJsonArray -> parsed.asJsonArray.mapNotNull { elem ->
+                elem.takeIf { it.isJsonObject }?.asJsonObject
+            }
+            else -> error("Invalid GitHub releases response")
+        }
+
+        for (release in candidates) {
+            if (release.booleanOrFalse("draft")) continue
+            val assetsArray: JsonArray = release.get("assets")?.takeIf { it.isJsonArray }?.asJsonArray ?: continue
+            val assets = assetsArray.mapNotNull { it.takeIf { el -> el.isJsonObject }?.asJsonObject }
+            val mainAsset = assets.firstOrNull { it.stringOrEmpty("name") == fileName } ?: continue
+
+            val downloadUrl = mainAsset.stringOrEmpty("browser_download_url")
+            require(downloadUrl.isNotEmpty()) { "Missing download URL for $fileName" }
+            require(isAllowedAssetDownloadUrl(downloadUrl)) {
+                "Untrusted asset download URL rejected"
+            }
+
+            val sidecarAsset = assets.firstOrNull { it.stringOrEmpty("name") == "$fileName.sha256sum" }
+            val checksumRequired = sidecarAsset != null
+            val checksumUrl = if (sidecarAsset != null) {
+                val rawSumUrl = sidecarAsset.stringOrEmpty("browser_download_url")
+                require(isAllowedAssetDownloadUrl(rawSumUrl)) {
+                    "Untrusted checksum sidecar download URL rejected"
+                }
+                rawSumUrl
+            } else {
+                null
+            }
+
+            val tagName = release.stringOrEmpty("tag_name")
+            val effectiveVersion = if (tagName.isEmpty() || tagName.equals("latest", ignoreCase = true)) {
+                normalizeIsoTimestampToCompactDigits(mainAsset.stringOrEmpty("updated_at"))
+                    ?: normalizeIsoTimestampToCompactDigits(mainAsset.stringOrEmpty("created_at"))
+                    ?: normalizeIsoTimestampToCompactDigits(release.stringOrEmpty("published_at"))
+                    ?: normalizeIsoTimestampToCompactDigits(release.stringOrEmpty("created_at"))
+                    ?: tagName
+            } else {
+                tagName
+            }
+
+            return ResolvedReleaseAsset(
+                tagName = tagName,
+                effectiveVersion = effectiveVersion,
+                browserDownloadUrl = downloadUrl,
+                checksumDownloadUrl = checksumUrl,
+                checksumRequired = checksumRequired,
+            )
+        }
+        error("File $fileName not found in GitHub releases")
+    }
+
+    /**
+     * Fetches and parses a `.sha256sum` sidecar fail-closed:
+     * - When [checksumRequired] is `true` (the release explicitly published `$expectedFileName.sha256sum`),
+     *   ANY fetch error, empty body, or non-matching digest throws instead of degrading to unverified install.
+     * - When [checksumRequired] is `false` (rate-limit Web redirect fallback where sidecar existence is unknown),
+     *   ONLY an explicit HTTP 404 skips checksum verification; timeouts, TLS errors, 5xx/403 errors, or
+     *   malformed HTTP 200 sidecar payloads still fail closed.
+     */
+    inline fun resolveExpectedSha256FromSidecar(
+        checksumDownloadUrl: String?,
+        checksumRequired: Boolean,
+        expectedFileName: String,
+        fetchSidecarText: (String) -> String,
+    ): String? {
+        if (checksumDownloadUrl == null) {
+            require(!checksumRequired) {
+                "Missing required SHA-256 sidecar URL for $expectedFileName"
+            }
+            return null
+        }
+        require(isAllowedAssetDownloadUrl(checksumDownloadUrl)) {
+            "Untrusted checksum sidecar download URL rejected"
+        }
+        val sidecarText = try {
+            fetchSidecarText(checksumDownloadUrl)
+        } catch (err: Throwable) {
+            if (!checksumRequired && isHttpNotFoundError(err)) {
+                return null
+            }
+            throw err
+        }
+        return parseSha256Sidecar(sidecarText, expectedFileName)
+            ?: throw IllegalStateException("Invalid or mismatched SHA-256 sidecar for $expectedFileName")
     }
 
     /**

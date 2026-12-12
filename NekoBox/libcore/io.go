@@ -49,7 +49,13 @@ func Unxz(archive string, path string) error {
 			_ = os.Remove(tmpPath)
 		}
 	}()
-	n, err := io.Copy(o, io.LimitReader(r, maxDecompressFileSize+1))
+	name := strings.ToLower(filepath.Base(path))
+	isGeoAsset := name == geoipDat || name == geositeDat
+	limit := maxDecompressFileSize
+	if isGeoAsset {
+		limit = maxRuleAssetBytes
+	}
+	n, err := io.Copy(o, io.LimitReader(r, limit+1))
 	closeErr := o.Close()
 	if err != nil {
 		return err
@@ -57,8 +63,14 @@ func Unxz(archive string, path string) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	if n > maxDecompressFileSize {
-		return fmt.Errorf("unxz output exceeds limit (%d bytes)", maxDecompressFileSize)
+	if n > limit {
+		return fmt.Errorf("unxz output exceeds limit (%d bytes)", limit)
+	}
+	// APK extraction writes directly to the reserved names, bypassing the UI.
+	if isGeoAsset {
+		if err := ValidateRuleAsset(tmpPath, name); err != nil {
+			return err
+		}
 	}
 	if err := os.Chmod(tmpPath, 0o644); err != nil {
 		return err

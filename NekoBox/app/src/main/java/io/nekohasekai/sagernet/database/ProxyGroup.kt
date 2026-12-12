@@ -19,7 +19,9 @@ data class ProxyGroup(
     var type: Int = GroupType.BASIC,
     var subscription: SubscriptionBean? = null,
     var order: Int = GroupOrder.ORIGIN,
-    var isSelector: Boolean = false,
+    // Default only for new groups (including share imports). A stored false is a valid
+    // user choice; old databases do not distinguish it from the historical default.
+    var isSelector: Boolean = true,
     var frontProxy: Long = -1L,
     var landingProxy: Long = -1L,
     // 本组所有内置节点共用的手填入口 DNS。旧订阅将手填值存于 SubscriptionBean；读取时兼容。
@@ -128,6 +130,10 @@ data class ProxyGroup(
                 isSelector = input.readBoolean()
                 frontProxy = input.readLong()
                 landingProxy = input.readLong()
+            } else {
+                isSelector = false
+                frontProxy = -1L
+                landingProxy = -1L
             }
             // 按版本读取，而非用当前缓冲区剩余长度判断，避免跨块时读错后续记录。
             if (version >= 2) outboundDns = input.readString()

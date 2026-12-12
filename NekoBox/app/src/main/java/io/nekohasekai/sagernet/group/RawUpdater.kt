@@ -19,7 +19,8 @@ import com.google.gson.JsonNull
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.google.gson.JsonPrimitive
-import io.nekohasekai.sagernet.fmt.parseCertSha256PinList
+import io.nekohasekai.sagernet.fmt.juicity.normalizePinnedCertChainHash
+import io.nekohasekai.sagernet.fmt.parseCertSha256PinListStrict
 import io.nekohasekai.sagernet.fmt.v2ray.StandardV2RayBean
 import io.nekohasekai.sagernet.fmt.v2ray.VMessBean
 import io.nekohasekai.sagernet.fmt.v2ray.extractTlsSniHostFromAuthority
@@ -386,16 +387,16 @@ object RawUpdater : GroupUpdater() {
         ) { commitDisk ->
             commitPreparedSnapshotLocked(
                 proxyGroup = proxyGroup,
-                downloadedSub = SubscriptionBean(),
+                downloadedSub = SubscriptionBean().apply { link = subscription.link },
                 prepared = prepared,
                 adoptedNodeDnsCandidate = adoptedNodeDnsCandidate,
                 remoteDispositionName = null,
                 userInterface = GroupManager.userInterface,
                 byUser = byUser,
                 clearAdoptedDnsWhenEmpty = true,
-                verifySubscriptionLink = false,
+                verifySubscriptionLink = true,
                 commitDisk = commitDisk,
-            ) ?: error("Subscription group no longer exists")
+            ) ?: error("Subscription group or source changed; reopen the editor")
         }
         outcome.runPostCommitEffects()
         return outcome.committedCount
@@ -447,6 +448,8 @@ object RawUpdater : GroupUpdater() {
             proxies = try {
                 parseSubscription(contentText).orEmpty()
             } catch (e: CancellationException) {
+                throw e
+            } catch (e: InvalidMieruPortsException) {
                 throw e
             } catch (_: Exception) {
                 error(app.getString(R.string.group_dns_candidates_refresh_failed))
@@ -510,6 +513,8 @@ object RawUpdater : GroupUpdater() {
                     }
                     if (accepted) break
                 } catch (e: CancellationException) {
+                    throw e
+                } catch (e: InvalidMieruPortsException) {
                     throw e
                 } catch (_: Exception) {
                     Logs.d("Subscription response could not be downloaded or parsed")
@@ -1000,12 +1005,23 @@ object RawUpdater : GroupUpdater() {
                     else -> v?.toString()?.let { it.equals("true", ignoreCase = true) || it == "1" } == true
                 }
                 fun Map<*, *>.hasCertSha256Pin(key: String = "fingerprint"): Boolean = when (val v = this[key]) {
-                    is List<*> -> v.any { !it?.toString().isNullOrBlank() }
-                    else -> !v?.toString().isNullOrBlank()
+                    null -> false
+                    is List<*> -> v.isNotEmpty()
+                    else -> v.toString().isNotBlank()
                 }
                 fun Map<*, *>.extractCertSha256Pins(key: String = "fingerprint"): String = when (val v = this[key]) {
-                    is List<*> -> parseCertSha256PinList(v.mapNotNull { it?.toString() }.joinToString("\n")).joinToString("\n")
-                    else -> parseCertSha256PinList(v?.toString()).joinToString("\n")
+                    null -> ""
+                    is List<*> -> {
+                        require(v.isNotEmpty()) { "Invalid certificate SHA-256 pin" }
+                        val items = LinkedHashSet<String>()
+                        for (elem in v) {
+                            val s = elem?.toString().orEmpty()
+                            require(s.isNotBlank()) { "Invalid certificate SHA-256 pin" }
+                            items.addAll(parseCertSha256PinListStrict(s))
+                        }
+                        items.joinToString("\n")
+                    }
+                    else -> parseCertSha256PinListStrict(v.toString()).joinToString("\n")
                 }
                 fun yamlAnyToGsonElement(value: Any?): JsonElement = when (value) {
                     null -> JsonNull.INSTANCE
@@ -1032,8 +1048,14 @@ object RawUpdater : GroupUpdater() {
                     java.util.IdentityHashMap<StandardV2RayBean, Boolean>()
                 )
                 var skippedKnownUnsupported = 0
+                var parsedEntries = 0
+                // Protect explicit names (including later rows) from generated binding names.
+                val reservedNames by lazy(LazyThreadSafetyMode.NONE) {
+                    rawProxies.mapNotNullTo(hashSetOf()) { (it as? Map<*, *>)?.get("name")?.toString() }
+                }
                 for (rawEntry in rawProxies) {
                     val proxy = rawEntry as? Map<*, *> ?: continue
+                    val before = proxies.size
                     runCatching {
                         // Note: YAML numbers parsed as "Long"
                         val proxyType = proxy.optStr("type")?.lowercase()
@@ -1539,60 +1561,7 @@ object RawUpdater : GroupUpdater() {
                                 proxies.add(bean)
                             }
 
-                            "mieru" -> {
-                                val bean = io.nekohasekai.sagernet.fmt.mieru.MieruBean()
-                                fun applyMieruPortToken(rawToken: String) {
-                                    val first = rawToken.split(',').map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: return
-                                    if ('-' in first || ':' in first) {
-                                        if (bean.portRange.isNullOrBlank()) {
-                                            bean.portRange = io.nekohasekai.sagernet.fmt.mieru.normalizeMieruPortRange(first)
-                                        }
-                                    } else {
-                                        val p = first.toIntOrNull()
-                                        if (p != null && p in 1..65535 && (bean.serverPort ?: 0) !in 1..65535) {
-                                            bean.serverPort = p
-                                        }
-                                    }
-                                }
-                                for ((rawKey, rawVal) in proxy) {
-                                    if (rawVal == null) continue
-                                    when (rawKey?.toString()?.replace("_", "-")) {
-                                        "name" -> bean.name = rawVal.toString()
-                                        "server" -> bean.serverAddress = rawVal.toString().trim().removeSurrounding("[", "]")
-                                        "port" -> applyMieruPortToken(rawVal.toString())
-                                        "ports" -> when (rawVal) {
-                                            is List<*> -> rawVal.mapNotNull { it?.toString()?.trim()?.takeIf(String::isNotEmpty) }
-                                                .firstOrNull()?.let(::applyMieruPortToken)
-                                            else -> applyMieruPortToken(rawVal.toString())
-                                        }
-                                        "port-range" -> {
-                                            val rawRange = rawVal.toString().trim()
-                                            if (rawRange.isNotEmpty()) {
-                                                bean.portRange = io.nekohasekai.sagernet.fmt.mieru.normalizeMieruPortRange(rawRange)
-                                            }
-                                        }
-                                        "transport" -> bean.protocol = rawVal.toString().trim().uppercase()
-                                        "username" -> bean.username = rawVal.toString()
-                                        "password" -> bean.password = rawVal.toString()
-                                        "mtu" -> bean.mtu = (rawVal.toString().toIntOrNull() ?: 1400).coerceIn(1280, 1500)
-                                        "multiplexing" -> bean.multiplexing =
-                                            io.nekohasekai.sagernet.fmt.mieru.normalizeMieruMultiplexing(rawVal.toString())
-                                        "handshake-mode" -> bean.handshakeMode =
-                                            io.nekohasekai.sagernet.fmt.mieru.normalizeMieruHandshakeMode(rawVal.toString())
-                                        "traffic-pattern" -> bean.trafficPattern = rawVal.toString().trim()
-                                    }
-                                }
-                                if (bean.serverAddress.isNullOrBlank()) return@runCatching
-                                if (bean.username.isNullOrBlank() || bean.password.isNullOrBlank()) return@runCatching
-                                if (!bean.portRange.isNullOrBlank()) {
-                                    bean.portRange = io.nekohasekai.sagernet.fmt.mieru.normalizeMieruPortRange(bean.portRange)
-                                    if ((bean.serverPort ?: 0) !in 1..65535) {
-                                        bean.serverPort = bean.portRange!!.substringBefore('-').toInt()
-                                    }
-                                }
-                                if ((bean.serverPort ?: 0) !in 1..65535 && bean.portRange.isNullOrBlank()) return@runCatching
-                                proxies.add(bean)
-                            }
+                            "mieru" -> proxies.addAll(parseClashMieru(proxy, reservedNames))
 
                             "juicity" -> {
                                 val bean = io.nekohasekai.sagernet.fmt.juicity.JuicityBean()
@@ -1604,10 +1573,16 @@ object RawUpdater : GroupUpdater() {
                                         "port" -> bean.serverPort = rawVal.toString().toIntOrNull()?.takeIf { it in 1..65535 } ?: return@runCatching
                                         "uuid" -> bean.uuid = rawVal.toString()
                                         "password" -> bean.password = rawVal.toString()
-                                        "sni", "servername" -> bean.sni = rawVal.toString()
+                                        "sni", "servername", "server-name" -> bean.sni = stripPortFromHostAuthority(rawVal.toString())
                                         "skip-cert-verify" -> bean.allowInsecure = proxy.optBool(rawKey.toString())
                                         "congestion-control", "congestion-controller" -> bean.congestionControl = rawVal.toString()
-                                        "pinned-certchain-sha256" -> bean.pinnedCertchainSha256 = rawVal.toString()
+                                        "pinned-certchain-sha256" -> {
+                                            val rawPinStr = rawVal.toString().trim()
+                                            if (rawPinStr.isNotEmpty()) {
+                                                bean.pinnedCertchainSha256 = normalizePinnedCertChainHash(rawPinStr)
+                                                    ?: throw IllegalArgumentException("Invalid Juicity pinned-certchain-sha256")
+                                            }
+                                        }
                                     }
                                 }
                                 if (bean.serverAddress.isNullOrBlank()) return@runCatching
@@ -1627,7 +1602,7 @@ object RawUpdater : GroupUpdater() {
                                         "ip", "local-address" -> bean.localAddress = rawVal.toString()
                                         "ipv6", "local-address-v6" -> bean.localAddressV6 = rawVal.toString()
                                         "uri" -> bean.uri = rawVal.toString()
-                                        "sni", "servername" -> bean.sni = rawVal.toString()
+                                        "sni", "servername", "server-name" -> bean.sni = stripPortFromHostAuthority(rawVal.toString())
                                         "mtu" -> bean.mtu = rawVal.toString().toIntOrNull() ?: 1280
                                         "udp" -> bean.udp = proxy.optBool(rawKey.toString())
                                         "network" -> bean.network = rawVal.toString()
@@ -1644,7 +1619,7 @@ object RawUpdater : GroupUpdater() {
                                 }
                                 if (bean.serverAddress.isNullOrBlank()) return@runCatching
                                 if (proxy.hasCertSha256Pin()) {
-                                    bean.allowInsecure = false
+                                    throw IllegalArgumentException("MASQUE does not support certificate SHA-256 fingerprint pinning")
                                 }
                                 proxies.add(bean)
                             }
@@ -1666,7 +1641,7 @@ object RawUpdater : GroupUpdater() {
                                         "fingerprint" -> bean.certificateSha256 =
                                             moe.matsuri.nb4a.proxy.anytls.parseAnyTLSClashCertificatePin(rawVal)
 
-                                        "sni", "server-name", "servername" -> bean.sni = rawVal.toString()
+                                        "sni", "server-name", "servername" -> bean.sni = stripPortFromHostAuthority(rawVal.toString())
                                         "skip-cert-verify", "insecure", "allow-insecure" -> bean.allowInsecure =
                                             proxy.optBool(rawKey.toString())
 
@@ -1713,6 +1688,9 @@ object RawUpdater : GroupUpdater() {
                                     }
                                 }
                                 if (bean.serverAddress.isNullOrBlank()) return@runCatching
+                                if (!bean.certificateSha256.isNullOrBlank()) {
+                                    bean.allowInsecure = false
+                                }
                                 if (!explicitClientFpSpecified && bean.utlsFingerprint.isNullOrBlank() && globalClientFingerprint.isNotBlank()) {
                                     bean.utlsFingerprint = normalizeUtlsFingerprint(globalClientFingerprint)
                                 }
@@ -1752,7 +1730,7 @@ object RawUpdater : GroupUpdater() {
                                             authString = it
                                         }
 
-                                        "sni" -> bean.sni = rawVal.toString()
+                                        "sni", "servername", "server-name" -> bean.sni = stripPortFromHostAuthority(rawVal.toString())
 
                                         "skip-cert-verify" -> bean.allowInsecure =
                                             proxy.optBool(rawKey.toString())
@@ -1823,7 +1801,7 @@ object RawUpdater : GroupUpdater() {
 
                                         "password" -> bean.authPayload = rawVal.toString()
 
-                                        "sni" -> bean.sni = rawVal.toString()
+                                        "sni", "servername", "server-name" -> bean.sni = stripPortFromHostAuthority(rawVal.toString())
 
                                         "skip-cert-verify" -> bean.allowInsecure =
                                             proxy.optBool(rawKey.toString())
@@ -1888,7 +1866,7 @@ object RawUpdater : GroupUpdater() {
                                         "reduce-rtt" -> bean.reduceRTT =
                                             proxy.optBool(rawKey.toString())
 
-                                        "sni" -> bean.sni = rawVal.toString()
+                                        "sni", "servername", "server-name" -> bean.sni = stripPortFromHostAuthority(rawVal.toString())
 
                                         "alpn" -> {
                                             val alpn = when (rawVal) {
@@ -1917,7 +1895,7 @@ object RawUpdater : GroupUpdater() {
                                 }
                                 if (ip.isNotBlank()) {
                                     if (bean.sni.isNullOrBlank() && !bean.serverAddress.isNullOrBlank() && !bean.serverAddress!!.isIpAddress()) {
-                                        bean.sni = bean.serverAddress
+                                        bean.sni = stripPortFromHostAuthority(bean.serverAddress)
                                     }
                                     bean.serverAddress = ip
                                 }
@@ -1990,15 +1968,17 @@ object RawUpdater : GroupUpdater() {
                             }
                         }
                     }.onFailure { err ->
-                        if (err is CancellationException || forSubscription) throw err
+                        if (err is CancellationException || err is InvalidMieruPortsException || forSubscription) throw err
                         Logs.w("Skip malformed proxy entry in YAML: ${err.readableMessage}")
                     }
+                    // A multi-binding row may yield several nodes. It cannot make up for a missing row.
+                    if (proxies.size > before) parsedEntries++
                 }
 
-                if (forSubscription && (proxies.size + skippedKnownUnsupported != rawProxies.size ||
+                if (forSubscription && (parsedEntries + skippedKnownUnsupported != rawProxies.size ||
                         (rawProxies.isNotEmpty() && proxies.isEmpty()))
                 ) {
-                    error("Incomplete Clash subscription: parsed ${proxies.size} (skipped $skippedKnownUnsupported unsupported) of ${rawProxies.size} entries")
+                    error("Incomplete Clash subscription: parsed $parsedEntries (skipped $skippedKnownUnsupported unsupported) of ${rawProxies.size} entries")
                 }
 
                 // Fix ent
@@ -2320,6 +2300,8 @@ object RawUpdater : GroupUpdater() {
         val proxies = ArrayList<AbstractBean>()
 
         if (json is JSONObject) {
+            val declaredType = json.getStr("type")?.lowercase()
+            val hasSingBoxPort = json.has("server_port") || json.has("server_ports")
             when {
                 json.has("servers") && json.optJSONArray("servers") != null -> {
                     // SIP008 Shadowsocks subscription format
@@ -2348,7 +2330,10 @@ object RawUpdater : GroupUpdater() {
                     return proxies
                 }
 
-                json.has("server") && (json.has("up") || json.has("up_mbps")) -> {
+                // Legacy Hysteria embeds ports in "server". A typed sing-box outbound
+                // can also have up_mbps, but needs its own protocol, TLS and ports intact.
+                json.has("server") && (json.has("up") || json.has("up_mbps")) &&
+                    (declaredType == null || (declaredType == "hysteria" && !hasSingBoxPort)) -> {
                     return listOf(json.parseHysteria1Json().applyDefaultValues())
                 }
 
@@ -2393,9 +2378,8 @@ object RawUpdater : GroupUpdater() {
                     return results
                 }
 
-                json.has("server") && json.has("server_port") -> {
-                    val ty = json.getStr("type")?.lowercase()
-                    if (!ty.isNullOrBlank() && ty !in EXCLUDED_SINGBOX_OUTBOUND_TYPES) {
+                json.has("server") && hasSingBoxPort -> {
+                    if (declaredType != null && declaredType !in EXCLUDED_SINGBOX_OUTBOUND_TYPES) {
                         val safeObj = sanitizeSingBoxOutboundOrgJson(json, forSubscription)
                         return listOf(ConfigBean().applyDefaultValues().apply {
                             type = 1

@@ -108,11 +108,16 @@ class V155AuditRegressionTest {
     }
 
     @Test
-    fun tuicDisablesAllowInsecureWhenUnsupportedPinDropped() {
+    fun tuicRejectsMalformedPinFailClosedAndDisablesAllowInsecureOnValidPin() {
+        assertThrows(IllegalArgumentException::class.java) {
+            parseTuic("tuic://11111111-1111-1111-1111-111111111111:pass@example.com:443?allow_insecure=1&pinSHA256=abcdef")
+        }
+        val validHex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
         val bean = parseTuic(
-            "tuic://11111111-1111-1111-1111-111111111111:pass@example.com:443?allow_insecure=1&pinSHA256=abcdef"
+            "tuic://11111111-1111-1111-1111-111111111111:pass@example.com:443?allow_insecure=1&pinSHA256=$validHex"
         ).applyDefaultValues()
         assertEquals(false, bean.allowInsecure)
+        assertTrue(!bean.pinnedPeerCertificateSha256.isNullOrBlank())
     }
 
     @Test

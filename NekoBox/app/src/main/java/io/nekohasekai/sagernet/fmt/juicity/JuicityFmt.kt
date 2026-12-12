@@ -1,6 +1,7 @@
 package io.nekohasekai.sagernet.fmt.juicity
 
 import io.nekohasekai.sagernet.database.DataStore
+import io.nekohasekai.sagernet.fmt.v2ray.stripPortFromHostAuthority
 import io.nekohasekai.sagernet.ktx.linkBuilder
 import io.nekohasekai.sagernet.ktx.redactLink
 import io.nekohasekai.sagernet.ktx.toLink
@@ -25,7 +26,7 @@ fun parseJuicity(url: String): JuicityBean {
         serverPort = link.port
 
         link.queryParameter("sni")?.let {
-            sni = it
+            sni = stripPortFromHostAuthority(it)
         }
         link.queryParameter("pinned_certchain_sha256")?.takeIf { it.isNotBlank() }?.let { rawPin ->
             pinnedCertchainSha256 = normalizePinnedCertChainHash(rawPin.replace(' ', '+'))
@@ -50,14 +51,13 @@ fun JuicityBean.toUri(): String {
     if (!congestionControl.isNullOrBlank()) {
         builder.addQueryParameter("congestion_control", congestionControl)
     }
-    if (!sni.isNullOrBlank()) {
-        builder.addQueryParameter("sni", sni)
+    val cleanSni = stripPortFromHostAuthority(sni)
+    if (cleanSni.isNotBlank()) {
+        builder.addQueryParameter("sni", cleanSni)
     }
-    val hash = pinnedCertchainSha256
+    val hash = pinnedCertchainSha56OrNull()
     if (!hash.isNullOrBlank()) {
-        normalizePinnedCertChainHash(hash.listByLineOrComma().firstOrNull())?.let {
-            builder.addQueryParameter("pinned_certchain_sha256", it)
-        }
+        builder.addQueryParameter("pinned_certchain_sha256", hash)
     }
     if (java.lang.Boolean.TRUE == allowInsecure) {
         builder.addQueryParameter("allow_insecure", "1")
@@ -69,7 +69,16 @@ fun JuicityBean.toUri(): String {
     return builder.toLink("juicity")
 }
 
-fun buildSingBoxOutboundJuicityBean(bean: JuicityBean): Outbound_JuicityOptions {
+private fun JuicityBean.pinnedCertchainSha56OrNull(): String? {
+    val hash = pinnedCertchainSha256
+    if (hash.isNullOrBlank()) return null
+    return normalizePinnedCertChainHash(hash.listByLineOrComma().firstOrNull())
+}
+
+fun buildSingBoxOutboundJuicityBean(
+    bean: JuicityBean,
+    globalAllowInsecure: Boolean = DataStore.globalAllowInsecure,
+): Outbound_JuicityOptions {
     return Outbound_JuicityOptions().apply {
         type = "juicity"
         server = bean.serverAddress
@@ -88,11 +97,12 @@ fun buildSingBoxOutboundJuicityBean(bean: JuicityBean): Outbound_JuicityOptions 
 
         tls = SingBoxOptions.OutboundTLSOptions().apply {
             enabled = true
-            if (!bean.sni.isNullOrBlank()) {
-                server_name = bean.sni
+            val effectiveSni = stripPortFromHostAuthority(bean.sni)
+            if (effectiveSni.isNotBlank()) {
+                server_name = effectiveSni
             }
             val hasHash = !normalizedPin.isNullOrBlank()
-            insecure = java.lang.Boolean.TRUE == bean.allowInsecure || DataStore.globalAllowInsecure || hasHash
+            insecure = java.lang.Boolean.TRUE == bean.allowInsecure || globalAllowInsecure || hasHash
         }
 
         if (!normalizedPin.isNullOrBlank()) {
@@ -103,7 +113,7 @@ fun buildSingBoxOutboundJuicityBean(bean: JuicityBean): Outbound_JuicityOptions 
 
 private val HEX_64_REGEX = Regex("^[0-9a-fA-F]{64}$")
 
-private fun normalizePinnedCertChainHash(rawHash: String?): String? {
+internal fun normalizePinnedCertChainHash(rawHash: String?): String? {
     val certChainHash = rawHash?.trim()?.replace(":", "")?.takeIf { it.isNotEmpty() } ?: return null
     return when {
         certChainHash.length == 64 && HEX_64_REGEX.matches(certChainHash) -> runCatching {

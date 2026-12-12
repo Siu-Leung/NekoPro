@@ -193,6 +193,16 @@ class SubscriptionConfigFileStore internal constructor(
     fun isLocalEdit(groupId: Long): Boolean =
         groupId > 0L && read(groupId)?.userAgent == LOCAL_EDIT_USER_AGENT
 
+    // Use the same file -> Room lock order as refreshes and local edits. A failed
+    // group write must leave the previous source, body and local-edit flag intact.
+    internal fun commitSourceChange(groupId: Long, updateRoom: () -> Unit) {
+        require(groupId > 0L)
+        withGroupLock(groupId) {
+            updateRoom()
+            delete(groupId)
+        }
+    }
+
     /**
      * Deletes any persisted configuration and metadata files for [groupId].
      */

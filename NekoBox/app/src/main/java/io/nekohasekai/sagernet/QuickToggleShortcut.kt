@@ -35,11 +35,29 @@ import io.nekohasekai.sagernet.aidl.ISagerNetService
 import io.nekohasekai.sagernet.bg.BaseService
 import io.nekohasekai.sagernet.bg.SagerConnection
 import io.nekohasekai.sagernet.database.DataStore
+import io.nekohasekai.sagernet.database.SagerDatabase
 import io.nekohasekai.sagernet.ui.VpnRequestActivity
+
+/**
+ * Resolves the target profile ID for a shortcut launch:
+ * - Returns `-1L` when [hasProfileExtra] is `false` (generic Quick Toggle shortcut).
+ * - Returns [rawProfileId] when [hasProfileExtra] is `true`, [rawProfileId] > `0L`, and [profileExists] holds.
+ * - Returns `null` when [hasProfileExtra] is `true` for `0L`, negative IDs, or deleted profiles so
+ *   `DataStore.selectedProxy` is never overwritten with a dangling/zero profile ID.
+ */
+internal inline fun resolveShortcutTargetProfileId(
+    hasProfileExtra: Boolean,
+    rawProfileId: Long,
+    profileExists: (Long) -> Boolean,
+): Long? {
+    if (!hasProfileExtra) return -1L
+    return if (rawProfileId > 0L && profileExists(rawProfileId)) rawProfileId else null
+}
 
 @Suppress("DEPRECATION")
 class QuickToggleShortcut : Activity(), SagerConnection.Callback {
     private val connection = SagerConnection(SagerConnection.CONNECTION_ID_SHORTCUT, listenForDeath = true)
+    private var hasProfileExtra = false
     private var profileId = -1L
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -58,10 +76,11 @@ class QuickToggleShortcut : Activity(), SagerConnection.Callback {
             // The exported QuickToggleShortcutCreator alias only handles ACTION_CREATE_SHORTCUT.
             finish()
         } else {
+            hasProfileExtra = intent.hasExtra("profile")
             profileId = intent.getLongExtra("profile", -1L)
             connection.connect(this, this)
             if (Build.VERSION.SDK_INT >= 25) {
-                getSystemService<ShortcutManager>()?.reportShortcutUsed(if (profileId >= 0) "shortcut-profile-$profileId" else "toggle")
+                getSystemService<ShortcutManager>()?.reportShortcutUsed(if (profileId > 0L) "shortcut-profile-$profileId" else "toggle")
             }
         }
     }
@@ -73,18 +92,25 @@ class QuickToggleShortcut : Activity(), SagerConnection.Callback {
             finish()
             return
         }
+        val targetId = resolveShortcutTargetProfileId(hasProfileExtra, profileId) { candidateId ->
+            SagerDatabase.proxyDao.getById(candidateId) != null
+        }
+        if (targetId == null) {
+            finish()
+            return
+        }
         val state = BaseService.State.values().getOrNull(stateOrdinal)
         when {
             state != null && state.canStop -> {
-                if (profileId == DataStore.selectedProxy || profileId == -1L) {
+                if (targetId == DataStore.selectedProxy || targetId == -1L) {
                     SagerNet.stopService()
                 } else {
-                    DataStore.selectedProxy = profileId
-                    SagerNet.reloadService(io.nekohasekai.sagernet.bg.ReloadReason.SelectorOnly(profileId))
+                    DataStore.selectedProxy = targetId
+                    SagerNet.reloadService(io.nekohasekai.sagernet.bg.ReloadReason.SelectorOnly(targetId))
                 }
             }
             state == BaseService.State.Stopped || state == BaseService.State.Idle -> {
-                if (profileId >= 0L) DataStore.selectedProxy = profileId
+                if (targetId > 0L) DataStore.selectedProxy = targetId
                 if (DataStore.serviceMode == Key.MODE_VPN && VpnService.prepare(this) != null) {
                     startActivity(Intent(this, VpnRequestActivity::class.java))
                 } else {

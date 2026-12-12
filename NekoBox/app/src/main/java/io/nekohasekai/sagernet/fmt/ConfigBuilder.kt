@@ -514,6 +514,7 @@ fun buildConfig(
 
                     val customBasicMap = (currentOutbound as? CustomSingBoxOption)?.getBasicMap()
                     val customType = (customBasicMap?.get("type") as? String)?.lowercase()
+                    checkAndroidEndpointSupport(customType, forExport)
                     val isNonDialerCustom = customType != null && customType in nonDialerCustomTypes
                     val hasExplicitCustomDomainResolver = customBasicMap?.containsKey("domain_resolver") == true
 
@@ -680,25 +681,22 @@ fun buildConfig(
             val list = group!!.id.let { SagerDatabase.proxyDao.getByGroup(it) }
             // WHY: Build standalone members before ChainBeans so any member referenced as a chain hop
             // registers its human-readable selector display tag in `globalOutbounds` instead of `g-<id>`.
-            list.sortedBy { it.type == ProxyEntity.TYPE_CHAIN }.forEach {
-                if (it.type == TYPE_CONFIG && (it.requireBean() as? ConfigBean)?.type == 0) {
-                    return@forEach
-                }
-                if (it.type == ProxyEntity.TYPE_CHAIN && it.id != proxy.id) {
-                    runCatching { buildChain(it.id, it) }
-                        .onSuccess { builtTag ->
-                            tagMap[it.id] = builtTag
-                            profileConfigDigests[it.id] = computeProfileConfigDigest(it, resolvedChainHops[it.id].orEmpty())
-                        }
-                        .onFailure { err ->
-                            Logs.w("Skipping broken non-selected chain '${it.displayName()}' in selector group: ${err.message}")
-                        }
-                } else {
-                    val builtTag = buildChain(it.id, it)
-                    tagMap[it.id] = builtTag
-                    profileConfigDigests[it.id] = computeProfileConfigDigest(it, resolvedChainHops[it.id].orEmpty())
-                }
-            }
+            buildSelectorMembersSafely(
+                orderedMembers = list.sortedBy { it.type == ProxyEntity.TYPE_CHAIN },
+                selectedProxyId = proxy.id,
+                idOf = { it.id },
+                isFullConfig = { member ->
+                    member.type == TYPE_CONFIG && (member.requireBean() as? ConfigBean)?.type == 0
+                },
+                buildMember = { member -> buildChain(member.id, member) },
+                onMemberBuilt = { member, builtTag ->
+                    tagMap[member.id] = builtTag
+                    profileConfigDigests[member.id] = computeProfileConfigDigest(member, resolvedChainHops[member.id].orEmpty())
+                },
+                onNonSelectedFailure = { member, err ->
+                    Logs.w("Skipping broken non-selected profile '${member.displayName()}' (#${member.id}) in selector group: ${err.message}")
+                },
+            )
             val selectorOutbounds = list.mapNotNull { tagMap[it.id] }
             selectorCandidateTags.addAll(selectorOutbounds)
             outbounds.add(0, Outbound_SelectorOptions().apply {
@@ -718,15 +716,11 @@ fun buildConfig(
                 Logs.w("Skipping full-config profile '${target.displayName()}' (#$key) as routing rule outbound target")
                 null
             } else {
-                runCatching { buildChain(key, target) }
-                    .onFailure { err ->
-                        Logs.w("Skipping broken routing rule outbound '${target.displayName()}' (#$key): ${err.message}")
-                    }
-                    .getOrNull()
+                buildRuleTargetOrNull({ buildChain(key, target) }) { err ->
+                    Logs.w("Skipping broken routing rule outbound '${target.displayName()}' (#$key): ${err.message}")
+                }
             }
         }
-        // Any outbound explicitly targeted by a routing rule must stay active for traffic metering even if unselected in the selector.
-        extraProxies.keys.mapNotNull { tagMap[it] }.forEach { selectorCandidateTags.remove(it) }
 
         // apply user rules
         for (rule in extraRules) {
@@ -1015,7 +1009,9 @@ fun buildConfig(
             tagToProfileId = tagMap.entries.associate { (id, tag) -> tag to id },
             selectorGroupMetaDigest = if (buildSelector) computeGroupMetaDigest(group) else "",
             referencedProfileIds = referencedProfileIds.toSet(),
-            selectorCandidateTags = if (buildSelector) selectorCandidateTags.toSet() else null,
+            selectorCandidateTags = if (buildSelector) {
+                selectorOnlyTrafficTags(selectorCandidateTags, tagMap, extraRules.asSequence().map { it.outbound })
+            } else null,
         )
     }
 
@@ -1160,6 +1156,25 @@ internal fun parseRulePortFilter(raw: String): ParsedPortFilter {
     )
 }
 
+// Keep portable endpoint JSON for import and export. Android's libcore registers
+// WireGuard only; reject Tailscale during staged construction, not after startup.
+private class UnsupportedAndroidEndpoint :
+    IllegalStateException("Tailscale endpoints are not supported by this Android core")
+
+internal fun checkAndroidEndpointSupport(type: String?, forExport: Boolean) {
+    if (!forExport && type?.trim().equals("tailscale", ignoreCase = true)) {
+        throw UnsupportedAndroidEndpoint()
+    }
+}
+
+internal fun buildRuleTargetOrNull(build: () -> String, onFailure: (Throwable) -> Unit): String? =
+    runCatching(build).onFailure { err ->
+        // A fixed rule is not an optional selector candidate. Never drop this
+        // rule and route its traffic through the default just because of this check.
+        if (err is UnsupportedAndroidEndpoint) throw err
+        onFailure(err)
+    }.getOrNull()
+
 internal fun isEndpointCustomType(type: String?): Boolean =
     type?.lowercase() in setOf("wireguard", "tailscale")
 
@@ -1224,6 +1239,18 @@ internal fun shouldAttachMultiplex(
     outbound: SingBoxOption,
     customType: String? = null,
 ): Boolean = outbound !is Outbound_VLESSXHTTPOptions && customType?.lowercase() != "vless_xhttp"
+
+// Unlike extraProxies (a build deduplication list), fixed rules can also target
+// the initial profile. Keep that profile metered after the selector moves away.
+internal fun selectorOnlyTrafficTags(
+    selectorTags: Set<String>,
+    tagMap: Map<Long, String>,
+    ruleOutbounds: Sequence<Long>,
+): Set<String> = selectorTags.toMutableSet().apply {
+    for (id in ruleOutbounds) {
+        if (id > 0L) tagMap[id]?.let { remove(it) }
+    }
+}
 
 internal fun populateExtraProxyTags(
     extraProxyIds: Iterable<Long>,
@@ -1737,5 +1764,27 @@ internal fun migrateLegacyWireGuardOutbounds(configMap: MutableMap<String, Any>)
     }
     if (endpointsModified && existingEndpoints.isNotEmpty()) {
         configMap["endpoints"] = existingEndpoints
+    }
+}
+
+internal inline fun <T> buildSelectorMembersSafely(
+    orderedMembers: Iterable<T>,
+    selectedProxyId: Long,
+    idOf: (T) -> Long,
+    isFullConfig: (T) -> Boolean,
+    buildMember: (T) -> String,
+    onMemberBuilt: (T, String) -> Unit,
+    onNonSelectedFailure: (T, Throwable) -> Unit,
+) {
+    for (member in orderedMembers) {
+        if (isFullConfig(member)) continue
+        if (idOf(member) == selectedProxyId) {
+            val builtTag = buildMember(member)
+            onMemberBuilt(member, builtTag)
+        } else {
+            runCatching { buildMember(member) }
+                .onSuccess { builtTag -> onMemberBuilt(member, builtTag) }
+                .onFailure { err -> onNonSelectedFailure(member, err) }
+        }
     }
 }

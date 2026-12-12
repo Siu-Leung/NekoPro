@@ -2,6 +2,25 @@
 
 本文件归档 **NekoPro** 历次版本的完整改动日志。当前最新正式版说明亦可参见 [`README.md`](README.md)。
 
+### v1.5.7 正式版改动日志
+
+- **按应用分流**：应用规则使用当前 VPN 会话实际建立的 IPv4/IPv6 地址来查询应用 UID。不改变系统分应用名单。
+- **流量统计**：服务销毁时结算所属会话的剩余流量。组内热切后，仍被固定规则引用的初始节点继续单独计量。
+- **订阅与备份**：提交阶段取消不再把已落库的订阅回滚成旧文件。变更订阅来源时先保存分组，成功后再清理旧缓存。若路由规则指定具体节点，请从同一份备份同时恢复「分组和配置」与「路由规则」，避免旧数字 ID 指向别的节点。
+- **导入与热切**：Clash Mieru 多端口和范围分别保留，错误列表不会部分导入；Hysteria 2 JSON 不再误判为 Hysteria 1。Android 不支持 Tailscale 出站：未选中的候选可隔离，选中或由固定规则引用时明确报错。升级保留现有 Selector 开关；若 RC1 已改变你的选择，需要手动调整一次。
+- **规则资源**：GeoIP、GeoSite 与 SRS 在替换前解码校验，校验失败保留旧库。接受兼容的 SRS 1–5。沿用 RC1 的证书指纹、GeoSite 缺分类与读盘失败区分、已发布摘要校验和日志修复。
+
+### v1.5.7-rc1 预览版改动日志 (2026-12-12)
+
+- **全协议证书指纹 Fail-Closed 收口、GeoSite 损坏库隔离与规则校验加固（`V-01` / `V-02` / `V-03`）**：
+  - 将 VLESS（含 `vless_xhttp`）、VMess、Trojan、HTTP(S)、Hysteria 1/2、TUIC、AnyTLS、Juicity 的 URI 链接、Clash YAML 订阅与出站构造器统一升级为 `parseCertSha256PinListStrict` fail-closed 严格校验：凡配置非空畸形 SHA-256 证书指纹（或在不兼容证书 SHA-256 锁定的 MASQUE Clash 条目上配置 `fingerprint`）均直接拒绝解析/构造，彻底杜绝畸形指纹静默回退至未锁定普通 CA 校验。
+  - 在 `sing-box/common/geosite` 拆分导出 `geosite.ErrCodeNotFound` 哨兵错误（仅当类别键不存在于索引表时触发）：对规则库未收录类别（新增 `claude` → `anthropic`、`chatgpt` → `openai` 同义映射）继续单规则安全降级为空规则集，而对截断或 I/O 损坏的 `geosite.db` 载荷严格保持 fail-closed 报错中止。
+  - 收紧 `AssetsActivity` 地理规则 `.sha256sum` 摘要校验：API 明确发布 `.sha256sum` 资产时强制校验摘要（任何拉取失败或内容不匹配均拒绝覆盖本地规则库），Web 重定向免配额回退分支仅在显式 `HTTP 404` 时跳过摘要。
+- **Selector 分组容错与存量热切迁移、规则资产更新、Clash API `/upgrade/ui` SSRF 防护与日志安全（`P2-F01`..`P2-F10`）**：
+  - 修复 Selector 分组中任一未选中的独立节点参数损坏时连坐阻塞当前健康选中节点启动的问题（`buildSelectorMembersSafely` 原子回滚隔离非选中损坏节点，选中节点自身故障仍保持 fail-closed）；将 `ProxyGroup.isSelector` 默认开启并为存量老分组执行一次性 `migrated_selector_default_v157` 自动升级，消除老用户切节点频繁回退全量重载断流。
+  - 修复 `ClashAPI` `POST /upgrade/ui` 在未配置 `external_ui_download_url` 时默认拉取 Yacd 覆盖内置离线 `metacubexd` 面板的问题，补齐 `https://` 与公网路由 IP 拨号/重定向 SSRF 拦截及启动期 `metacubexd` 自愈重提；修复 `MetaCubeX/meta-rules-dat` 仅预发布仓库 `releases/latest` 404 无法更新与 `geoip`（8 位）/ `geosite`（14 位）跨量纲版本号倒置覆盖问题。
+  - 修复 `sing-box/log/observable` 并发 `SetLevel`/`Log` 数据竞争（改为 `atomic.Uint32` 并纳入 CI `-race` 门禁）；将 `InitCore` 与设置页日志缓冲区严格限制在 `50–8192 KB` 防止 32 位溢出与启动 `OOM`；外部导出日志默认强制脱敏代理地址并扩展 `.win`/`.ms`/`.ovh`/Punycode 域名后缀；统一剥离 Hysteria/TUIC/Juicity/MASQUE/AnyTLS/HTTPS 的 `SNI` `:port` 后缀并在 AnyTLS 存在证书锁定时抑制节点级 `insecure`；校验桌面快捷方式 `profileId` 有效性并清理 `VpnService` 重复 `setMetered` 调用。
+
 ### v1.5.6 正式版改动日志 (2026-12-12)
 
 - **规则分流启动崩溃根治、VPN 销毁资源回收与 TUN 子网/热切对齐**：

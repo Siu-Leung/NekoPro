@@ -80,3 +80,35 @@ func TestSubscribeReturnsErrorWhenObserverNil(t *testing.T) {
 	// UnSubscribe must also be a safe no-op when observer is nil.
 	factory.UnSubscribe(nil)
 }
+
+func TestConcurrentSetLevelAndLogNoRace(t *testing.T) {
+	pw := &recordingPlatformWriter{}
+	factory := NewDefaultFactory(context.Background(), Formatter{}, io.Discard, "", pw, true)
+	if err := factory.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer factory.Close()
+
+	logger := factory.NewLogger("race")
+	levels := []Level{LevelError, LevelWarn, LevelInfo, LevelDebug, LevelTrace}
+	var wg sync.WaitGroup
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			factory.SetLevel(levels[i%len(levels)])
+			_ = factory.Level()
+		}
+	}()
+	for w := 0; w < 3; w++ {
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				logger.Debug("concurrent debug")
+				logger.Info("concurrent info")
+				logger.Warn("concurrent warn")
+			}
+		}()
+	}
+	wg.Wait()
+}

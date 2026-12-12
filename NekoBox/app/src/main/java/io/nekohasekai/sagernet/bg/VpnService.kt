@@ -113,7 +113,11 @@ class VpnService : BaseVpnService(),
         override fun getLocalizedMessage() = getString(R.string.reboot_required)
     }
 
-    fun startVpn(tunOptionsJson: String, tunPlatformOptionsJson: String): Int {
+    fun startVpn(
+        tunOptionsJson: String,
+        tunPlatformOptionsJson: String,
+        recordClientAddress: (String) -> Unit,
+    ): Int {
 //        Logs.d(tunOptionsJson)
 //        Logs.d(tunPlatformOptionsJson)
 //        val tunOptions = JSONObject(tunOptionsJson)
@@ -124,13 +128,17 @@ class VpnService : BaseVpnService(),
             .setMtu(DataStore.mtu)
         val ipv6Mode = DataStore.ipv6Mode
 
-        // address
+        // The GUI, not the inbound JSON, chooses the actual TUN client addresses.
+        fun addClientAddress(host: String, prefixLength: Int) {
+            builder.addAddress(host, prefixLength)
+            recordClientAddress(host)
+        }
         if (ipv6Mode != IPv6Mode.ONLY) {
-            builder.addAddress(PRIVATE_VLAN4_CLIENT, 30)
+            addClientAddress(PRIVATE_VLAN4_CLIENT, 30)
             builder.addDnsServer(PRIVATE_VLAN4_ROUTER)
         }
         if (ipv6Mode != IPv6Mode.DISABLE) {
-            builder.addAddress(PRIVATE_VLAN6_CLIENT, 126)
+            addClientAddress(PRIVATE_VLAN6_CLIENT, 126)
             builder.addDnsServer(PRIVATE_VLAN6_ROUTER)
         }
 
@@ -152,7 +160,6 @@ class VpnService : BaseVpnService(),
         }
 
         updateUnderlyingNetwork(builder)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(metered)
 
         // app route
         val packageName = packageName
@@ -179,8 +186,7 @@ class VpnService : BaseVpnService(),
             if (proxyApps) {
                 individual.addAll(DataStore.individual.split('\n').filter { it.isNotBlank() })
                 if (bypass && needBypassRootUid) {
-                    val individualNew = allApps.toMutableList()
-                    individualNew.removeAll(individual)
+                    val individualNew = allApps.filterTo(HashSet(allApps.size)) { it !in individual }
                     individual.clear()
                     individual.addAll(individualNew)
                     bypass = false
@@ -230,7 +236,7 @@ class VpnService : BaseVpnService(),
         }
 
         metered = DataStore.meteredNetwork
-        if (Build.VERSION.SDK_INT >= 29) builder.setMetered(metered)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(metered)
         conn = builder.establish() ?: throw NullConnectionException()
 
         return conn!!.detachFd()

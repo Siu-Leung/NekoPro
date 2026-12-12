@@ -498,7 +498,7 @@ func TestUpgradeUIPreservesExistingDashboardOnFailureAndSerializesConcurrentUpgr
 
 	var modeMu sync.Mutex
 	serveMode := "corrupt"
-	zipServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	zipServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		modeMu.Lock()
 		m := serveMode
 		modeMu.Unlock()
@@ -520,6 +520,7 @@ func TestUpgradeUIPreservesExistingDashboardOnFailureAndSerializesConcurrentUpgr
 		ExternalUI:            uiDir,
 		ExternalUIDownloadURL: zipServer.URL + "/ui.zip",
 	})
+	srv.externalUITestHTTPClient = zipServer.Client()
 
 	// 1. Corrupt zip and HTTP 500 must NEVER delete existing working index.html!
 	for _, failMode := range []string{"corrupt", "http500"} {

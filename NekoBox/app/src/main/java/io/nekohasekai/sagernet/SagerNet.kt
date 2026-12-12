@@ -142,7 +142,6 @@ class SagerNet : Application(),
 
     @SuppressLint("InlinedApi")
     companion object {
-
         lateinit var application: SagerNet
 
         val isTv by lazy {

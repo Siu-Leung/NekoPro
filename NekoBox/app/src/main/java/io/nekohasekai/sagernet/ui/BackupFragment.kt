@@ -16,6 +16,7 @@ import com.google.gson.stream.JsonReader
 import com.google.gson.stream.JsonToken
 import com.jakewharton.processphoenix.ProcessPhoenix
 import io.nekohasekai.sagernet.BuildConfig
+import io.nekohasekai.sagernet.Key
 import io.nekohasekai.sagernet.R
 import io.nekohasekai.sagernet.SagerNet
 import io.nekohasekai.sagernet.bg.Executable
@@ -197,27 +198,28 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
     }
 
     fun doBackup(profile: Boolean, rule: Boolean, setting: Boolean): String {
+        // Keep numeric references and their owners in the same Room snapshot.
+        // Do the expensive parcel encoding only after the transaction ends.
+        var profiles: List<ProxyEntity> = emptyList()
+        var groups: List<ProxyGroup> = emptyList()
+        var rules: List<RuleEntity> = emptyList()
+        if (profile || rule) {
+            SagerDatabase.instance.runInTransaction {
+                if (profile) {
+                    profiles = SagerDatabase.proxyDao.getAll()
+                    groups = SagerDatabase.groupDao.allGroups()
+                }
+                if (rule) rules = SagerDatabase.rulesDao.allRules()
+            }
+        }
         val out = JSONObject().apply {
             put("version", 1)
             if (profile) {
-                put("profiles", JSONArray().apply {
-                    SagerDatabase.proxyDao.getAll().forEach {
-                        put(it.toBase64Str())
-                    }
-                })
-
-                put("groups", JSONArray().apply {
-                    SagerDatabase.groupDao.allGroups().forEach {
-                        put(it.toBase64Str())
-                    }
-                })
+                put("profiles", JSONArray().apply { profiles.forEach { put(it.toBase64Str()) } })
+                put("groups", JSONArray().apply { groups.forEach { put(it.toBase64Str()) } })
             }
             if (rule) {
-                put("rules", JSONArray().apply {
-                    SagerDatabase.rulesDao.allRules().forEach {
-                        put(it.toBase64Str())
-                    }
-                })
+                put("rules", JSONArray().apply { rules.forEach { put(it.toBase64Str()) } })
             }
             if (setting) {
                 put("settings", JSONArray().apply {
@@ -305,6 +307,10 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
                 .setView(import.root)
                 .setPositiveButton(R.string.backup_import) { _, _ ->
                     if (!isAdded) return@setPositiveButton
+                    val importProfiles = parsed.profiles != null && import.backupConfigurations.isChecked
+                    val importRules = parsed.rules != null && import.backupRules.isChecked
+                    val importSettings = parsed.settings != null && import.backupSettings.isChecked
+                    if (!importProfiles && !importRules && !importSettings) return@setPositiveButton
                     SagerNet.stopService()
 
                     val binding = LayoutProgressBinding.inflate(layoutInflater)
@@ -313,9 +319,6 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
                         .setView(binding.root)
                         .setCancelable(false)
                         .show()
-                    val importProfiles = import.backupConfigurations.isChecked
-                    val importRules = import.backupRules.isChecked
-                    val importSettings = import.backupSettings.isChecked
                     runOnDefaultDispatcher {
                         runCatching {
                             val stopDeadlineNs = System.nanoTime() + 3_000_000_000L
@@ -324,6 +327,10 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
                                 System.nanoTime() < stopDeadlineNs
                             ) {
                                 delay(100L)
+                            }
+                            val state = DataStore.serviceState
+                            check(!state.started && state != io.nekohasekai.sagernet.bg.BaseService.State.Stopping) {
+                                app.getString(R.string.backup_service_busy)
                             }
                             finishImport(
                                 parsed,
@@ -335,7 +342,10 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
                         }.onFailure {
                             Logs.w(it)
                             onMainDispatcher {
-                                if (isAdded) alert(it.readableMessage).tryToShow()
+                                val host = activity
+                                if (isAdded && host != null && !host.isFinishing && !host.isDestroyed) {
+                                    alert(it.readableMessage).show()
+                                }
                             }
                         }
 
@@ -405,7 +415,7 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
     }
 
     /**
-     * Imports selected sections from a streamed backup payload into Room databases atomically.
+     * Imports selected sections from a streamed backup payload into two Room databases.
      *
      * All selected sections are strictly decoded and validated in memory before any table is
      * cleared so a corrupt, truncated, or future-version backup never wipes existing user data.
@@ -460,36 +470,73 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
             }
         } else null
 
-        var restoredProfilesAndGroups = false
+        val profileIds = profiles?.mapTo(HashSet()) { it.id }
+        val groupIds = groups?.mapTo(HashSet()) { it.id }
+        if (profiles != null && groups != null) {
+            require(profileIds != null && profileIds.size == profiles.size && profileIds.all { it > 0L } &&
+                groupIds != null && groupIds.size == groups.size && groupIds.all { it > 0L } &&
+                profiles.all { it.groupId in groupIds }
+            ) { app.getString(R.string.invalid_backup_file) }
+        }
+
+        fun applySettings() {
+            if (settings == null && profiles == null) return
+            PublicDatabase.instance.runInTransaction {
+                val dao = PublicDatabase.kvPairDao
+                val selectionKeys = setOf(Key.PROFILE_ID, Key.PROFILE_CURRENT, Key.PROFILE_GROUP)
+                if (settings == null) {
+                    // Existing selections cannot follow a replacement profile ID space.
+                    selectionKeys.forEach { dao.delete(it) }
+                } else {
+                    // A settings-only import must keep this installation's selections.
+                    val localSelections = if (profiles == null) selectionKeys.mapNotNull { dao[it] } else emptyList()
+                    val incoming = settings.filter { pair ->
+                        when (pair.key) {
+                            Key.PROFILE_ID, Key.PROFILE_CURRENT -> pair.long?.let { profileIds?.contains(it) } == true
+                            Key.PROFILE_GROUP -> pair.long?.let { groupIds?.contains(it) } == true
+                            else -> true
+                        }
+                    }
+                    dao.reset()
+                    dao.insert(incoming + localSelections)
+                }
+            }
+        }
+
         if (profiles != null || rules != null) {
             SagerDatabase.instance.runInTransaction {
+                // Check retained rules inside the write transaction, before any reset.
+                val issue = checkBackupRuleTargets(profileIds, rules?.map { it.outbound }) {
+                    SagerDatabase.rulesDao.allRules().map { it.outbound }
+                }
+                when (issue) {
+                    BackupRuleIssue.PARTIAL -> error(app.getString(R.string.backup_fixed_rule_requires_profiles))
+                    BackupRuleIssue.MISSING -> error(app.getString(R.string.backup_rule_missing_profile))
+                    null -> Unit
+                }
                 if (profiles != null && groups != null) {
                     SagerDatabase.proxyDao.reset()
                     SagerDatabase.proxyDao.insert(profiles)
                     SagerDatabase.groupDao.reset()
                     SagerDatabase.groupDao.insert(groups)
-                    restoredProfilesAndGroups = true
                 }
                 if (rules != null) {
                     SagerDatabase.rulesDao.reset()
                     SagerDatabase.rulesDao.insert(rules)
                 }
+                // A settings write failure aborts the still-open main transaction.
+                // These are separate databases, not a crash-atomic two-phase commit.
+                applySettings()
             }
+        } else {
+            applySettings()
         }
-        // Delete old subscription snapshot files ONLY AFTER the Room transaction succeeds so a
-        // database failure rolls back cleanly without losing existing local subscription edits.
-        if (restoredProfilesAndGroups) {
+        if (profiles != null) {
             runCatching {
                 io.nekohasekai.sagernet.group.SubscriptionConfigStore.deleteAll()
             }.onFailure { Logs.w(it) }
         }
-        if (settings != null) {
-            PublicDatabase.instance.runInTransaction {
-                PublicDatabase.kvPairDao.reset()
-                PublicDatabase.kvPairDao.insert(settings)
-            }
-        }
-        if (restoredProfilesAndGroups || settings != null) {
+        if (profiles != null || settings != null) {
             runCatching {
                 io.nekohasekai.sagernet.bg.SubscriptionUpdater.reconfigureUpdater()
             }.onFailure { Logs.w(it) }

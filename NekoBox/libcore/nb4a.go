@@ -21,6 +21,23 @@ import (
 //go:linkname resourcePaths github.com/sagernet/sing-box/constant.resourcePaths
 var resourcePaths []string
 
+const (
+	minLogBufSizeKb int32 = 50
+	maxLogBufSizeKb int32 = 8192
+)
+
+// clampLogBufSizeBytes bounds the user-configured log ring size to [50 KiB, 8 MiB]
+// so 32-bit architectures never overflow `int(kb)*1024` and 64-bit architectures
+// never allocate hundreds of MiB during startup truncation in `neko_log.SetupLog`.
+func clampLogBufSizeBytes(sizeKb int32) int {
+	if sizeKb < minLogBufSizeKb {
+		sizeKb = minLogBufSizeKb
+	} else if sizeKb > maxLogBufSizeKb {
+		sizeKb = maxLogBufSizeKb
+	}
+	return int(sizeKb) * 1024
+}
+
 func NekoLogPrintln(s string) {
 	log.Println(s)
 }
@@ -65,12 +82,9 @@ func InitCore(process, cachePath, internalAssets, externalAssets string,
 	extractAssets()
 
 	// Set up log
-	if maxLogSizeKb < 50 {
-		maxLogSizeKb = 50
-	}
 	neko_log.SetLogWriterDisable(!logEnable)
 	neko_log.TruncateOnStart = isBgProcess
-	neko_log.SetupLog(int(maxLogSizeKb)*1024, filepath.Join(cachePath, "neko.log"))
+	neko_log.SetupLog(clampLogBufSizeBytes(maxLogSizeKb), filepath.Join(cachePath, "neko.log"))
 
 	// certs: load synchronously from app-private internal storage before any TLS
 	// connections start, appending to system roots rather than replacing them.

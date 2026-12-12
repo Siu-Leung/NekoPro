@@ -412,9 +412,13 @@
     <string name="backup_settings">設定</string>
     <string name="backup_import">匯入</string>
     <string name="backup_import_summary">匯入將覆蓋現有資料。</string>
+    <string name="backup_fixed_rule_requires_profiles">有路由規則指定了特定節點。為避免指向其他節點，請從同一份備份同時還原「分組和設定檔」與「路由規則」。</string>
+    <string name="backup_rule_missing_profile">備份中缺少路由規則指定的節點。請檢查原有規則並重新備份。</string>
+    <string name="backup_service_busy">服務尚未停止，請等服務停止後再匯入。</string>
+    <string name="group_save_failed">無法儲存分組，請檢查分組後再試。</string>
     <string name="backup_importing">正在匯入…</string>
     <string name="backup_groups_and_configurations">分組和設定檔</string>
-    <string name="backup_summary">如果路由規則不與設定檔一起備份，則自訂出站將丟失。</string>
+    <string name="backup_summary">如果規則指定了特定節點，請將「分組和設定檔」與「路由規則」一起備份及還原。</string>
     <string name="backup_not_file">不是一個備份檔案，預計 .json，但 %s</string>
     <string name="packet_encoding">封包編碼</string>
     <string name="shared_text_import_failed">分享的文字中沒有支援的節點或訂閱</string>

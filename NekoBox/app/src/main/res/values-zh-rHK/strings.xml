@@ -119,4 +119,9 @@
     <string name="reset_routes_message">你確定要將所有路由規則重設為預設值嗎？</string>
     <string name="vless_encryption">VLESS 加密</string>
     <string name="vless_encryption_cleared_for_transport">VLESS 加密僅支援 TCP 或 XHTTP 傳輸，已自動清除。</string>
+    <string name="backup_summary">如果規則指定了特定節點，請將「分組和設定檔」與「路由規則」一起備份及還原。</string>
+    <string name="backup_fixed_rule_requires_profiles">有路由規則指定了特定節點。為避免指向其他節點，請從同一份備份同時還原「分組和設定檔」與「路由規則」。</string>
+    <string name="backup_rule_missing_profile">備份中缺少路由規則指定的節點。請檢查原有規則並重新備份。</string>
+    <string name="backup_service_busy">服務尚未停止，請等服務停止後再匯入。</string>
+    <string name="group_save_failed">無法儲存分組，請檢查分組後再試。</string>
 </resources>

@@ -5,6 +5,8 @@ import com.google.gson.JsonParser
 import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.fmt.LOCALHOST
 import io.nekohasekai.sagernet.fmt.parseCertSha256PinList
+import io.nekohasekai.sagernet.fmt.parseCertSha256PinListStrict
+import io.nekohasekai.sagernet.fmt.v2ray.stripPortFromHostAuthority
 import io.nekohasekai.sagernet.ktx.*
 import moe.matsuri.nb4a.SingBoxOptions
 import moe.matsuri.nb4a.utils.listByLineOrComma
@@ -31,7 +33,7 @@ fun parseHysteria1(url: String): HysteriaBean {
             serverPorts = it
         }
         link.queryParameter("peer")?.also {
-            sni = it
+            sni = stripPortFromHostAuthority(it)
         }
         link.queryParameter("auth")?.takeIf { it.isNotBlank() }?.also {
             authPayloadType = if (link.queryParameter("auth_type").equals("base64", ignoreCase = true)) {
@@ -47,7 +49,7 @@ fun parseHysteria1(url: String): HysteriaBean {
         }
         val rawPin = link.queryParameter("pinSHA256") ?: link.queryParameter("pcs")
         val hasPinParam = !rawPin.isNullOrBlank()
-        val parsedPins = parseCertSha256PinList(rawPin)
+        val parsedPins = parseCertSha256PinListStrict(rawPin)
         if (parsedPins.isNotEmpty()) {
             pinnedPeerCertificateSha256 = parsedPins.joinToString("\n")
         }
@@ -102,11 +104,11 @@ fun parseHysteria2(url: String): HysteriaBean {
             serverPorts = it
         }
         (link.queryParameter("sni") ?: link.queryParameter("peer"))?.also {
-            sni = it
+            sni = stripPortFromHostAuthority(it)
         }
         val rawPin = link.queryParameter("pinSHA256") ?: link.queryParameter("pcs")
         val hasPinParam = !rawPin.isNullOrBlank()
-        val parsedPins = parseCertSha256PinList(rawPin)
+        val parsedPins = parseCertSha256PinListStrict(rawPin)
         if (parsedPins.isNotEmpty()) {
             pinnedPeerCertificateSha256 = parsedPins.joinToString("\n")
         }
@@ -161,12 +163,13 @@ fun HysteriaBean.toUri(): String {
     if (pins.isNotEmpty()) {
         builder.addQueryParameter("pinSHA256", pins.joinToString(";"))
     }
-    if (allowInsecure == true && pins.isEmpty()) {
+    if (allowInsecure == true && pins.isEmpty() && pinnedPeerCertificateSha256.isNullOrBlank()) {
         builder.addQueryParameter("insecure", "1")
     }
+    val cleanSni = stripPortFromHostAuthority(sni)
     if (protocolVersion == 1) {
-        if (sni!!.isNotBlank()) {
-            builder.addQueryParameter("peer", sni)
+        if (cleanSni.isNotBlank()) {
+            builder.addQueryParameter("peer", cleanSni)
         }
         if (authPayloadType != HysteriaBean.TYPE_NONE && !authPayload.isNullOrBlank()) {
             builder.addQueryParameter("auth", authPayload)
@@ -193,8 +196,8 @@ fun HysteriaBean.toUri(): String {
             }
         }
     } else {
-        if (sni!!.isNotBlank()) {
-            builder.addQueryParameter("sni", sni)
+        if (cleanSni.isNotBlank()) {
+            builder.addQueryParameter("sni", cleanSni)
         }
         if (obfuscation!!.isNotBlank()) {
             builder.addQueryParameter("obfs", "salamander")
@@ -282,7 +285,7 @@ internal fun parseHysteria1Json(json: JsonObject): HysteriaBean {
                 }
             }
         }
-        sni = json.optHysteriaString("server_name")
+        sni = json.optHysteriaString("server_name")?.let(::stripPortFromHostAuthority)
         alpn = json.optHysteriaString("alpn")
         allowInsecure = json.optHysteriaBoolean("insecure")
 
@@ -339,11 +342,12 @@ fun HysteriaBean.buildHysteria1Config(port: Int, cacheFile: (() -> File)?): Stri
             HysteriaBean.TYPE_BASE64 -> put("auth", authPayload)
             HysteriaBean.TYPE_STRING -> put("auth_str", authPayload)
         }
-        if (sni!!.isBlank() && finalAddress == LOCALHOST && !serverAddress!!.isIpAddress()) {
+        if (stripPortFromHostAuthority(sni).isBlank() && finalAddress == LOCALHOST && !serverAddress!!.isIpAddress()) {
             sni = serverAddress
         }
-        if (sni!!.isNotBlank()) {
-            put("server_name", sni)
+        val effectiveSni = stripPortFromHostAuthority(sni)
+        if (effectiveSni.isNotBlank()) {
+            put("server_name", effectiveSni)
         }
         if (alpn!!.isNotBlank()) put("alpn", alpn)
         if (caText!!.isNotBlank() && cacheFile != null) {
@@ -397,7 +401,8 @@ fun buildSingBoxOutboundHysteriaBean(
         }
     }
     val validHopInterval = (bean.hopInterval ?: 10).takeIf { it > 0 } ?: 10
-    val pins = parseCertSha256PinList(bean.pinnedPeerCertificateSha256)
+    val pins = parseCertSha256PinListStrict(bean.pinnedPeerCertificateSha256)
+    val effectiveSni = stripPortFromHostAuthority(bean.sni)
     return when (bean.protocolVersion) {
         1 -> SingBoxOptions.Outbound_HysteriaOptions().apply {
             type = "hysteria"
@@ -423,8 +428,8 @@ fun buildSingBoxOutboundHysteriaBean(
                 recv_window = bean.connectionReceiveWindow!!.toLong()
             }
             tls = SingBoxOptions.OutboundTLSOptions().apply {
-                if (bean.sni!!.isNotBlank()) {
-                    server_name = bean.sni
+                if (effectiveSni.isNotBlank()) {
+                    server_name = effectiveSni
                 }
                 if (bean.alpn!!.isNotBlank()) {
                     alpn = bean.alpn!!.listByLineOrComma()
@@ -458,8 +463,8 @@ fun buildSingBoxOutboundHysteriaBean(
             }
             password = bean.authPayload
             tls = SingBoxOptions.OutboundTLSOptions().apply {
-                if (bean.sni!!.isNotBlank()) {
-                    server_name = bean.sni
+                if (effectiveSni.isNotBlank()) {
+                    server_name = effectiveSni
                 }
                 alpn = listOf("h3")
                 if (bean.caText!!.isNotBlank()) {

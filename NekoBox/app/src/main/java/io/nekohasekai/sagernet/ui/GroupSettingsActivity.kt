@@ -106,9 +106,7 @@ class GroupSettingsActivity(
                     // An adopted resolver and cached raw config belong to the exact old source.
                     adoptedNodeDns = ""
                     subscriptionUserinfo = ""
-                    if (id > 0L) {
-                        io.nekohasekai.sagernet.group.SubscriptionConfigStore.delete(id)
-                    }
+                    lastUpdated = 0
                 }
                 link = DataStore.subscriptionLink
                 forceResolve = DataStore.subscriptionForceResolve
@@ -122,9 +120,6 @@ class GroupSettingsActivity(
         } else {
             // A basic group has no subscription DNS or cached remote config state.
             subscription = null
-            if (id > 0L) {
-                io.nekohasekai.sagernet.group.SubscriptionConfigStore.delete(id)
-            }
         }
         saveManualNodeDns(DataStore.subscriptionNodeDns)
     }
@@ -182,12 +177,8 @@ class GroupSettingsActivity(
         }
         updateGroupType()
         groupType.setOnPreferenceChangeListener { _, newValue ->
-            val nextType = (newValue as String).toInt()
-            updateGroupType(nextType)
-            if (DataStore.editingId == 0L && nextType == GroupType.SUBSCRIPTION && !DataStore.groupIsSelector) {
-                DataStore.groupIsSelector = true
-                findPreference<SwitchPreference>(Key.GROUP_IS_SELECTOR)?.isChecked = true
-            }
+            // ProxyGroup.init() already seeded the default. Keep any explicit draft choice.
+            updateGroupType((newValue as String).toInt())
             true
         }
 
@@ -648,12 +639,25 @@ class GroupSettingsActivity(
             if (editingId == 0L) {
                 GroupManager.createGroup(ProxyGroup().apply { serialize() })
             } else if (needSave()) {
-                val entity = SagerDatabase.groupDao.getById(editingId)
-                if (entity != null) GroupManager.updateGroup(entity.apply { serialize() })
+                val entity = checkNotNull(SagerDatabase.groupDao.getById(editingId))
+                val oldLink = if (entity.type == GroupType.SUBSCRIPTION) entity.subscription?.link.orEmpty() else null
+                entity.serialize()
+                val sourceChangeFrom = oldLink?.takeIf {
+                    entity.type != GroupType.SUBSCRIPTION || entity.subscription?.link.orEmpty() != it
+                }
+                GroupManager.updateGroup(entity, sourceChangeFrom)
             }
             finished = true
             onMainDispatcher {
                 finish()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            onMainDispatcher {
+                if (!isFinishing && !isDestroyed) {
+                    Toast.makeText(this@GroupSettingsActivity, R.string.group_save_failed, Toast.LENGTH_LONG).show()
+                }
             }
         } finally {
             if (!finished) {

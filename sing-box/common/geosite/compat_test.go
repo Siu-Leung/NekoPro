@@ -231,3 +231,34 @@ func generateLargeItems(count int) map[string][]Item {
 	}
 	return map[string][]Item{"large": items}
 }
+
+func TestVerifySharedGeositePayload(t *testing.T) {
+	// Valid compact index: an empty list and two aliases at the same offset.
+	var db bytes.Buffer
+	require.NoError(t, db.WriteByte(0))
+	put := func(value uint64) {
+		_, err := varbin.WriteUvarint(&db, value)
+		require.NoError(t, err)
+	}
+	put(3)
+	for _, code := range []string{"example", "empty", "alias"} {
+		require.NoError(t, writeString(&db, code))
+		put(0)
+		if code == "empty" {
+			put(0)
+		} else {
+			put(1)
+		}
+	}
+	require.NoError(t, db.WriteByte(RuleTypeDomain))
+	require.NoError(t, writeString(&db, "example.org"))
+
+	require.NoError(t, Verify(bytes.NewReader(db.Bytes())))
+	reader, _, err := NewReader(bytes.NewReader(db.Bytes()))
+	require.NoError(t, err)
+	for _, code := range []string{"example", "alias"} {
+		items, err := reader.Read(code)
+		require.NoError(t, err)
+		require.Equal(t, []Item{{Type: RuleTypeDomain, Value: "example.org"}}, items)
+	}
+}
