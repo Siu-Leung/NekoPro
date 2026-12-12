@@ -116,6 +116,11 @@ func TestGeositeConcurrentReadAndResetClosesFiles(t *testing.T) {
 
 func writeTestGeoipDB(t *testing.T, dir, code string) string {
 	t.Helper()
+	return writeTypedTestGeoipDB(t, dir, code, "sing-geoip")
+}
+
+func writeTypedTestGeoipDB(t *testing.T, dir, code, databaseType string) string {
+	t.Helper()
 	var buf bytes.Buffer
 	// 1-node 24-bit search tree: left record -> data offset 0 (node_count + 16 = 17), right -> empty (1).
 	buf.Write([]byte{0x00, 0x00, 0x11, 0x00, 0x00, 0x01})
@@ -124,13 +129,15 @@ func writeTestGeoipDB(t *testing.T, dir, code string) string {
 	// Data section offset 0: UTF-8 string `code` (len < 29).
 	buf.WriteByte(byte(2<<5 | len(code)))
 	buf.WriteString(code)
-	// Metadata marker + minimal metadata map (5 entries).
+	// Metadata with the same empty description as the official sing-geoip DB.
 	buf.WriteString("\xab\xcd\xefMaxMind.com")
 	writeStr := func(s string) {
 		buf.WriteByte(byte(2<<5 | len(s)))
 		buf.WriteString(s)
 	}
-	buf.WriteByte(byte(7<<5 | 5)) // map with 5 entries
+	buf.WriteByte(byte(7<<5 | 6)) // map with 6 entries
+	writeStr("database_type")
+	writeStr(databaseType)
 	writeStr("node_count")
 	buf.Write([]byte{byte(6<<5 | 1), 1}) // uint32 = 1
 	writeStr("record_size")

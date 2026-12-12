@@ -454,6 +454,9 @@ internal suspend fun persistSettledTraffic(
 class TrafficLooper(
     val data: BaseService.Data,
     private val sc: CoroutineScope,
+    // A service may detach its active proxy before dispatching close() to IO.
+    // Final settlement must still drain this session, never a replacement's counters.
+    private val proxy: ProxyInstance,
 ) {
 
     private val stateLock = Any()
@@ -469,7 +472,6 @@ class TrafficLooper(
 
     private fun ensureInitializedLocked(): Boolean {
         if (tracker.isInitialized) return true
-        val proxy = data.proxy ?: return false
         if (!proxy.isInitialized()) return false
         val candidateTags = if (proxy.config.selectorGroupId >= 0L) {
             proxy.config.selectorCandidateTags ?: proxy.config.profileTagMap.values.toSet()
@@ -492,7 +494,8 @@ class TrafficLooper(
      */
     suspend fun persistNow() {
         if (!DataStore.profileTrafficStatistics) return
-        val trafficMap = data.proxy?.takeIf { it.isConfigInitialized }?.config?.trafficMap ?: return
+        if (!proxy.isConfigInitialized) return
+        val trafficMap = proxy.config.trafficMap
         persistSettledTraffic(
             tracker = tracker,
             stateLock = stateLock,
@@ -511,7 +514,8 @@ class TrafficLooper(
             runningJob?.join()
         }
         if (!DataStore.profileTrafficStatistics) return
-        val trafficMap = data.proxy?.takeIf { it.isConfigInitialized }?.config?.trafficMap ?: return
+        if (!proxy.isConfigInitialized) return
+        val trafficMap = proxy.config.trafficMap
         val traffic = persistSettledTraffic(
             tracker = tracker,
             stateLock = stateLock,
@@ -520,6 +524,7 @@ class TrafficLooper(
             ensureInitialized = ::ensureInitializedLocked,
             updateTraffic = ProfileManager::updateTraffic,
         )
+        if (data.proxy !== proxy) return // No callbacks to a detached or replacement service.
         withTimeoutOrNull(500L) {
             data.binder.broadcast { b ->
                 for (t in traffic) {
@@ -543,7 +548,7 @@ class TrafficLooper(
             ensureInitializedLocked()
             tracker.selectMain(
                 id = id,
-                trafficMap = data.proxy?.config?.trafficMap,
+                trafficMap = proxy.config.trafficMap,
                 collectPersistence = persistEnabled,
             )
         }
@@ -582,7 +587,7 @@ class TrafficLooper(
             persistMutex.withLock {
                 synchronized(stateLock) {
                     ensureInitializedLocked()
-                    tracker.clearGroupTraffic(groupId, data.proxy?.config?.trafficMap)
+                    tracker.clearGroupTraffic(groupId, proxy.config.trafficMap)
                 }
             }
         }
@@ -617,7 +622,7 @@ class TrafficLooper(
             val sample = synchronized(stateLock) {
                 tracker.sampleTick(includeProfileSnapshots = profileTrafficStatistics)
             }
-            if (!sc.isActive) return
+            if (!sc.isActive || data.proxy !== proxy) return
 
             val speed = SpeedDisplayData(
                 sample.mainTxRate,

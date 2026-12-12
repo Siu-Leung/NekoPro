@@ -502,12 +502,15 @@
     <string name="backup_groups_and_configurations">Groups and configurations</string>
     <string name="backup_rules">Routing rules</string>
     <string name="backup_settings">Settings</string>
-    <string name="backup_summary">If the routing settings are not backed up with configurations,
-        then custom outbounds will be lost.</string>
+    <string name="backup_summary">If a rule specifies a profile, back up and restore Groups and configurations and Routing rules together.</string>
     <string name="backup_not_file">Not an backup file: excepted .json, but %s</string>
     <string name="invalid_backup_file">Invalid backup file</string>
     <string name="backup_import">Import</string>
     <string name="backup_import_summary">Importing will overwrite the existing data.</string>
+    <string name="backup_fixed_rule_requires_profiles">Some routing rules refer to specific profiles. Restore Groups and configurations and Routing rules together from the same backup to avoid selecting the wrong profile.</string>
+    <string name="backup_rule_missing_profile">A routing rule refers to a profile missing from this backup. Check the original rules and create a new backup.</string>
+    <string name="backup_service_busy">The service is still stopping. Wait for it to stop and try importing again.</string>
+    <string name="group_save_failed">Could not save group changes. Check the group and try again.</string>
     <string name="backup_importing">Importing…</string>
 
     <string name="packet_encoding">Packet Encoding</string>

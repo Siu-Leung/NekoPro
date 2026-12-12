@@ -19,6 +19,8 @@ data class ProxyGroup(
     var type: Int = GroupType.BASIC,
     var subscription: SubscriptionBean? = null,
     var order: Int = GroupOrder.ORIGIN,
+    // Default only for new groups (including share imports). A stored false is a valid
+    // user choice; old databases do not distinguish it from the historical default.
     var isSelector: Boolean = true,
     var frontProxy: Long = -1L,
     var landingProxy: Long = -1L,
@@ -177,9 +179,6 @@ data class ProxyGroup(
 
         @Query("UPDATE proxy_groups SET userOrder = :userOrder WHERE id = :groupId")
         fun updateUserOrder(groupId: Long, userOrder: Long): Int
-
-        @Query("UPDATE proxy_groups SET isSelector = 1 WHERE isSelector = 0")
-        fun enableSelectorForAllGroups(): Int
 
         @Insert
         fun insert(groupList: List<ProxyGroup>)

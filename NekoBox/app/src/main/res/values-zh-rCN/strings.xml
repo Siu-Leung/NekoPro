@@ -431,7 +431,7 @@
     <string name="backup">备份</string>
     <string name="backup_groups_and_configurations">分组和配置</string>
     <string name="backup_import">导入</string>
-    <string name="backup_summary">如果路由规则不与配置一起备份，则自定义出站将丢失。</string>
+    <string name="backup_summary">如果规则指定了具体节点，请将「分组和配置」与「路由规则」一起备份和恢复。</string>
     <string name="backup_settings">设置</string>
     <string name="backup_not_file">不是一个备份文件，预期 .json，但 %s</string>
     <string name="backup_rules">路由规则</string>
@@ -439,6 +439,10 @@
     <string name="nat_stun_server_hint">Stun 服务器</string>
     <string name="invalid_backup_file">无效的备份文件</string>
     <string name="backup_import_summary">导入将覆盖现有的数据。</string>
+    <string name="backup_fixed_rule_requires_profiles">有路由规则指定了具体节点。为避免指向其他节点，请从同一份备份同时恢复「分组和配置」与「路由规则」。</string>
+    <string name="backup_rule_missing_profile">备份中缺少路由规则指定的节点。请检查原有规则并重新备份。</string>
+    <string name="backup_service_busy">服务仍在停止中，请等服务停止后再导入。</string>
+    <string name="group_save_failed">分组保存失败，请检查分组后重试。</string>
     <string name="backup_importing">正导入…</string>
     <string name="action_copy">复制</string>
     <string name="action_open">打开</string>

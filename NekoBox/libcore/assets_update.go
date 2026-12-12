@@ -13,9 +13,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/oschwald/maxminddb-golang"
-	geosites "github.com/sagernet/sing-box/common/geosite"
 )
 
 const (
@@ -60,21 +57,11 @@ func UpdateGeoSiteWithProxy(socksPort int32) (string, error) {
 }
 
 func validateGeoIPFile(path string) error {
-	r, err := maxminddb.Open(path)
-	if err != nil {
-		return fmt.Errorf("invalid geoip.db: %w", err)
-	}
-	defer r.Close()
-	return r.Verify()
+	return ValidateRuleAsset(path, geoipDat)
 }
 
 func validateGeoSiteFile(path string) error {
-	r, _, err := geosites.Open(path)
-	if err != nil {
-		return fmt.Errorf("invalid geosite.db: %w", err)
-	}
-	closeGeositeReader(r)
-	return nil
+	return ValidateRuleAsset(path, geositeDat)
 }
 
 func versionFileForGeoAsset(fileName string) string {
@@ -227,7 +214,7 @@ func downloadGeoAsset(fileName, assetURL string, socksPort int32, minSize int64,
 	if sb := response.GetFinalURL(); sb != nil {
 		finalURL = sb.Value
 	}
-	if err := response.WriteToWithLimit(tmp, 1<<30); err != nil {
+	if err := response.WriteToWithLimit(tmp, maxRuleAssetBytes); err != nil {
 		return "", fmt.Errorf("save %s: %w", fileName, err)
 	}
 	stat, err := os.Stat(tmp)

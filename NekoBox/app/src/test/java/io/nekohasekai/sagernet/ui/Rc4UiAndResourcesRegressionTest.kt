@@ -11,18 +11,13 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Rule
 import org.junit.Test
-import org.junit.rules.TemporaryFolder
 import org.w3c.dom.Element
 import java.io.ByteArrayInputStream
 import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
 
 class Rc4UiAndResourcesRegressionTest {
-
-    @get:Rule
-    val tempFolder = TemporaryFolder()
 
     private data class MutableOrderedEntity(val id: Long, var userOrder: Long)
 
@@ -212,48 +207,6 @@ class Rc4UiAndResourcesRegressionTest {
         assertEquals(2, computeBitmapSampleSize(4000, 3000, maxDimension = 2048))
         assertEquals(4, computeBitmapSampleSize(8000, 6000, maxDimension = 2048))
         assertEquals(1, computeBitmapSampleSize(0, -1, maxDimension = 2048))
-    }
-
-    @Test
-    fun assetImportBoundsSizeAndValidatesBinaryFormats() {
-        val oversized = tempFolder.newFile("too_big.db")
-        val tooBigThrown = runCatching {
-            copyBoundedAssetStream(ByteArrayInputStream(ByteArray(32)), oversized, maxBytes = 16L)
-        }.exceptionOrNull()
-        assertTrue(tooBigThrown is IllegalArgumentException)
-
-        val sqliteFile = tempFolder.newFile("valid_sqlite.db").apply {
-            writeBytes("SQLite format 3\u0000".toByteArray(Charsets.US_ASCII) + ByteArray(16))
-        }
-        validateImportedAssetFile(sqliteFile)
-
-        val srsFile = tempFolder.newFile("valid_srs.db").apply {
-            writeBytes(byteArrayOf('S'.code.toByte(), 'R'.code.toByte(), 'S'.code.toByte(), 2) + ByteArray(16))
-        }
-        validateImportedAssetFile(srsFile)
-
-        val mmdbFile = tempFolder.newFile("valid_geoip.db").apply {
-            val marker = byteArrayOf(
-                0xAB.toByte(), 0xCD.toByte(), 0xEF.toByte(),
-                'M'.code.toByte(), 'a'.code.toByte(), 'x'.code.toByte(),
-                'M'.code.toByte(), 'i'.code.toByte(), 'n'.code.toByte(), 'd'.code.toByte(),
-                '.'.code.toByte(), 'c'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(),
-            )
-            writeBytes(ByteArray(32) + marker + ByteArray(8))
-        }
-        validateImportedAssetFile(mmdbFile)
-
-        val geositeFile = tempFolder.newFile("valid_geosite.db").apply {
-            // version=0, entryCount=1, code="cn" (len 2), codeIndex=0, codeLength=1, padding
-            writeBytes(byteArrayOf(0, 1, 2, 'c'.code.toByte(), 'n'.code.toByte(), 0, 1) + ByteArray(16))
-        }
-        validateImportedAssetFile(geositeFile)
-
-        val htmlFile = tempFolder.newFile("invalid_html.db").apply {
-            writeBytes("<html><body>404 Not Found</body></html>".toByteArray(Charsets.UTF_8))
-        }
-        val invalidThrown = runCatching { validateImportedAssetFile(htmlFile) }.exceptionOrNull()
-        assertTrue(invalidThrown is IllegalArgumentException)
     }
 
     @Test

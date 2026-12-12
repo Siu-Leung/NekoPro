@@ -113,7 +113,11 @@ class VpnService : BaseVpnService(),
         override fun getLocalizedMessage() = getString(R.string.reboot_required)
     }
 
-    fun startVpn(tunOptionsJson: String, tunPlatformOptionsJson: String): Int {
+    fun startVpn(
+        tunOptionsJson: String,
+        tunPlatformOptionsJson: String,
+        recordClientAddress: (String) -> Unit,
+    ): Int {
 //        Logs.d(tunOptionsJson)
 //        Logs.d(tunPlatformOptionsJson)
 //        val tunOptions = JSONObject(tunOptionsJson)
@@ -124,13 +128,17 @@ class VpnService : BaseVpnService(),
             .setMtu(DataStore.mtu)
         val ipv6Mode = DataStore.ipv6Mode
 
-        // address
+        // The GUI, not the inbound JSON, chooses the actual TUN client addresses.
+        fun addClientAddress(host: String, prefixLength: Int) {
+            builder.addAddress(host, prefixLength)
+            recordClientAddress(host)
+        }
         if (ipv6Mode != IPv6Mode.ONLY) {
-            builder.addAddress(PRIVATE_VLAN4_CLIENT, 30)
+            addClientAddress(PRIVATE_VLAN4_CLIENT, 30)
             builder.addDnsServer(PRIVATE_VLAN4_ROUTER)
         }
         if (ipv6Mode != IPv6Mode.DISABLE) {
-            builder.addAddress(PRIVATE_VLAN6_CLIENT, 126)
+            addClientAddress(PRIVATE_VLAN6_CLIENT, 126)
             builder.addDnsServer(PRIVATE_VLAN6_ROUTER)
         }
 

@@ -31,6 +31,7 @@ type boxPlatformInterfaceWrapper struct {
 	mu             sync.RWMutex
 	forTest        bool
 	networkManager adapter.NetworkManager
+	monitor        interfaceMonitorStub
 }
 
 func newBoxPlatformInterfaceWrapper(forTest bool) *boxPlatformInterfaceWrapper {
@@ -106,7 +107,8 @@ func (w *boxPlatformInterfaceWrapper) OpenInterface(options *tun.Options, platfo
 	}
 	a, _ := json.Marshal(options)
 	b, _ := json.Marshal(platformOptions)
-	tunFd, err := intfBox.OpenTun(string(a), string(b))
+	clients := new(TunClientAddresses)
+	tunFd, err := intfBox.OpenTun(string(a), string(b), clients)
 	if err != nil {
 		return nil, fmt.Errorf("intfBox.OpenTun: %v", err)
 	}
@@ -121,6 +123,9 @@ func (w *boxPlatformInterfaceWrapper) OpenInterface(options *tun.Options, platfo
 		_ = syscall.Close(dupFd)
 		return nil, err
 	}
+	if !w.forTest {
+		w.monitor.setClientAddresses(clients.hosts)
+	}
 	return tunDev, nil
 }
 
@@ -133,7 +138,7 @@ func (w *boxPlatformInterfaceWrapper) UsePlatformDefaultInterfaceMonitor() bool 
 }
 
 func (w *boxPlatformInterfaceWrapper) CreateDefaultInterfaceMonitor(l logger.Logger) tun.DefaultInterfaceMonitor {
-	return &interfaceMonitorStub{}
+	return &w.monitor
 }
 
 func (w *boxPlatformInterfaceWrapper) UsePlatformNetworkInterfaces() bool {
@@ -201,6 +206,10 @@ func (w *boxPlatformInterfaceWrapper) FindConnectionOwner(request *adapter.FindC
 		if err != nil {
 			return nil, err
 		}
+		// ConnectivityManager returns INVALID_UID when there is no owner.
+		if uid < 0 {
+			return nil, E.New("android: connection owner not found")
+		}
 	}
 	var packageNames []string
 	if intfBox != nil {
@@ -241,7 +250,7 @@ func (w *boxPlatformInterfaceWrapper) CancelNotification(identifier string, type
 }
 
 func (w *boxPlatformInterfaceWrapper) MyInterfaceAddress() []netip.Addr {
-	return nil
+	return w.monitor.clientAddresses()
 }
 
 func (w *boxPlatformInterfaceWrapper) UsePlatformNeighborResolver() bool {

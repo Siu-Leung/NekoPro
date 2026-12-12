@@ -27,4 +27,5 @@
     <string name="group_dns_client_verge">Clash Verge</string>
     <string name="group_dns_client_meta">Clash Meta</string>
     <string name="group_dns_client_nekopro">NekoPro</string>
+    <string name="mieru_invalid_ports">Invalid Mieru port list. Specify up to %1$d ports or ranges (1–65535).</string>
 </resources>

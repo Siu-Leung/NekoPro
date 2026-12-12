@@ -17,6 +17,7 @@ import io.nekohasekai.sagernet.utils.PackageCache
 import libcore.BoxPlatformInterface
 import libcore.Libcore
 import libcore.NB4AInterface
+import libcore.TunClientAddresses
 import java.net.InetSocketAddress
 
 class NativeInterface : BoxPlatformInterface, NB4AInterface {
@@ -30,9 +31,13 @@ class NativeInterface : BoxPlatformInterface, NB4AInterface {
         }
     }
 
-    override fun openTun(singTunOptionsJson: String, tunPlatformOptionsJson: String): Long {
+    override fun openTun(
+        singTunOptionsJson: String,
+        tunPlatformOptionsJson: String,
+        clientAddresses: TunClientAddresses,
+    ): Long {
         val vpn = DataStore.vpnService ?: throw Exception("no VpnService")
-        return vpn.startVpn(singTunOptionsJson, tunPlatformOptionsJson).toLong()
+        return vpn.startVpn(singTunOptionsJson, tunPlatformOptionsJson, clientAddresses::add).toLong()
     }
 
     override fun useProcFS(): Boolean {

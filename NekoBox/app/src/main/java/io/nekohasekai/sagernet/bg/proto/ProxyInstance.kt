@@ -70,7 +70,7 @@ class ProxyInstance(profile: ProxyEntity, var service: BaseService.Interface? = 
         }
         synchronized(looperLock) {
             if (!closed) {
-                looper = service?.let { TrafficLooper(it.data, looperScope) }?.also { it.start() }
+                looper = service?.let { TrafficLooper(it.data, looperScope, this) }?.also { it.start() }
             }
         }
     }

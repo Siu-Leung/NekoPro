@@ -2,6 +2,8 @@ package io.nekohasekai.sagernet.group
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -11,7 +13,7 @@ import java.util.concurrent.atomic.AtomicReference
 /**
  * Serializes per-group subscription commits across network refreshes, local YAML edits,
  * and read-only DNS inspections so the on-disk [SubscriptionConfigFileStore] revision/content
- * and Room's proxy/group rows never diverge.
+ * and Room's proxy/group rows stay in sync across caller cancellation.
  */
 internal class SubscriptionCommitCoordinator {
 
@@ -19,6 +21,33 @@ internal class SubscriptionCommitCoordinator {
 
     fun groupCommitMutex(groupId: Long): Mutex =
         groupCommitMutexes.getOrPut(groupId) { Mutex() }
+
+    // Room can commit on its transaction executor, then lose the result to prompt
+    // cancellation on the way back. Keep the rollback decision INSIDE the protected
+    // context: cancellation while leaving that context is not a failed transaction.
+    // Lock acquisition and staging remain cancellable.
+    private suspend fun <R> finishTransaction(
+        store: SubscriptionConfigFileStore,
+        groupId: Long,
+        backup: SubscriptionConfigFileStore.RawDiskBackup?,
+        diskTouched: () -> Boolean,
+        transaction: suspend () -> R,
+    ): R {
+        currentCoroutineContext().ensureActive()
+        return withContext(NonCancellable) {
+            try {
+                transaction()
+            } catch (t: Throwable) {
+                if (diskTouched() && groupId > 0L && backup != null) {
+                    withContext(Dispatchers.IO) {
+                        runCatching { store.restoreBackup(groupId, backup) }
+                            .onFailure { t.addSuppressed(it) }
+                    }
+                }
+                throw t
+            }
+        }
+    }
 
     /**
      * Seeds the on-disk subscription config cache from a read-only DNS inspection ONLY when
@@ -105,7 +134,7 @@ internal class SubscriptionCommitCoordinator {
                         }
                     }
                     var diskTouchStarted = false
-                    return@withContext try {
+                    return@withContext finishTransaction(store, groupId, backup, { diskTouchStarted }) {
                         commitRoomAndDisk {
                             SubscriptionConfigFileStore.withActiveLockOwner(lockOwner) {
                                 if (groupId > 0L && preDownloadToken != null) {
@@ -134,13 +163,6 @@ internal class SubscriptionCommitCoordinator {
                                 }
                             }
                         }
-                    } catch (t: Throwable) {
-                        if (diskTouchStarted && groupId > 0L && backup != null) {
-                            withContext(NonCancellable + Dispatchers.IO) {
-                                runCatching { store.restoreBackup(groupId, backup) }
-                            }
-                        }
-                        throw t
                     }
                 } finally {
                     withContext(NonCancellable + Dispatchers.IO) {
@@ -198,7 +220,7 @@ internal class SubscriptionCommitCoordinator {
                         }
                     }
                     var diskTouchStarted = false
-                    return@withContext try {
+                    return@withContext finishTransaction(store, groupId, backup, { diskTouchStarted }) {
                         commitRoomAndDisk {
                             SubscriptionConfigFileStore.withActiveLockOwner(lockOwner) {
                                 if (groupId > 0L) {
@@ -216,13 +238,6 @@ internal class SubscriptionCommitCoordinator {
                                 }
                             }
                         }
-                    } catch (t: Throwable) {
-                        if (diskTouchStarted && groupId > 0L && backup != null) {
-                            withContext(NonCancellable + Dispatchers.IO) {
-                                runCatching { store.restoreBackup(groupId, backup) }
-                            }
-                        }
-                        throw t
                     }
                 } finally {
                     withContext(NonCancellable + Dispatchers.IO) {

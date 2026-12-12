@@ -27,4 +27,5 @@
     <string name="group_dns_client_verge">Clash Verge</string>
     <string name="group_dns_client_meta">Clash Meta</string>
     <string name="group_dns_client_nekopro">NekoPro</string>
+    <string name="mieru_invalid_ports">Mieru 端口列表无效。请填写 1 至 65535 之间的端口或端口范围，最多 %1$d 项。</string>
 </resources>

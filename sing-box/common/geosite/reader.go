@@ -45,7 +45,7 @@ func NewReader(readSeeker io.ReadSeeker) (*Reader, []string, error) {
 	reader := &Reader{
 		reader: readSeeker,
 	}
-	err := reader.readMetadata()
+	err := reader.readMetadata(false)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -56,7 +56,7 @@ func NewReader(readSeeker io.ReadSeeker) (*Reader, []string, error) {
 	return reader, codes, nil
 }
 
-func (r *Reader) readMetadata() error {
+func (r *Reader) readMetadata(verify bool) error {
 	counter := &readCounter{Reader: r.reader}
 	reader := bufio.NewReader(counter)
 	version, err := reader.ReadByte()
@@ -70,6 +70,9 @@ func (r *Reader) readMetadata() error {
 	if err != nil {
 		return err
 	}
+	if verify && (entryLength == 0 || entryLength > 200_000) {
+		return E.New("invalid geosite category count")
+	}
 	domainIndex := make(map[string]int)
 	domainLength := make(map[string]int)
 	for range entryLength {
@@ -78,7 +81,11 @@ func (r *Reader) readMetadata() error {
 			codeIndex  uint64
 			codeLength uint64
 		)
-		code, err = readString(reader)
+		if verify {
+			code, err = readStringLimited(reader, 1024)
+		} else {
+			code, err = readString(reader)
+		}
 		if err != nil {
 			return err
 		}
@@ -92,6 +99,11 @@ func (r *Reader) readMetadata() error {
 		}
 		if codeIndex > math.MaxInt32 || codeLength > math.MaxInt32 {
 			return E.New("invalid metadata entry: ", code)
+		}
+		if verify {
+			if _, duplicate := domainIndex[code]; duplicate || !validValue(code) {
+				return E.New("invalid or duplicate geosite category")
+			}
 		}
 		domainIndex[code] = int(codeIndex)
 		domainLength[code] = int(codeLength)
@@ -119,19 +131,11 @@ func (r *Reader) Read(code string) ([]Item, error) {
 	length := r.domainLength[code]
 	var itemList []Item
 	for range length {
-		var (
-			typeByte byte
-			value    string
-		)
-		typeByte, err = r.bufferedReader.ReadByte()
+		item, err := readItem(r.bufferedReader, math.MaxUint64)
 		if err != nil {
 			return nil, err
 		}
-		value, err = readString(r.bufferedReader)
-		if err != nil {
-			return nil, err
-		}
-		itemList = append(itemList, Item{Type: ItemType(typeByte), Value: value})
+		itemList = append(itemList, item)
 	}
 	return itemList, nil
 }
@@ -153,10 +157,26 @@ func (r *readCounter) Read(p []byte) (n int, err error) {
 	return
 }
 
+func readItem(reader io.ByteReader, limit uint64) (Item, error) {
+	t, err := reader.ReadByte()
+	if err != nil {
+		return Item{}, err
+	}
+	value, err := readStringLimited(reader, limit)
+	return Item{Type: t, Value: value}, err
+}
+
 func readString(reader io.ByteReader) (string, error) {
+	return readStringLimited(reader, math.MaxUint64)
+}
+
+func readStringLimited(reader io.ByteReader, limit uint64) (string, error) {
 	length, err := binary.ReadUvarint(reader)
 	if err != nil {
 		return "", err
+	}
+	if length > limit {
+		return "", E.New("geosite string exceeds limit")
 	}
 	var result []byte
 	for range length {

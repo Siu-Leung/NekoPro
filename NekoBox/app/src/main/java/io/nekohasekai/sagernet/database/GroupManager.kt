@@ -98,14 +98,25 @@ object GroupManager {
         return group
     }
 
-    suspend fun updateGroup(group: ProxyGroup) {
+    suspend fun updateGroup(group: ProxyGroup, sourceChangeFrom: String? = null) {
         val previous = if (group.id > 0L) SagerDatabase.groupDao.getById(group.id) else null
         val metaChanged = previous != null &&
             io.nekohasekai.sagernet.fmt.computeGroupMetaDigest(previous) !=
                 io.nekohasekai.sagernet.fmt.computeGroupMetaDigest(group)
-        SagerDatabase.groupDao.updateGroup(group)
+        // Only an explicit change in the group editor may invalidate local edits.
+        if (sourceChangeFrom != null) {
+            io.nekohasekai.sagernet.group.SubscriptionConfigStore.fileStore.commitSourceChange(group.id) {
+                SagerDatabase.instance.runInTransaction {
+                    val current = checkNotNull(SagerDatabase.groupDao.getById(group.id))
+                    check(current.type == GroupType.SUBSCRIPTION && current.subscription?.link.orEmpty() == sourceChangeFrom)
+                    SagerDatabase.groupDao.updateGroup(group)
+                }
+            }
+        } else {
+            SagerDatabase.groupDao.updateGroup(group)
+        }
         iterator { groupUpdated(group) }
-        if (group.type == GroupType.SUBSCRIPTION) {
+        if (group.type == GroupType.SUBSCRIPTION || previous?.type == GroupType.SUBSCRIPTION) {
             SubscriptionUpdater.reconfigureUpdater()
         }
         if (metaChanged && DataStore.serviceState.canStop) {

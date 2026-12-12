@@ -50,23 +50,28 @@ const (
 	ruleItemFinal uint8 = 0xFF
 )
 
-func Read(reader io.Reader, recover bool) (ruleSetCompat option.PlainRuleSetCompat, err error) {
+func readVersion(reader io.Reader) (uint8, error) {
 	var magicBytes [3]byte
-	_, err = io.ReadFull(reader, magicBytes[:])
-	if err != nil {
-		return
+	if _, err := io.ReadFull(reader, magicBytes[:]); err != nil {
+		return 0, err
 	}
 	if magicBytes != MagicBytes {
-		err = E.New("invalid sing-box rule-set file")
-		return
+		return 0, E.New("invalid sing-box rule-set file")
 	}
 	var version uint8
-	err = binary.Read(reader, binary.BigEndian, &version)
-	if err != nil {
-		return ruleSetCompat, err
+	if err := binary.Read(reader, binary.BigEndian, &version); err != nil {
+		return 0, err
 	}
 	if version > C.RuleSetVersionCurrent {
-		return ruleSetCompat, E.New("unsupported version: ", version)
+		return 0, E.New("unsupported version: ", version)
+	}
+	return version, nil
+}
+
+func Read(reader io.Reader, recover bool) (ruleSetCompat option.PlainRuleSetCompat, err error) {
+	version, err := readVersion(reader)
+	if err != nil {
+		return
 	}
 	compressReader, err := zlib.NewReader(reader)
 	if err != nil {
@@ -124,6 +129,12 @@ func Write(writer io.Writer, ruleSet option.PlainRuleSet, generateVersion uint8)
 const maxLogicalRuleDepth = 100
 
 func readRule(reader varbin.Reader, recover bool, depth int) (rule option.HeadlessRule, err error) {
+	if v, ok := reader.(*verificationReader); ok {
+		if v.rulesLeft == 0 {
+			return rule, E.New("too many rules")
+		}
+		v.rulesLeft--
+	}
 	if depth > maxLogicalRuleDepth {
 		err = E.New("logical rule nested too deep")
 		return
@@ -264,6 +275,9 @@ func readDefaultRule(reader varbin.Reader, recover bool) (rule option.DefaultHea
 				if err != nil {
 					return
 				}
+				if err = reserveItems(reader, prefixCount); err != nil {
+					return
+				}
 				for j := uint64(0); j < prefixCount; j++ {
 					var prefix netip.Prefix
 					prefix, err = readPrefix(reader)
@@ -279,6 +293,9 @@ func readDefaultRule(reader varbin.Reader, recover bool) (rule option.DefaultHea
 			var prefixCount uint64
 			prefixCount, err = binary.ReadUvarint(reader)
 			if err != nil {
+				return
+			}
+			if err = reserveItems(reader, prefixCount); err != nil {
 				return
 			}
 			for j := uint64(0); j < prefixCount; j++ {
@@ -527,6 +544,9 @@ func writeDefaultRule(writer varbin.Writer, rule option.DefaultHeadlessRule, gen
 func readRuleItemString(reader varbin.Reader) ([]string, error) {
 	length, err := binary.ReadUvarint(reader)
 	if err != nil {
+		return nil, err
+	}
+	if err = reserveItems(reader, length); err != nil {
 		return nil, err
 	}
 	var result []string
