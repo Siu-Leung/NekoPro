@@ -34,11 +34,26 @@ NekoPro 是一个独立维护、面向 Android 的个人代理客户端开源派
 
 ## 当前版本
 
-`Neko-Pro-1.5.5`（最新正式版 `Latest`）
+`Neko-Pro-1.5.6`（最新正式版 `Latest`）
 
-- [最新正式版 v1.5.5 Release](https://github.com/Siu-Leung/NekoPro/releases/tag/v1.5.5)
-- 主力推荐 APK：`NekoBox-Neko-Pro-1.5.5-arm64-v8a.apk`
+- [最新正式版 v1.5.6 Release](https://github.com/Siu-Leung/NekoPro/releases/tag/v1.5.6)
+- 主力推荐 APK：`NekoBox-Neko-Pro-1.5.6-arm64-v8a.apk`
 - 历史版本完整记录：[`CHANGELOG.md`](CHANGELOG.md)
+
+### v1.5.6 正式版改动日志 (2026-12-12)
+
+- **规则分流启动崩溃根治、VPN 销毁资源回收与 TUN 子网/热切对齐**：
+  - 修复规则分流模式下引用当前 `geosite.db`/`geoip.db` 未收录类别（如官方 `SagerNet/sing-geosite` 不含的 Loyalsoldier 扩展类别 `geosite:win-spy`、`gfw` 等）时直接中断 `Router` 初始化导致无法开启规则分流的 P0 故障：新增 `nekoutils.ErrGeoCodeNotFound` 单规则故障隔离（打印 `Warn` 告警并将缺失类别降级为空规则集，底层库损坏仍保持 fail-closed），同时内置 `apple-cn` → `apple@cn`、`google-cn` → `google@cn`、`steam-cn` → `steam@cn`、`category-games-cn` → `category-games@cn` 同义回退。
+  - 修复 `BaseService.onDestroyCleanup()` 遗漏关闭 `VpnService.conn` TUN 文件描述符、`Libcore.stopProtectServer()` Unix Socket 及未同步复位 `State.Stopped` 的生命周期资源泄漏问题。
+  - 将 `ConfigBuilder` 传入 `sing-tun` 的 IPv4 前缀与 `VpnService` 统一对齐为 `/30`，并为新建/新导入的订阅分组默认开启 `isSelector = true` 分组热切，避免每次切换同组节点回退全量重载断流。
+- **阿里云/Cloudflare 等 CDN 403 深度兼容、SNI 端口净化与全协议证书指纹锁定**：
+  - 修复 VLESS / VMess / Trojan 在 `ws`、`httpupgrade`、`http`(H2)、`xhttp` 传输下未显式填写 `sni` 时未回退使用 `host` 作为 TLS `server_name`（触发国内 CDN 边缘 TLS SNI 与 HTTP `Host` 不一致域前置防护返回 `HTTP 403`）的问题；同步为 `v2rayhttpupgrade` 与 `v2rayhttp` 补齐默认浏览器 `User-Agent`、标准端口剥离及 HTTP/2 `:authority` 回退。
+  - 修复从 `Host: example.com:8443` 推导 TLS SNI 时误将 `:port` 拷入 `sni` 的问题。
+  - 新增纯 Kotlin API 21 DEX 兼容的 `CertificateSha256Pins`，打通 VLESS、VMess、Trojan、HTTP(S)、Hysteria 1/2、TUIC 的 `pinSHA256`/`pcs` 与 Clash 64 位十六进制 `fingerprint` 叶子证书 SHA-256 锁定（`certificate_sha256`）及 Kryo/URI 无损往返。
+- **Mieru / VLESS-XHTTP / SS-2022 / AnyTLS 订阅兼容与 GitHub 限流免配额降级**：
+  - 升级默认订阅请求 `User-Agent` 携带 `mihomo/1.19.34` 与 `clash.meta` 标识，解决主流订阅面板不向客户端下发 `mieru` 节点的问题；同时兼容 Clash YAML `mieru` 的 `ports` 列表/端口范围写法及上游 `mieru://<base64 protobuf>` 分享链接原生解码。
+  - 完整保留并映射 Mihomo Clash YAML `xhttp-opts` 顶层扩展参数（`no-grpc-header`、`x-padding-*`、`uplink-*`、`session-*`、`seq-*`、`sc-*`、`reuse-settings`、`download-settings`）及自定义 `headers`；修复 Shadowsocks-2022 明文 SIP002 链接密钥含 `/` 解析失败、`AnyTLSFmt` 空安全与 `idle_session_*` URI 往返。
+  - 为 `AboutFragment` 版本检查与 `AssetsActivity` 规则更新新增 `api.github.com` 403/429 限流自动回退 `github.com/.../releases/latest` 302 重定向免配额解析与 `.sha256sum` 摘要校验；收敛 `TileService` 异步竞态、`WebviewFragment` 正式版控制台日志噪音、`ConfigurationFragment` 测速覆盖流量显示及 PR 16 KB 对齐门禁脚本。
 
 ### v1.5.5 正式版改动日志 (2026-12-12)
 

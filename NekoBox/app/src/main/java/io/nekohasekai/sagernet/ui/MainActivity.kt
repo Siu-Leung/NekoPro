@@ -222,7 +222,7 @@ class MainActivity : ThemedActivity(),
 
         val url = uri.getQueryParameter("url")
         if (!url.isNullOrBlank()) {
-            group = ProxyGroup(type = GroupType.SUBSCRIPTION)
+            group = ProxyGroup(type = GroupType.SUBSCRIPTION, isSelector = true)
             val subscription = SubscriptionBean()
             group.subscription = subscription
 

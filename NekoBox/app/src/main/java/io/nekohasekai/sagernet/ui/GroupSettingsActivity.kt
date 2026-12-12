@@ -182,7 +182,12 @@ class GroupSettingsActivity(
         }
         updateGroupType()
         groupType.setOnPreferenceChangeListener { _, newValue ->
-            updateGroupType((newValue as String).toInt())
+            val nextType = (newValue as String).toInt()
+            updateGroupType(nextType)
+            if (DataStore.editingId == 0L && nextType == GroupType.SUBSCRIPTION && !DataStore.groupIsSelector) {
+                DataStore.groupIsSelector = true
+                findPreference<SwitchPreference>(Key.GROUP_IS_SELECTOR)?.isChecked = true
+            }
             true
         }
 

@@ -387,36 +387,83 @@ class AssetsActivity : ThemedActivity() {
             }
         }
 
+        val requestUa = "NekoPro/${io.nekohasekai.sagernet.BuildConfig.VERSION_NAME}"
         try {
-            var response = client.newRequest().apply {
-                setURL("https://api.github.com/repos/$repo/releases/latest")
-                setHeader("Accept", "application/vnd.github+json")
-            }.execute()
-
-            val release = JSONObject(Util.getStringBox(response.contentString))
-            val tagName = release.optString("tag_name").trim()
-
-            if (tagName.isNotEmpty() && tagName == localVersion) {
-                onMainDispatcher {
-                    if (!isFinishing && !isDestroyed) {
-                        snackbar(R.string.route_asset_no_update).show()
+            var tagName: String
+            var browserDownloadUrl: String
+            var checksumDownloadUrl: String? = null
+            try {
+                val apiResp = client.newRequest().apply {
+                    setURL("https://api.github.com/repos/$repo/releases/latest")
+                    setUserAgent(requestUa)
+                    setHeader("Accept", "application/vnd.github+json")
+                }.execute()
+                val release = JSONObject(Util.getStringBox(apiResp.contentString))
+                tagName = release.optString("tag_name").trim()
+                if (tagName.isNotEmpty() && tagName == localVersion) {
+                    onMainDispatcher {
+                        if (!isFinishing && !isDestroyed) {
+                            snackbar(R.string.route_asset_no_update).show()
+                        }
                     }
+                    return
                 }
-                return
+                val releaseAssets = release.getJSONArray("assets").filterIsInstance<JSONObject>()
+                val assetToDownload = releaseAssets.find { it.getStr("name") == fileName }
+                    ?: error("File $fileName not found in release ${release.optString("url")}")
+                browserDownloadUrl = assetToDownload.getStr("browser_download_url")
+                    ?.takeIf { it.isNotBlank() }
+                    ?: error("Missing download URL for $fileName")
+                checksumDownloadUrl = releaseAssets
+                    .find { it.getStr("name") == "$fileName.sha256sum" }
+                    ?.getStr("browser_download_url")
+                    ?.takeIf { AppUpdatePolicy.isAllowedAssetDownloadUrl(it) }
+            } catch (apiErr: Exception) {
+                if (!AppUpdatePolicy.isGitHubApiRateLimitedError(apiErr)) throw apiErr
+                val webResp = client.newRequest().apply {
+                    setURL("https://github.com/$repo/releases/latest")
+                    setUserAgent(requestUa)
+                    setHeader("Accept", "text/html")
+                }.execute()
+                val finalUrl = Util.getStringBox(webResp.getFinalURL())
+                val htmlSnippet = runCatching {
+                    String(webResp.getContentWithLimit(131072L), Charsets.UTF_8)
+                }.getOrNull()
+                webResp.close()
+                tagName = AppUpdatePolicy.extractReleaseTagForRepo(repo, finalUrl, htmlSnippet)
+                    ?: throw apiErr
+                if (tagName.isNotEmpty() && tagName == localVersion) {
+                    onMainDispatcher {
+                        if (!isFinishing && !isDestroyed) {
+                            snackbar(R.string.route_asset_no_update).show()
+                        }
+                    }
+                    return
+                }
+                browserDownloadUrl = AppUpdatePolicy.buildDirectReleaseAssetDownloadUrl(repo, tagName, fileName)
+                checksumDownloadUrl = runCatching {
+                    AppUpdatePolicy.buildDirectReleaseAssetDownloadUrl(repo, tagName, "$fileName.sha256sum")
+                }.getOrNull()
             }
-
-            val releaseAssets = release.getJSONArray("assets").filterIsInstance<JSONObject>()
-            val assetToDownload = releaseAssets.find { it.getStr("name") == fileName }
-                ?: error("File $fileName not found in release ${release.optString("url")}")
-            val browserDownloadUrl = assetToDownload.getStr("browser_download_url")
-                ?.takeIf { it.isNotBlank() }
-                ?: error("Missing download URL for $fileName")
             require(AppUpdatePolicy.isAllowedAssetDownloadUrl(browserDownloadUrl)) {
                 "Untrusted asset download URL rejected"
             }
 
-            response = client.newRequest().apply {
+            val expectedSha256 = checksumDownloadUrl?.let { sumUrl ->
+                runCatching {
+                    val sumResp = client.newRequest().apply {
+                        setURL(sumUrl)
+                        setUserAgent(requestUa)
+                    }.execute()
+                    val text = String(sumResp.getContentWithLimit(4096L), Charsets.UTF_8)
+                    sumResp.close()
+                    AppUpdatePolicy.parseSha256Sidecar(text, fileName)
+                }.getOrNull()
+            }
+
+            val response = client.newRequest().apply {
                 setURL(browserDownloadUrl)
+                setUserAgent(requestUa)
             }.execute()
 
             val parentDir = file.parentFile ?: (getExternalFilesDir(null) ?: filesDir)
@@ -427,6 +474,12 @@ class AssetsActivity : ThemedActivity() {
                 val minBytes = if (fileName.endsWith(".xz")) 64L else 1024L
                 if (cacheFile.length() < minBytes) {
                     error("Downloaded $fileName is unexpectedly small (${cacheFile.length()} bytes)")
+                }
+                if (expectedSha256 != null) {
+                    val actualSha256 = computeFileSha256Hex(cacheFile)
+                    if (!actualSha256.equals(expectedSha256, ignoreCase = true)) {
+                        error("SHA-256 mismatch for downloaded $fileName (expected $expectedSha256, got $actualSha256)")
+                    }
                 }
 
                 if (fileName.endsWith(".xz")) {
@@ -628,4 +681,25 @@ internal fun validateImportedAssetFile(file: File) {
         }
     }
     throw IllegalArgumentException("Unrecognized or invalid asset database format")
+}
+
+internal fun computeFileSha256Hex(file: File): String {
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+    val buffer = ByteArray(16 * 1024)
+    file.inputStream().use { input ->
+        while (true) {
+            val n = input.read(buffer)
+            if (n < 0) break
+            if (n > 0) digest.update(buffer, 0, n)
+        }
+    }
+    val bytes = digest.digest()
+    val hexChars = "0123456789abcdef"
+    val out = CharArray(bytes.size * 2)
+    for (i in bytes.indices) {
+        val v = bytes[i].toInt() and 0xFF
+        out[i * 2] = hexChars[v ushr 4]
+        out[i * 2 + 1] = hexChars[v and 0x0F]
+    }
+    return String(out)
 }

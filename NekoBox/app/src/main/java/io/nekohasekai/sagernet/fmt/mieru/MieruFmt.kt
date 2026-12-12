@@ -3,8 +3,10 @@ package io.nekohasekai.sagernet.fmt.mieru
 import io.nekohasekai.sagernet.ktx.linkBuilder
 import io.nekohasekai.sagernet.ktx.redactLink
 import io.nekohasekai.sagernet.ktx.toLink
+import io.nekohasekai.sagernet.ktx.unUrlSafe
 import io.nekohasekai.sagernet.ktx.urlSafe
 import moe.matsuri.nb4a.SingBoxOptions
+import moe.matsuri.nb4a.utils.Util
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 private val MIERU_SCHEME_REGEX = Regex("^mierus?://", RegexOption.IGNORE_CASE)
@@ -119,14 +121,278 @@ fun MieruBean.toUri(): String {
     return builder.toLink("mierus", appendDefaultPort = false)
 }
 
+private class ProtoWireReader(
+    private val data: ByteArray,
+    private var pos: Int = 0,
+    private val limit: Int = data.size,
+) {
+    fun hasRemaining(): Boolean = pos < limit
+
+    fun readVarint(): Long {
+        var result = 0L
+        var shift = 0
+        while (shift < 64) {
+            if (pos >= limit) throw IllegalArgumentException("Truncated Mieru protobuf varint")
+            val b = data[pos++].toInt() and 0xFF
+            result = result or ((b and 0x7F).toLong() shl shift)
+            if ((b and 0x80) == 0) return result
+            shift += 7
+        }
+        throw IllegalArgumentException("Malformed Mieru protobuf varint")
+    }
+
+    fun readBytes(): ProtoWireReader {
+        val lenLong = readVarint()
+        require(lenLong in 0..(limit - pos).toLong()) { "Truncated Mieru protobuf length-delimited field" }
+        val len = lenLong.toInt()
+        val sliceStart = pos
+        pos += len
+        return ProtoWireReader(data, sliceStart, sliceStart + len)
+    }
+
+    fun readUtf8(): String {
+        val sub = readBytes()
+        return String(data, sub.pos, sub.limit - sub.pos, Charsets.UTF_8)
+    }
+
+    fun skipField(wireType: Int) {
+        when (wireType) {
+            0 -> readVarint()
+            1 -> {
+                require(pos + 8 <= limit) { "Truncated Mieru protobuf fixed64" }
+                pos += 8
+            }
+            2 -> readBytes()
+            5 -> {
+                require(pos + 4 <= limit) { "Truncated Mieru protobuf fixed32" }
+                pos += 4
+            }
+            else -> throw IllegalArgumentException("Unsupported Mieru protobuf wire type: $wireType")
+        }
+    }
+}
+
+private data class MieruProtoPortBinding(
+    var port: Int = 0,
+    var protocol: Int = 0, // 1 = UDP, 2 = TCP
+    var portRange: String = "",
+)
+
+private data class MieruProtoServerEndpoint(
+    var ipAddress: String = "",
+    var domainName: String = "",
+    val portBindings: MutableList<MieruProtoPortBinding> = ArrayList(),
+)
+
+private data class MieruProtoClientProfile(
+    var profileName: String = "",
+    var userName: String = "",
+    var password: String = "",
+    val servers: MutableList<MieruProtoServerEndpoint> = ArrayList(),
+    var mtu: Int = 1400,
+    var multiplexingLevel: Int = 0,
+    var handshakeMode: Int = 0,
+)
+
 /**
- * Parses a `mierus://` (upstream/mihomo simple format, including multi-port bindings) or legacy
- * `mieru://user:pass@host...` share link into one or more [MieruBean] instances.
+ * Decodes an upstream `mieru://<base64 ClientConfig>` protobuf share link (`enfein/mieru/pkg/appctl/proto`)
+ * into validated [MieruBean] instances without requiring `protobuf-java` runtime dependencies.
+ */
+private fun parseMieruBase64ProtobufLink(rawUrl: String): List<MieruBean> {
+    val afterScheme = rawUrl.substringAfter("://")
+    val fragment = afterScheme.substringAfter('#', "").unUrlSafe().trim()
+    val payloadPart = afterScheme.substringBefore('#').substringBefore('?').trim().trimEnd('/')
+    require(payloadPart.isNotEmpty() && payloadPart.length <= 32768) {
+        "Invalid Mieru protobuf share link"
+    }
+    val rawBytes = try {
+        Util.b64Decode(payloadPart)
+    } catch (e: Exception) {
+        throw IllegalArgumentException("Invalid Base64 in Mieru share link", e)
+    }
+    require(rawBytes.isNotEmpty()) { "Empty Mieru protobuf share link" }
+
+    val profiles = ArrayList<MieruProtoClientProfile>()
+    var activeProfile = ""
+    val root = ProtoWireReader(rawBytes)
+    while (root.hasRemaining()) {
+        val tag = root.readVarint()
+        val fieldNum = (tag ushr 3).toInt()
+        val wireType = (tag and 0x07L).toInt()
+        require(fieldNum > 0) { "Invalid Mieru protobuf field number" }
+        when {
+            fieldNum == 1 && wireType == 2 -> {
+                val pReader = root.readBytes()
+                val profile = MieruProtoClientProfile()
+                while (pReader.hasRemaining()) {
+                    val pTag = pReader.readVarint()
+                    val pField = (pTag ushr 3).toInt()
+                    val pWire = (pTag and 0x07L).toInt()
+                    require(pField > 0) { "Invalid Mieru ClientProfile field" }
+                    when {
+                        pField == 1 && pWire == 2 -> profile.profileName = pReader.readUtf8().trim()
+                        pField == 2 && pWire == 2 -> {
+                            val uReader = pReader.readBytes()
+                            while (uReader.hasRemaining()) {
+                                val uTag = uReader.readVarint()
+                                val uField = (uTag ushr 3).toInt()
+                                val uWire = (uTag and 0x07L).toInt()
+                                require(uField > 0) { "Invalid Mieru User field" }
+                                when {
+                                    uField == 1 && uWire == 2 -> profile.userName = uReader.readUtf8()
+                                    uField == 2 && uWire == 2 -> profile.password = uReader.readUtf8()
+                                    else -> uReader.skipField(uWire)
+                                }
+                            }
+                        }
+                        pField == 3 && pWire == 2 -> {
+                            val sReader = pReader.readBytes()
+                            val srv = MieruProtoServerEndpoint()
+                            while (sReader.hasRemaining()) {
+                                val sTag = sReader.readVarint()
+                                val sField = (sTag ushr 3).toInt()
+                                val sWire = (sTag and 0x07L).toInt()
+                                require(sField > 0) { "Invalid Mieru ServerEndpoint field" }
+                                when {
+                                    sField == 1 && sWire == 2 -> srv.ipAddress = sReader.readUtf8().trim()
+                                    sField == 2 && sWire == 2 -> srv.domainName = sReader.readUtf8().trim()
+                                    sField == 3 && sWire == 2 -> {
+                                        val bReader = sReader.readBytes()
+                                        val binding = MieruProtoPortBinding()
+                                        while (bReader.hasRemaining()) {
+                                            val bTag = bReader.readVarint()
+                                            val bField = (bTag ushr 3).toInt()
+                                            val bWire = (bTag and 0x07L).toInt()
+                                            require(bField > 0) { "Invalid Mieru PortBinding field" }
+                                            when {
+                                                bField == 1 && bWire == 0 -> binding.port = bReader.readVarint().toInt()
+                                                bField == 2 && bWire == 0 -> binding.protocol = bReader.readVarint().toInt()
+                                                bField == 3 && bWire == 2 -> binding.portRange = bReader.readUtf8().trim()
+                                                else -> bReader.skipField(bWire)
+                                            }
+                                        }
+                                        srv.portBindings.add(binding)
+                                    }
+                                    else -> sReader.skipField(sWire)
+                                }
+                            }
+                            profile.servers.add(srv)
+                        }
+                        pField == 4 && pWire == 0 -> profile.mtu = pReader.readVarint().toInt()
+                        pField == 5 && pWire == 2 -> {
+                            val mReader = pReader.readBytes()
+                            while (mReader.hasRemaining()) {
+                                val mTag = mReader.readVarint()
+                                val mField = (mTag ushr 3).toInt()
+                                val mWire = (mTag and 0x07L).toInt()
+                                require(mField > 0) { "Invalid Mieru MultiplexingConfig field" }
+                                if (mField == 1 && mWire == 0) {
+                                    profile.multiplexingLevel = mReader.readVarint().toInt()
+                                } else {
+                                    mReader.skipField(mWire)
+                                }
+                            }
+                        }
+                        pField == 6 && pWire == 0 -> profile.handshakeMode = pReader.readVarint().toInt()
+                        else -> pReader.skipField(pWire)
+                    }
+                }
+                profiles.add(profile)
+            }
+            fieldNum == 2 && wireType == 2 -> activeProfile = root.readUtf8().trim()
+            else -> root.skipField(wireType)
+        }
+    }
+
+    require(profiles.isNotEmpty()) { "Mieru protobuf config contains no client profiles" }
+    val selectedProfiles = if (activeProfile.isNotEmpty()) {
+        profiles.filter { it.profileName == activeProfile }.ifEmpty { profiles }
+    } else {
+        profiles
+    }
+
+    val beans = ArrayList<MieruBean>()
+    for (p in selectedProfiles) {
+        require(p.userName.isNotBlank() && p.password.isNotBlank()) {
+            "Mieru protobuf profile requires non-empty username and plaintext password"
+        }
+        require(p.password.toByteArray(Charsets.UTF_8).size <= 64) {
+            "Mieru password exceeds 64 bytes"
+        }
+        require(p.servers.isNotEmpty()) {
+            "Mieru protobuf profile contains no server endpoints"
+        }
+        val muxStr = when (p.multiplexingLevel) {
+            1 -> "MULTIPLEXING_OFF"
+            2 -> "MULTIPLEXING_LOW"
+            3 -> "MULTIPLEXING_MIDDLE"
+            4 -> "MULTIPLEXING_HIGH"
+            else -> ""
+        }
+        val hsStr = when (p.handshakeMode) {
+            1 -> "HANDSHAKE_STANDARD"
+            2 -> "HANDSHAKE_NO_WAIT"
+            else -> ""
+        }
+        val effectiveMtu = if (p.mtu in 1280..1500) p.mtu else 1400
+        val baseTitle = fragment.ifEmpty { p.profileName }
+
+        val totalBindings = p.servers.sumOf { it.portBindings.size }
+        require(totalBindings > 0) { "Mieru protobuf server endpoint has no port bindings" }
+
+        for (srv in p.servers) {
+            val cleanHost = srv.domainName.ifBlank { srv.ipAddress }.trim().removeSurrounding("[", "]")
+            require(cleanHost.isNotEmpty()) { "Mieru protobuf server endpoint has empty address" }
+            require(srv.portBindings.isNotEmpty()) { "Mieru protobuf server endpoint has no port bindings" }
+            for (b in srv.portBindings) {
+                val protoStr = if (b.protocol == 1) "UDP" else "TCP"
+                val normRange = if (b.portRange.isNotEmpty()) normalizeMieruPortRange(b.portRange) else ""
+                val singlePort = if (normRange.isNotEmpty()) {
+                    normRange.substringBefore('-').toInt()
+                } else {
+                    require(b.port in 1..65535) { "Invalid Mieru protobuf port: ${b.port}" }
+                    b.port
+                }
+                val portLabel = normRange.ifEmpty { singlePort.toString() }
+                val nodeName = when {
+                    totalBindings > 1 && baseTitle.isNotEmpty() -> "$baseTitle:$portLabel/$protoStr"
+                    totalBindings > 1 -> "$cleanHost:$portLabel/$protoStr"
+                    else -> baseTitle
+                }
+                beans.add(MieruBean().apply {
+                    serverAddress = cleanHost
+                    serverPort = singlePort
+                    username = p.userName
+                    password = p.password
+                    name = nodeName
+                    protocol = protoStr
+                    mtu = effectiveMtu
+                    portRange = normRange
+                    multiplexing = muxStr
+                    handshakeMode = hsStr
+                    trafficPattern = ""
+                })
+            }
+        }
+    }
+    require(beans.isNotEmpty()) { "Mieru protobuf link produced no valid endpoints" }
+    return beans
+}
+
+/**
+ * Parses a `mierus://` (upstream/mihomo simple format, including multi-port bindings),
+ * upstream `mieru://<base64 ClientConfig protobuf>`, or legacy `mieru://user:pass@host...`
+ * share link into one or more [MieruBean] instances.
  */
 fun parseMieruLinks(url: String): List<MieruBean> {
     val trimmed = url.trim()
     require(MIERU_SCHEME_REGEX.containsMatchIn(trimmed)) {
         "invalid mieru link ${url.redactLink()}"
+    }
+    if (trimmed.startsWith("mieru://", ignoreCase = true) &&
+        '@' !in trimmed.substringAfter("://").substringBefore('#').substringBefore('?')
+    ) {
+        return parseMieruBase64ProtobufLink(trimmed)
     }
     val replaced = MIERU_SCHEME_REGEX.replaceFirst(trimmed, "https://")
     val link = replaced.toHttpUrlOrNull()
@@ -141,10 +407,9 @@ fun parseMieruLinks(url: String): List<MieruBean> {
         ':' in hostPortPart
     }
 
-    // Upstream `mieru://<base64 protobuf>` links have no userinfo (`@`), so username/password are blank.
     if (link.username.isBlank() || link.password.isBlank()) {
         throw IllegalArgumentException(
-            "Mieru link requires username and password (use mierus:// or Clash YAML; base64 mieru:// protobuf links are not supported)"
+            "Mieru link requires username and password"
         )
     }
     require(link.password.toByteArray().size <= 64) {

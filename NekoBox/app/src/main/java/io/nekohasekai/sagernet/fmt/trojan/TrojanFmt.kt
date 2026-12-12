@@ -1,6 +1,9 @@
 package io.nekohasekai.sagernet.fmt.trojan
 
+import io.nekohasekai.sagernet.fmt.parseCertSha256PinList
+import io.nekohasekai.sagernet.fmt.v2ray.isCertSha256Fingerprint
 import io.nekohasekai.sagernet.fmt.v2ray.parseDuckSoft
+import io.nekohasekai.sagernet.fmt.v2ray.stripPortFromHostAuthority
 import io.nekohasekai.sagernet.ktx.redactLink
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
@@ -18,15 +21,26 @@ fun parseTrojan(server: String): TrojanBean {
         if (hasUserInfoColon && link.encodedPassword.isEmpty()) {
             password = "${link.username}:"
         }
-        val hasUnsupportedCertPin = !link.queryParameter("pcs").isNullOrBlank() ||
-            !link.queryParameter("pinSHA256").isNullOrBlank()
+        val rawPin = link.queryParameter("pcs") ?: link.queryParameter("pinSHA256")
+        val rawFp = link.queryParameter("fp")
+        val hasCertPinParam = !rawPin.isNullOrBlank() || isCertSha256Fingerprint(rawFp)
+        val parsedPins = buildList {
+            addAll(parseCertSha256PinList(rawPin))
+            if (isCertSha256Fingerprint(rawFp)) addAll(parseCertSha256PinList(rawFp))
+        }.distinct()
+        if (parsedPins.isNotEmpty()) {
+            pinnedPeerCertificateSha256 = parsedPins.joinToString("\n")
+        }
         link.queryParameter("allowInsecure")?.apply {
-            if (!hasUnsupportedCertPin && (this == "1" || this.equals("true", ignoreCase = true))) {
+            if (!hasCertPinParam && (this == "1" || this.equals("true", ignoreCase = true))) {
                 allowInsecure = true
             }
         }
         if (sni.isNullOrBlank()) {
-            link.queryParameter("peer")?.apply { if (this.isNotBlank()) sni = this }
+            link.queryParameter("peer")?.apply {
+                val cleaned = stripPortFromHostAuthority(this)
+                if (cleaned.isNotEmpty()) sni = cleaned
+            }
         }
     }
 

@@ -244,14 +244,29 @@ class AboutFragment : ToolbarFragment(R.layout.layout_about) {
                     }
                 }
                 try {
-                    val response = client.newRequest().apply {
-                        setURL(AppUpdatePolicy.LATEST_RELEASE_API_URL)
-                        setUserAgent("NekoPro/${BuildConfig.VERSION_NAME}")
-                        setHeader("Accept", "application/vnd.github+json")
-                    }.execute()
-                    val release = AppUpdatePolicy.parseLatestRelease(
-                        Util.getStringBox(response.contentString)
-                    )
+                    val release = try {
+                        val response = client.newRequest().apply {
+                            setURL(AppUpdatePolicy.LATEST_RELEASE_API_URL)
+                            setUserAgent("NekoPro/${BuildConfig.VERSION_NAME}")
+                            setHeader("Accept", "application/vnd.github+json")
+                        }.execute()
+                        AppUpdatePolicy.parseLatestRelease(
+                            Util.getStringBox(response.contentString)
+                        )
+                    } catch (apiErr: Exception) {
+                        if (!AppUpdatePolicy.isGitHubApiRateLimitedError(apiErr)) throw apiErr
+                        val webResp = client.newRequest().apply {
+                            setURL(AppUpdatePolicy.LATEST_RELEASE_WEB_URL)
+                            setUserAgent("NekoPro/${BuildConfig.VERSION_NAME}")
+                            setHeader("Accept", "text/html")
+                        }.execute()
+                        val finalUrl = Util.getStringBox(webResp.getFinalURL())
+                        val snippet = runCatching {
+                            String(webResp.getContentWithLimit(131072L), Charsets.UTF_8)
+                        }.getOrNull()
+                        webResp.close()
+                        AppUpdatePolicy.parseLatestReleaseFromWebRedirect(finalUrl, snippet)
+                    }
                     val haveUpdate = AppUpdatePolicy.isUpdateAvailable(
                         BuildConfig.VERSION_NAME,
                         release.version,

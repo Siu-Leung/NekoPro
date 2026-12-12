@@ -25,23 +25,38 @@ import (
 	"golang.org/x/net/http2"
 )
 
+const defaultV2RayHTTPUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
 var _ adapter.V2RayMultiplexClientTransport = (*Client)(nil)
 
 type Client struct {
-	ctx        context.Context
-	dialer     N.Dialer
-	serverAddr M.Socksaddr
-	transport  common.TypedValue[http.RoundTripper]
-	http2      bool
-	requestURL url.URL
-	host       []string
-	method     string
-	headers    http.Header
-	closeIdle  atomic.Bool
+	ctx           context.Context
+	dialer        N.Dialer
+	serverAddr    M.Socksaddr
+	tlsServerName string
+	transport     common.TypedValue[http.RoundTripper]
+	http2         bool
+	requestURL    url.URL
+	host          []string
+	method        string
+	headers       http.Header
+	closeIdle     atomic.Bool
+}
+
+func formatH2AuthorityHost(rawHost string) string {
+	clean := strings.Trim(strings.TrimSpace(rawHost), "[]")
+	if clean == "" {
+		return ""
+	}
+	if strings.Contains(clean, ":") {
+		return "[" + clean + "]"
+	}
+	return clean
 }
 
 func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, options option.V2RayHTTPOptions, tlsConfig tls.Config) (adapter.V2RayClientTransport, error) {
 	var transport http.RoundTripper
+	var tlsServerName string
 	if tlsConfig == nil {
 		transport = &http.Transport{
 			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -49,6 +64,7 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 			},
 		}
 	} else {
+		tlsServerName = strings.TrimSpace(tlsConfig.ServerName())
 		if len(tlsConfig.NextProtos()) == 0 {
 			tlsConfig.SetNextProtos([]string{http2.NextProtoTLS})
 		}
@@ -83,15 +99,23 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 			requestURL.RawPath = "/" + requestURL.RawPath
 		}
 	}
+	headers := options.Headers.Build()
+	if headers == nil {
+		headers = make(http.Header)
+	}
+	if headers.Get("User-Agent") == "" {
+		headers.Set("User-Agent", defaultV2RayHTTPUserAgent)
+	}
 	client := &Client{
-		ctx:        ctx,
-		dialer:     dialer,
-		serverAddr: serverAddr,
-		requestURL: requestURL,
-		host:       options.Host,
-		method:     options.Method,
-		headers:    options.Headers.Build(),
-		http2:      tlsConfig != nil,
+		ctx:           ctx,
+		dialer:        dialer,
+		serverAddr:    serverAddr,
+		tlsServerName: tlsServerName,
+		requestURL:    requestURL,
+		host:          options.Host,
+		method:        options.Method,
+		headers:       headers,
+		http2:         tlsConfig != nil,
 	}
 	client.transport.Store(transport)
 	return client, nil
@@ -132,6 +156,16 @@ func (c *Client) dialHTTP(ctx context.Context) (net.Conn, error) {
 	return NewHTTP1Conn(conn, request), nil
 }
 
+func (c *Client) defaultHTTP2Authority() string {
+	if sniHost := formatH2AuthorityHost(c.tlsServerName); sniHost != "" {
+		return sniHost
+	}
+	if addrHost := formatH2AuthorityHost(c.serverAddr.AddrString()); addrHost != "" {
+		return addrHost
+	}
+	return "www.example.com"
+}
+
 func (c *Client) dialHTTP2(ctx context.Context) (net.Conn, error) {
 	pipeInReader, pipeInWriter := io.Pipe()
 	requestCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
@@ -144,8 +178,7 @@ func (c *Client) dialHTTP2(ctx context.Context) (net.Conn, error) {
 	request = request.WithContext(requestCtx)
 	switch hostLen := len(c.host); hostLen {
 	case 0:
-		// https://github.com/v2fly/v2ray-core/blob/master/transport/internet/http/config.go#L13
-		request.Host = "www.example.com"
+		request.Host = c.defaultHTTP2Authority()
 	case 1:
 		request.Host = c.host[0]
 	default:

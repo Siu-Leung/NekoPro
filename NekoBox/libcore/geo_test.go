@@ -2,6 +2,9 @@ package libcore
 
 import (
 	"bytes"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -9,6 +12,7 @@ import (
 	"testing"
 
 	geosites "github.com/sagernet/sing-box/common/geosite"
+	"github.com/sagernet/sing-box/nekoutils"
 )
 
 func writeTestGeositeDB(t *testing.T, dir string, domains map[string][]geosites.Item) string {
@@ -211,6 +215,8 @@ func TestGeoipAutoReloadsWhenFileReplacedOnDisk(t *testing.T) {
 	}
 	if _, err := getGeoIPRules("jp"); err == nil {
 		t.Fatalf("expected jp missing before replacement")
+	} else if !errors.Is(err, nekoutils.ErrGeoCodeNotFound) {
+		t.Fatalf("expected ErrGeoCodeNotFound for missing geoip code, got %v", err)
 	}
 
 	// Atomically replace geoip.db with a new inode containing "jp" instead of "cn".
@@ -281,7 +287,8 @@ func TestGeositeAutoReloadsWhenFileReplacedOnDisk(t *testing.T) {
 func TestGeositeMissingCategoryReturnsError(t *testing.T) {
 	dir := t.TempDir()
 	writeTestGeositeDB(t, dir, map[string][]geosites.Item{
-		"cn": {{Type: geosites.RuleTypeDomainSuffix, Value: "example.cn"}},
+		"cn":       {{Type: geosites.RuleTypeDomainSuffix, Value: "example.cn"}},
+		"apple@cn": {{Type: geosites.RuleTypeDomainSuffix, Value: "apple.com.cn"}},
 	})
 
 	savedExternal := externalAssetsPath
@@ -292,9 +299,16 @@ func TestGeositeMissingCategoryReturnsError(t *testing.T) {
 	})
 	ResetGeositeCache()
 
-	// Uncached first lookup of a non-existent category must return a non-nil error.
-	if rules, err := getGeoSiteRules("nonexistent-category"); err == nil {
+	// Uncached first lookup of a non-existent category must return a non-nil error wrapping ErrGeoCodeNotFound.
+	if rules, err := getGeoSiteRules("win-spy"); err == nil {
 		t.Fatalf("expected non-nil error for missing geosite category on cold cache, got rules=%+v", rules)
+	} else if !errors.Is(err, nekoutils.ErrGeoCodeNotFound) {
+		t.Fatalf("expected ErrGeoCodeNotFound for missing win-spy, got %v", err)
+	}
+
+	// Case-insensitive normalization + Loyalsoldier 1:1 alias fallback (apple-cn -> apple@cn).
+	if rules, err := getGeoSiteRules(" Apple-CN "); err != nil || len(rules) != 1 || rules[0].DefaultOptions.DomainSuffix[0] != "apple.com.cn" {
+		t.Fatalf("expected alias fallback apple-cn -> apple@cn, got (%+v, %v)", rules, err)
 	}
 
 	// Warm cache with valid lookup, then verify cached reader also returns a non-nil error.
@@ -303,5 +317,36 @@ func TestGeositeMissingCategoryReturnsError(t *testing.T) {
 	}
 	if rules, err := getGeoSiteRules("also-missing"); err == nil {
 		t.Fatalf("expected non-nil error for missing geosite category on warm cache, got rules=%+v", rules)
+	} else if !errors.Is(err, nekoutils.ErrGeoCodeNotFound) {
+		t.Fatalf("expected ErrGeoCodeNotFound on warm cache, got %v", err)
+	}
+}
+
+func TestHTTPResponseGetFinalURLFollowsSameHostRedirect(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/releases/latest" {
+			http.Redirect(w, r, "/releases/tag/20261212", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	client := NewHttpClient()
+	defer client.Close()
+	req := client.NewRequest()
+	if err := req.SetURL(srv.URL + "/releases/latest"); err != nil {
+		t.Fatalf("SetURL: %v", err)
+	}
+	resp, err := req.Execute()
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	defer resp.Close()
+	gotURL := resp.GetFinalURL().Value
+	wantURL := srv.URL + "/releases/tag/20261212"
+	if gotURL != wantURL {
+		t.Fatalf("GetFinalURL = %q, want %q", gotURL, wantURL)
 	}
 }

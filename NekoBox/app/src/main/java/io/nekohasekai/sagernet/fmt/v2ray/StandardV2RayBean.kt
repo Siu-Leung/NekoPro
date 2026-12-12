@@ -29,6 +29,7 @@ abstract class StandardV2RayBean : AbstractBean() {
     @JvmField var alpn: String? = null
     @JvmField var utlsFingerprint: String? = null
     @JvmField var allowInsecure: Boolean? = null
+    @JvmField var pinnedPeerCertificateSha256: String? = null
 
     // reality
     @JvmField var realityPubKey: String? = null
@@ -72,6 +73,7 @@ abstract class StandardV2RayBean : AbstractBean() {
         if (JavaUtil.isNullOrBlank(sni)) sni = ""
         if (JavaUtil.isNullOrBlank(alpn)) alpn = ""
         if (JavaUtil.isNullOrBlank(certificates)) certificates = ""
+        if (JavaUtil.isNullOrBlank(pinnedPeerCertificateSha256)) pinnedPeerCertificateSha256 = ""
         if (JavaUtil.isNullOrBlank(earlyDataHeaderName)) earlyDataHeaderName = ""
         if (JavaUtil.isNullOrBlank(utlsFingerprint)) utlsFingerprint = ""
         if (JavaUtil.isNullOrBlank(xhttpMode)) xhttpMode = ""
@@ -90,7 +92,7 @@ abstract class StandardV2RayBean : AbstractBean() {
     }
 
     override fun serialize(output: ByteBufferOutput) {
-        output.writeInt(10)
+        output.writeInt(11)
         super.serialize(output)
         output.writeString(uuid)
         output.writeString(encryption)
@@ -137,6 +139,7 @@ abstract class StandardV2RayBean : AbstractBean() {
         output.writeString(httpMethod)
         output.writeString(vlessEncryption)
         output.writeString(headers)
+        output.writeString(pinnedPeerCertificateSha256)
     }
 
     override fun deserialize(input: ByteBufferInput) {
@@ -224,6 +227,7 @@ abstract class StandardV2RayBean : AbstractBean() {
         if (version >= 8) httpMethod = input.readString()
         if (version >= 9) vlessEncryption = input.readString()
         if (version >= 10) headers = input.readString()
+        if (version >= 11) pinnedPeerCertificateSha256 = input.readString()
     }
 
     open fun applyFeatureSettings(other: StandardV2RayBean) {
@@ -235,6 +239,7 @@ abstract class StandardV2RayBean : AbstractBean() {
         enableECH = other.enableECH
         echConfig = other.echConfig
         certificates = other.certificates
+        pinnedPeerCertificateSha256 = other.pinnedPeerCertificateSha256
         utlsFingerprint = other.utlsFingerprint
         packetEncoding = other.packetEncoding
         xhttpMode = other.xhttpMode

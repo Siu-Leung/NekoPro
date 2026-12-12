@@ -14,10 +14,43 @@ fun ShadowsocksBean.fixPluginName() {
 
 private val SS_SCHEME_REGEX = Regex("^ss://", RegexOption.IGNORE_CASE)
 
+/**
+ * Percent-encodes raw `/` characters inside the userinfo segment (`ss://<userinfo>@<host>:<port>`)
+ * before OkHttp parses the URL, so SIP002 / Shadowsocks-2022 standard Base64 keys containing `/`
+ * do not prematurely terminate the authority section.
+ */
+internal fun escapeShadowsocksUserInfoSlashes(rawUrl: String): String {
+    val trimmed = rawUrl.trim()
+    val schemeSep = trimmed.indexOf("://")
+    if (schemeSep <= 0) return trimmed
+    val afterSchemeStart = schemeSep + 3
+    val hashIdx = trimmed.indexOf('#', afterSchemeStart)
+    val queryIdx = trimmed.indexOf('?', afterSchemeStart)
+    val authorityAndPathEnd = when {
+        hashIdx >= 0 && queryIdx >= 0 -> minOf(hashIdx, queryIdx)
+        hashIdx >= 0 -> hashIdx
+        queryIdx >= 0 -> queryIdx
+        else -> trimmed.length
+    }
+    val authorityAndPath = trimmed.substring(afterSchemeStart, authorityAndPathEnd)
+    val atIdx = authorityAndPath.lastIndexOf('@')
+    if (atIdx <= 0) return trimmed
+    val userInfo = authorityAndPath.substring(0, atIdx)
+    if ('/' !in userInfo) return trimmed
+    val escapedUserInfo = userInfo.replace("/", "%2F")
+    return buildString(trimmed.length + 8) {
+        append(trimmed, 0, afterSchemeStart)
+        append(escapedUserInfo)
+        append(authorityAndPath, atIdx, authorityAndPath.length)
+        append(trimmed, authorityAndPathEnd, trimmed.length)
+    }
+}
+
 fun parseShadowsocks(url: String): ShadowsocksBean {
 
     if (url.substringBefore("#").contains("@")) {
-        var link = SS_SCHEME_REGEX.replaceFirst(url, "https://").toHttpUrlOrNull() ?: error(
+        val sanitizedUrl = escapeShadowsocksUserInfoSlashes(url)
+        var link = SS_SCHEME_REGEX.replaceFirst(sanitizedUrl, "https://").toHttpUrlOrNull() ?: error(
             "invalid ss-android link ${url.redactLink()}"
         )
 

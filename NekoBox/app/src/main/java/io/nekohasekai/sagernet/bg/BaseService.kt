@@ -373,6 +373,10 @@ class BaseService {
             data.lastConnectedNetwork = null
         }
 
+        fun onDestroyPlatformCleanup() {}
+
+        fun onDestroyPlatformAsyncCleanup() {}
+
         fun onDestroyCleanup() {
             if (DataStore.baseService === this) {
                 DataStore.baseService = null
@@ -380,6 +384,7 @@ class BaseService {
             if (DataStore.vpnService === this) {
                 DataStore.vpnService = null
             }
+            runCatching { onDestroyPlatformCleanup() }.onFailure { Logs.w(it) }
             data.connectingJob?.cancel()
             data.connectingJob = null
             data.notification?.destroy()
@@ -395,11 +400,14 @@ class BaseService {
             upstreamInterfaceName = null
             lastConnectedInterfaceName = null
             data.lastConnectedNetwork = null
+            data.state = State.Stopped
+            DataStore.serviceState = State.Stopped
             data.close()
             data.binder.close()
             val serviceInterface = this
             runOnIoDispatcher {
                 runCatching { proxyToClose?.close() }.onFailure { Logs.w(it) }
+                runCatching { serviceInterface.onDestroyPlatformAsyncCleanup() }.onFailure { Logs.w(it) }
                 runCatching {
                     wakeLockToRelease?.apply {
                         if (isHeld) release()
