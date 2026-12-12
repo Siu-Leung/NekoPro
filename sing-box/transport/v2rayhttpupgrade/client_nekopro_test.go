@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
 )
 
@@ -15,7 +16,7 @@ func TestHTTPUpgradeDefaultBrowserUAAndDefaultPortOmission(t *testing.T) {
 		M.ParseSocksaddrHostPort("cos-cdn-u.alicdn.win", 80),
 		option.V2RayHTTPUpgradeOptions{
 			Path: "/ws?ed=2048",
-			Headers: map[string]option.Listable[string]{
+			Headers: badoption.HTTPHeader{
 				"x-custom": {"ok"},
 			},
 		},
@@ -43,7 +44,7 @@ func TestHTTPUpgradeDefaultBrowserUAAndDefaultPortOmission(t *testing.T) {
 		nil,
 		M.ParseSocksaddrHostPort("cos-cdn-u.alicdn.win", 8080),
 		option.V2RayHTTPUpgradeOptions{
-			Headers: map[string]option.Listable[string]{
+			Headers: badoption.HTTPHeader{
 				"user-agent": {"MyCustomUA/2.0"},
 			},
 		},

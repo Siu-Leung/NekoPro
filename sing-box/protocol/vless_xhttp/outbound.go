@@ -14,6 +14,7 @@ import (
 	"sync"
 
 	"github.com/metacubex/mihomo/adapter/outbound"
+	"github.com/metacubex/mihomo/component/resolver"
 	tlsC "github.com/metacubex/mihomo/component/tls"
 	C "github.com/metacubex/mihomo/constant"
 
@@ -100,7 +101,7 @@ func applyXHTTPExtra(opts *outbound.XHTTPOptions, rawExtra string) error {
 	return applyXHTTPExtraWithResolver(opts, rawExtra, nil)
 }
 
-func applyXHTTPExtraWithResolver(opts *outbound.XHTTPOptions, rawExtra string, outboundResolver C.DNSResolver) error {
+func applyXHTTPExtraWithResolver(opts *outbound.XHTTPOptions, rawExtra string, outboundResolver resolver.Resolver) error {
 	rawExtra = strings.TrimSpace(rawExtra)
 	if rawExtra == "" {
 		return nil
