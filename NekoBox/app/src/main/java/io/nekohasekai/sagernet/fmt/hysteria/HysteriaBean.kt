@@ -14,6 +14,7 @@ class HysteriaBean : AbstractBean() {
     @JvmField var obfuscation: String? = null
     @JvmField var sni: String? = null
     @JvmField var caText: String? = null
+    @JvmField var pinnedPeerCertificateSha256: String? = null
     @JvmField var uploadMbps: Int? = null
     @JvmField var downloadMbps: Int? = null
     @JvmField var allowInsecure: Boolean? = null
@@ -40,6 +41,7 @@ class HysteriaBean : AbstractBean() {
         if (sni == null) sni = ""
         if (alpn == null) alpn = ""
         if (caText == null) caText = ""
+        if (pinnedPeerCertificateSha256 == null) pinnedPeerCertificateSha256 = ""
         if (allowInsecure == null) allowInsecure = false
         if (protocolVersion == 1) {
             if (uploadMbps == null) uploadMbps = 10
@@ -57,7 +59,7 @@ class HysteriaBean : AbstractBean() {
     }
 
     override fun serialize(output: ByteBufferOutput) {
-        output.writeInt(7)
+        output.writeInt(8)
         super.serialize(output)
         output.writeInt(protocolVersion!!)
         output.writeInt(authPayloadType!!)
@@ -75,6 +77,7 @@ class HysteriaBean : AbstractBean() {
         output.writeBoolean(disableMtuDiscovery!!)
         output.writeInt(hopInterval!!)
         output.writeString(serverPorts)
+        output.writeString(pinnedPeerCertificateSha256)
     }
 
     override fun deserialize(input: ByteBufferInput) {
@@ -106,6 +109,9 @@ class HysteriaBean : AbstractBean() {
             } else {
                 serverPorts = serverPort.toString()
             }
+        }
+        if (version >= 8) {
+            pinnedPeerCertificateSha256 = input.readString()
         }
     }
 

@@ -1,6 +1,7 @@
 package moe.matsuri.nb4a.proxy.anytls
 
 import io.nekohasekai.sagernet.database.DataStore
+import io.nekohasekai.sagernet.fmt.parseCertSha256PinList
 import io.nekohasekai.sagernet.fmt.toUniversalLink
 import io.nekohasekai.sagernet.fmt.v2ray.isCertSha256Fingerprint
 import io.nekohasekai.sagernet.fmt.v2ray.normalizeUtlsFingerprint
@@ -79,15 +80,19 @@ fun AnyTLSBean.canExportStandardUri(): Boolean =
     certificateSha256.isNullOrBlank() &&
         certificates.isNullOrBlank() &&
         echConfig.isNullOrBlank() &&
-        enableECH != true
+        enableECH != true &&
+        clientMetadata.isNullOrBlank()
 
 fun AnyTLSBean.toUri(): String {
-    // The standard AnyTLS URI cannot carry certificate pins, custom PEM certs, or ECH configs.
+    // The standard AnyTLS URI cannot carry certificate pins, custom PEM certs, ECH configs, or custom metadata.
     if (!canExportStandardUri()) return toUniversalLink()
+    val hostVal = serverAddress?.trim()?.removeSurrounding("[", "]")?.takeIf { it.isNotEmpty() }
+        ?: "127.0.0.1"
+    val portVal = serverPort?.takeIf { it in 1..65535 } ?: 443
     val builder = linkBuilder()
-        .host(serverAddress!!)
-        .port(serverPort!!)
-        .username(password!!)
+        .host(hostVal)
+        .port(portVal)
+        .username(password.orEmpty())
     val beanName = name
     if (!beanName.isNullOrBlank()) {
         builder.encodedFragment(beanName.urlSafe())
@@ -105,10 +110,25 @@ fun AnyTLSBean.toUri(): String {
     normalizeUtlsFingerprint(utlsFingerprint).takeIf { it.isNotEmpty() }?.let {
         builder.addQueryParameter("fp", it)
     }
+    idleSessionCheckInterval.blankAsNull()?.let {
+        builder.addQueryParameter("idle_session_check_interval", it)
+    }
+    idleSessionTimeout.blankAsNull()?.let {
+        builder.addQueryParameter("idle_session_timeout", it)
+    }
+    minIdleSession?.takeIf { it > 0 }?.let {
+        builder.addQueryParameter("min_idle_session", it.toString())
+    }
     return builder.toLink("anytls")
 }
 
 private val ANYTLS_SCHEME_REGEX = Regex("^anytls://", RegexOption.IGNORE_CASE)
+
+private fun normalizeAnyTlsDurationParam(raw: String?): String {
+    val trimmed = raw?.trim().orEmpty()
+    if (trimmed.isEmpty()) return ""
+    return if (trimmed.all { it.isDigit() }) "${trimmed}s" else trimmed
+}
 
 fun parseAnytls(url: String): AnyTLSBean {
     // https://github.com/anytls/anytls-go/blob/main/docs/uri_scheme.md
@@ -129,15 +149,34 @@ fun parseAnytls(url: String): AnyTLSBean {
         } else {
             link.username
         }
-        sni = link.queryParameter("sni") ?: ""
+        sni = link.queryParameter("sni") ?: link.queryParameter("peer") ?: ""
         alpn = link.queryParameter("alpn") ?: ""
         val rawFp = link.queryParameter("fp")
-        val hasDroppedCertPin = isCertSha256Fingerprint(rawFp)
-        allowInsecure = !hasDroppedCertPin && (link.queryParameter("insecure")?.let {
+        val rawPin = link.queryParameter("pinSHA256") ?: link.queryParameter("pcs")
+        val hasCertPinParam = isCertSha256Fingerprint(rawFp) || !rawPin.isNullOrBlank()
+        val parsedPins = buildList {
+            addAll(parseCertSha256PinList(rawPin))
+            if (isCertSha256Fingerprint(rawFp)) addAll(parseCertSha256PinList(rawFp))
+        }.distinct()
+        if (parsedPins.isNotEmpty()) {
+            certificateSha256 = parsedPins.joinToString("\n")
+        }
+        allowInsecure = !hasCertPinParam && (link.queryParameter("insecure")?.let {
             it == "1" || it.equals("true", ignoreCase = true)
         } ?: false)
         rawFp?.let {
             utlsFingerprint = normalizeUtlsFingerprint(it)
         }
+        idleSessionCheckInterval = normalizeAnyTlsDurationParam(
+            link.queryParameter("idle_session_check_interval")
+                ?: link.queryParameter("idle-session-check-interval")
+        )
+        idleSessionTimeout = normalizeAnyTlsDurationParam(
+            link.queryParameter("idle_session_timeout")
+                ?: link.queryParameter("idle-session-timeout")
+        )
+        minIdleSession = (link.queryParameter("min_idle_session")
+            ?: link.queryParameter("min-idle-session"))
+            ?.trim()?.toIntOrNull()?.takeIf { it >= 0 } ?: 0
     }
 }

@@ -3643,8 +3643,10 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                     showTraffic && rawAddress.length >= 30 -> rawAddress.take(27) + "..."
                     else -> rawAddress
                 }
+                val stTextForRow = speedTestResultText(proxyEntity)
+                val moveTrafficToStatus = showTraffic && proxyEntity.status <= 0 && stTextForRow == null
                 profileAddress.text = address
-                (trafficText.parent as View).isGone = (!showTraffic || proxyEntity.status <= 0) && address.isBlank()
+                (trafficText.parent as View).isGone = (!showTraffic || moveTrafficToStatus) && address.isBlank()
 
                 val canProbeIp = !select && pf.supportsCardIpProbe(proxyEntity)
                 val ipInfoText = pf.formatIpInfoSpannable(view.context, proxyEntity, hideAddress)

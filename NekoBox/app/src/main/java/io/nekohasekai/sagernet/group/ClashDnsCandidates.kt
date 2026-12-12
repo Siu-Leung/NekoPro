@@ -51,8 +51,8 @@ internal object ClashDnsCandidates {
      * fallback chain, not a preference: the first response that carries a DNS section wins.
      */
     val CLIENT_USER_AGENTS = listOf(
-        "FlClash/v0.9.4 clash-verge Platform/android",
-        "clash-verge/v2.0.0",
+        "FlClash/v0.9.4 clash-verge mihomo/1.19.34 clash.meta Platform/android",
+        "clash-verge-rev/v2.2.3 mihomo/1.19.34 clash.meta",
         "clash-meta",
         "NekoPro/Android",
     )

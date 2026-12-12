@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -21,6 +22,8 @@ import (
 	sHTTP "github.com/sagernet/sing/protocol/http"
 )
 
+const defaultHTTPUpgradeUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
 var _ adapter.V2RayClientTransport = (*Client)(nil)
 
 type Client struct {
@@ -31,7 +34,19 @@ type Client struct {
 	host       string
 }
 
+func formatHTTPUpgradeHostPort(rawHost string, port uint16, isTLS bool) string {
+	cleanHost := strings.Trim(strings.TrimSpace(rawHost), "[]")
+	if port == 0 || (isTLS && port == 443) || (!isTLS && port == 80) {
+		if strings.Contains(cleanHost, ":") {
+			return "[" + cleanHost + "]"
+		}
+		return cleanHost
+	}
+	return net.JoinHostPort(cleanHost, strconv.Itoa(int(port)))
+}
+
 func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, options option.V2RayHTTPUpgradeOptions, tlsConfig tls.Config) (*Client, error) {
+	isTLS := tlsConfig != nil
 	if tlsConfig != nil {
 		if len(tlsConfig.NextProtos()) == 0 {
 			tlsConfig.SetNextProtos([]string{"http/1.1"})
@@ -43,16 +58,12 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 		host = options.Host
 	} else if tlsConfig != nil && tlsConfig.ServerName() != "" {
 		serverName := M.ParseSocksaddrHostPort(tlsConfig.ServerName(), 0)
-		if serverName.IsIPv6() {
-			host = "[" + serverName.AddrString() + "]"
-		} else {
-			host = serverName.AddrString()
-		}
+		host = formatHTTPUpgradeHostPort(serverName.AddrString(), serverAddr.Port, true)
 	} else {
-		host = serverAddr.String()
+		host = formatHTTPUpgradeHostPort(serverAddr.AddrString(), serverAddr.Port, isTLS)
 	}
 	var requestURL url.URL
-	if tlsConfig == nil {
+	if !isTLS {
 		requestURL.Scheme = "http"
 	} else {
 		requestURL.Scheme = "https"
@@ -72,7 +83,18 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 	}
 	headers := make(http.Header)
 	for key, value := range options.Headers {
-		headers[key] = value
+		canonical := http.CanonicalHeaderKey(key)
+		headers[canonical] = append(headers[canonical], value...)
+	}
+	if hostHdr := headers.Get("Host"); hostHdr != "" {
+		headers.Del("Host")
+		if options.Host == "" {
+			host = hostHdr
+		}
+	}
+	if headers.Get("User-Agent") == "" {
+		// Avoid Go-http-client/1.1 which CDN WAFs (e.g. Alibaba Cloud CDN / Cloudflare) block with HTTP 403.
+		headers.Set("User-Agent", defaultHTTPUpgradeUserAgent)
 	}
 	return &Client{
 		dialer:     dialer,

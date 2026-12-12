@@ -4,6 +4,7 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.fmt.LOCALHOST
+import io.nekohasekai.sagernet.fmt.parseCertSha256PinList
 import io.nekohasekai.sagernet.ktx.*
 import moe.matsuri.nb4a.SingBoxOptions
 import moe.matsuri.nb4a.utils.listByLineOrComma
@@ -44,8 +45,14 @@ fun parseHysteria1(url: String): HysteriaBean {
             authPayloadType = HysteriaBean.TYPE_STRING
             authPayload = it
         }
+        val rawPin = link.queryParameter("pinSHA256") ?: link.queryParameter("pcs")
+        val hasPinParam = !rawPin.isNullOrBlank()
+        val parsedPins = parseCertSha256PinList(rawPin)
+        if (parsedPins.isNotEmpty()) {
+            pinnedPeerCertificateSha256 = parsedPins.joinToString("\n")
+        }
         link.queryParameter("insecure")?.also {
-            allowInsecure = it == "1" || it.equals("true", ignoreCase = true)
+            allowInsecure = !hasPinParam && (it == "1" || it.equals("true", ignoreCase = true))
         }
         link.queryParameter("upmbps")?.also {
             uploadMbps = it.toIntOrNull() ?: uploadMbps
@@ -94,12 +101,17 @@ fun parseHysteria2(url: String): HysteriaBean {
         link.queryParameter("mport")?.also {
             serverPorts = it
         }
-        link.queryParameter("sni")?.also {
+        (link.queryParameter("sni") ?: link.queryParameter("peer"))?.also {
             sni = it
         }
-        val hasUnsupportedPin = !link.queryParameter("pinSHA256").isNullOrBlank()
+        val rawPin = link.queryParameter("pinSHA256") ?: link.queryParameter("pcs")
+        val hasPinParam = !rawPin.isNullOrBlank()
+        val parsedPins = parseCertSha256PinList(rawPin)
+        if (parsedPins.isNotEmpty()) {
+            pinnedPeerCertificateSha256 = parsedPins.joinToString("\n")
+        }
         link.queryParameter("insecure")?.also {
-            allowInsecure = !hasUnsupportedPin && (it == "1" || it.equals("true", ignoreCase = true))
+            allowInsecure = !hasPinParam && (it == "1" || it.equals("true", ignoreCase = true))
         }
         val obfsType = link.queryParameter("obfs")?.trim()?.lowercase()
         val obfsPass = link.queryParameter("obfs-password")
@@ -145,7 +157,11 @@ fun HysteriaBean.toUri(): String {
     if (name!!.isNotBlank()) {
         builder.encodedFragment(name!!.urlSafe())
     }
-    if (allowInsecure == true) {
+    val pins = parseCertSha256PinList(pinnedPeerCertificateSha256)
+    if (pins.isNotEmpty()) {
+        builder.addQueryParameter("pinSHA256", pins.joinToString(";"))
+    }
+    if (allowInsecure == true && pins.isEmpty()) {
         builder.addQueryParameter("insecure", "1")
     }
     if (protocolVersion == 1) {
@@ -381,6 +397,7 @@ fun buildSingBoxOutboundHysteriaBean(
         }
     }
     val validHopInterval = (bean.hopInterval ?: 10).takeIf { it > 0 } ?: 10
+    val pins = parseCertSha256PinList(bean.pinnedPeerCertificateSha256)
     return when (bean.protocolVersion) {
         1 -> SingBoxOptions.Outbound_HysteriaOptions().apply {
             type = "hysteria"
@@ -414,8 +431,10 @@ fun buildSingBoxOutboundHysteriaBean(
                 }
                 if (bean.caText!!.isNotBlank()) {
                     certificate = bean.caText
+                } else if (pins.isNotEmpty()) {
+                    certificate_sha256 = pins
                 }
-                insecure = bean.allowInsecure == true || globalAllowInsecure
+                insecure = (pins.isEmpty() && bean.allowInsecure == true) || globalAllowInsecure
                 enabled = true
             }
         }
@@ -437,14 +456,7 @@ fun buildSingBoxOutboundHysteriaBean(
                     password = bean.obfuscation
                 }
             }
-//            disable_mtu_discovery = bean.disableMtuDiscovery
             password = bean.authPayload
-//            if (bean.streamReceiveWindow > 0) {
-//                recv_window_conn = bean.streamReceiveWindow.toLong()
-//            }
-//            if (bean.connectionReceiveWindow > 0) {
-//                recv_window_conn = bean.connectionReceiveWindow.toLong()
-//            }
             tls = SingBoxOptions.OutboundTLSOptions().apply {
                 if (bean.sni!!.isNotBlank()) {
                     server_name = bean.sni
@@ -452,8 +464,10 @@ fun buildSingBoxOutboundHysteriaBean(
                 alpn = listOf("h3")
                 if (bean.caText!!.isNotBlank()) {
                     certificate = bean.caText
+                } else if (pins.isNotEmpty()) {
+                    certificate_sha256 = pins
                 }
-                insecure = bean.allowInsecure == true || globalAllowInsecure
+                insecure = (pins.isEmpty() && bean.allowInsecure == true) || globalAllowInsecure
                 enabled = true
             }
         }

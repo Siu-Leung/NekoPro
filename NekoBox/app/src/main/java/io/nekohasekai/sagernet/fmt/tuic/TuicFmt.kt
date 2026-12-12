@@ -1,6 +1,7 @@
 package io.nekohasekai.sagernet.fmt.tuic
 
 import io.nekohasekai.sagernet.database.DataStore
+import io.nekohasekai.sagernet.fmt.parseCertSha256PinList
 import io.nekohasekai.sagernet.ktx.linkBuilder
 import io.nekohasekai.sagernet.ktx.redactLink
 import io.nekohasekai.sagernet.ktx.toLink
@@ -47,10 +48,14 @@ fun parseTuic(url: String): TuicBean {
         link.queryParameter("alpn")?.let {
             alpn = it
         }
-        val hasUnsupportedCertPin = !link.queryParameter("pinSHA256").isNullOrBlank() ||
-            !link.queryParameter("pcs").isNullOrBlank()
+        val rawPin = link.queryParameter("pinSHA256") ?: link.queryParameter("pcs")
+        val hasCertPinParam = !rawPin.isNullOrBlank()
+        val parsedPins = parseCertSha256PinList(rawPin)
+        if (parsedPins.isNotEmpty()) {
+            pinnedPeerCertificateSha256 = parsedPins.joinToString("\n")
+        }
         (link.queryParameter("allow_insecure") ?: link.queryParameter("insecure"))?.let {
-            if (!hasUnsupportedCertPin && (it == "1" || it.equals("true", ignoreCase = true))) allowInsecure = true
+            if (!hasCertPinParam && (it == "1" || it.equals("true", ignoreCase = true))) allowInsecure = true
         }
         link.queryParameter("disable_sni")?.let {
             if (it == "1" || it.equals("true", ignoreCase = true)) disableSNI = true
@@ -69,7 +74,11 @@ fun TuicBean.toUri(): String {
 
     if (sni!!.isNotBlank()) builder.addQueryParameter("sni", sni)
     if (alpn!!.isNotBlank()) builder.addQueryParameter("alpn", alpn!!.listByLineOrComma().joinToString(","))
-    if (allowInsecure == true) builder.addQueryParameter("allow_insecure", "1")
+    val pins = parseCertSha256PinList(pinnedPeerCertificateSha256)
+    if (pins.isNotEmpty()) {
+        builder.addQueryParameter("pinSHA256", pins.joinToString(";"))
+    }
+    if (allowInsecure == true && pins.isEmpty()) builder.addQueryParameter("allow_insecure", "1")
     if (disableSNI == true) builder.addQueryParameter("disable_sni", "1")
     if (reduceRTT == true) builder.addQueryParameter("reduce_rtt", "1")
     if (name!!.isNotBlank()) builder.encodedFragment(name!!.urlSafe())
@@ -103,11 +112,14 @@ internal fun buildSingBoxOutboundTuicBean(
             if (bean.alpn!!.isNotBlank()) {
                 alpn = bean.alpn!!.listByLineOrComma()
             }
+            val pins = parseCertSha256PinList(bean.pinnedPeerCertificateSha256)
             if (bean.caText!!.isNotBlank()) {
                 certificate = bean.caText!!
+            } else if (pins.isNotEmpty()) {
+                certificate_sha256 = pins
             }
             disable_sni = bean.disableSNI!!
-            insecure = bean.allowInsecure!! || globalAllowInsecure
+            insecure = (pins.isEmpty() && bean.allowInsecure == true) || globalAllowInsecure
             enabled = true
         }
     }

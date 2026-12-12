@@ -247,7 +247,7 @@ fun buildConfig(
                 mtu = DataStore.mtu
                 when (ipv6Mode) {
                     IPv6Mode.DISABLE -> {
-                        address = listOf(VpnService.PRIVATE_VLAN4_CLIENT + "/28")
+                        address = listOf(VpnService.PRIVATE_VLAN4_CLIENT + "/30")
                     }
 
                     IPv6Mode.ONLY -> {
@@ -256,7 +256,7 @@ fun buildConfig(
 
                     else -> {
                         address = listOf(
-                            VpnService.PRIVATE_VLAN4_CLIENT + "/28",
+                            VpnService.PRIVATE_VLAN4_CLIENT + "/30",
                             VpnService.PRIVATE_VLAN6_CLIENT + "/126"
                         )
                     }

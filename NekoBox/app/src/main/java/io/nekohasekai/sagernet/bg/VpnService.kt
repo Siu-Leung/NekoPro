@@ -53,10 +53,21 @@ class VpnService : BaseVpnService(),
             .apply { acquire() }
     }
 
+    override fun onDestroyPlatformCleanup() {
+        runCatching { conn?.close() }.onFailure { Logs.w(it) }
+        conn = null
+        if (DataStore.vpnService === this) {
+            DataStore.vpnService = null
+        }
+    }
+
+    override fun onDestroyPlatformAsyncCleanup() {
+        runCatching { libcore.Libcore.stopProtectServer() }.onFailure { Logs.w(it) }
+    }
+
     @Suppress("EXPERIMENTAL_API_USAGE")
     override fun killProcesses() {
-        conn?.close()
-        conn = null
+        onDestroyPlatformCleanup()
         super.killProcesses()
         libcore.Libcore.stopProtectServer()
     }

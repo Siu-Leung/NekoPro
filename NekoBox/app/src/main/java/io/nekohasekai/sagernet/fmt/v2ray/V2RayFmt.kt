@@ -2,7 +2,9 @@ package io.nekohasekai.sagernet.fmt.v2ray
 
 import com.google.gson.Gson
 import io.nekohasekai.sagernet.database.DataStore
+import io.nekohasekai.sagernet.fmt.firstCertSha256PinAsHexOrNull
 import io.nekohasekai.sagernet.fmt.http.HttpBean
+import io.nekohasekai.sagernet.fmt.parseCertSha256PinList
 import io.nekohasekai.sagernet.fmt.toUniversalLink
 import io.nekohasekai.sagernet.fmt.trojan.TrojanBean
 import io.nekohasekai.sagernet.ktx.*
@@ -38,6 +40,42 @@ fun StandardV2RayBean.isTLS(): Boolean {
 
 fun StandardV2RayBean.setTLS(boolean: Boolean) {
     security = if (boolean) "tls" else ""
+}
+
+/**
+ * Strips an optional `:port` suffix and surrounding IPv6 brackets from a single host/authority token
+ * without corrupting unbracketed IPv6 literals.
+ */
+internal fun stripPortFromHostAuthority(raw: String?): String {
+    val trimmed = raw?.trim().orEmpty()
+    if (trimmed.isEmpty()) return ""
+    if (trimmed.startsWith("[")) {
+        val endBracket = trimmed.indexOf(']')
+        if (endBracket > 1) {
+            return trimmed.substring(1, endBracket).trim()
+        }
+        return trimmed.removeSurrounding("[", "]").trim()
+    }
+    val firstColon = trimmed.indexOf(':')
+    val lastColon = trimmed.lastIndexOf(':')
+    if (firstColon > 0 && firstColon == lastColon) {
+        val portPart = trimmed.substring(lastColon + 1)
+        if (portPart.isNotEmpty() && portPart.all { it.isDigit() }) {
+            return trimmed.substring(0, lastColon).trim()
+        }
+    }
+    return trimmed
+}
+
+/**
+ * Extracts a clean RFC 6066 DNS hostname for TLS SNI from an HTTP `Host` / authority value
+ * (supporting comma/newline lists, stripping `:port`, and rejecting IPv4/IPv6 literals).
+ */
+internal fun extractTlsSniHostFromAuthority(raw: String?): String {
+    val first = raw?.listByLineOrComma()?.firstOrNull().orEmpty()
+    val hostOnly = stripPortFromHostAuthority(first).trimEnd('.')
+    if (hostOnly.isEmpty() || hostOnly.isIpAddress()) return ""
+    return hostOnly
 }
 
 /** Returns the VLESS Encryption client string, or "" when the link/YAML says none. */
@@ -152,23 +190,13 @@ fun parseV2Ray(link: String): StandardV2RayBean {
 
             url.queryParameter("tlsServerName")?.let {
                 if (it.isNotBlank()) {
-                    bean.sni = it
+                    bean.sni = stripPortFromHostAuthority(it)
                 }
             }
         }
         bean.type = protocol
 
         when (protocol) {
-//            "tcp" -> {
-//                url.queryParameter("type")?.let { type ->
-//                    if (type == "http") {
-//                        bean.headerType = "http"
-//                        url.queryParameter("host")?.let {
-//                            bean.host = it
-//                        }
-//                    }
-//                }
-//            }
             "http" -> {
                 bean.httpMethod = url.queryParameter("method")
                 url.queryParameter("path")?.let {
@@ -247,19 +275,28 @@ fun StandardV2RayBean.parseDuckSoft(url: HttpUrl) {
         else -> rawSecurity
     }
 
+    val rawFpParam = url.queryParameter("fp")?.trim()
+    val rawPinParam = url.queryParameter("pcs") ?: url.queryParameter("pinSHA256")
+    val hasCertPinParam = !rawPinParam.isNullOrBlank() || isCertSha256Fingerprint(rawFpParam)
+
     when (security) {
         "tls" -> {
-            val hasUnsupportedCertPin = !url.queryParameter("pcs").isNullOrBlank() ||
-                !url.queryParameter("pinSHA256").isNullOrBlank()
+            val parsedPins = buildList {
+                addAll(parseCertSha256PinList(rawPinParam))
+                if (isCertSha256Fingerprint(rawFpParam)) addAll(parseCertSha256PinList(rawFpParam))
+            }.distinct()
+            if (parsedPins.isNotEmpty()) {
+                pinnedPeerCertificateSha256 = parsedPins.joinToString("\n")
+            }
             (url.queryParameter("allowInsecure") ?: url.queryParameter("insecure"))?.let {
-                allowInsecure = !hasUnsupportedCertPin && (it == "1" || it.equals("true", ignoreCase = true))
+                allowInsecure = !hasCertPinParam && (it == "1" || it.equals("true", ignoreCase = true))
             }
             (url.queryParameter("sni") ?: url.queryParameter("peer") ?: url.queryParameter("servername"))?.let {
-                sni = it
+                sni = stripPortFromHostAuthority(it)
             }
             url.queryParameter("host")?.let {
                 if (sni.isNullOrBlank()) {
-                    sni = it.listByLineOrComma().firstOrNull().orEmpty()
+                    sni = extractTlsSniHostFromAuthority(it)
                 }
             }
             url.queryParameter("alpn")?.let {
@@ -342,7 +379,7 @@ fun StandardV2RayBean.parseDuckSoft(url: HttpUrl) {
         }
     }
 
-    // maybe from matsuri vmess exoprt
+    // maybe from matsuri vmess export
     if (this is VMessBean && !isVLESS) {
         url.queryParameter("encryption")?.let {
             encryption = it
@@ -368,16 +405,17 @@ fun StandardV2RayBean.parseDuckSoft(url: HttpUrl) {
         }
     }
 
-    url.queryParameter("fp")?.trim()?.let { fp ->
-        utlsFingerprint = if (fp.equals("none", ignoreCase = true)) "" else fp
+    rawFpParam?.let { fp ->
+        utlsFingerprint = when {
+            fp.equals("none", ignoreCase = true) -> ""
+            isCertSha256Fingerprint(fp) -> ""
+            else -> fp
+        }
     }
 }
 
 // 不确定是谁的格式
 private fun tryResolveVmess4Kitsunebi(server: String): VMessBean {
-    // vmess://YXV0bzo1YWY1ZDBlYy02ZWEwLTNjNDMtOTNkYi1jYTMwMDg1MDNiZGJAMTgzLjIzMi41Ni4xNjE6MTIwMg
-    // ?remarks=*%F0%9F%87%AF%F0%9F%87%B5JP%20-355%20TG@moon365free&obfsParam=%7B%22Host%22:%22183.232.56.161%22%7D&path=/v2ray&obfs=websocket&alterId=0
-
     var result = server.trim().substringAfter("://")
     val indexSplit = result.indexOf("?")
     if (indexSplit > 0) {
@@ -427,7 +465,7 @@ private fun tryResolveVmess4Kitsunebi(server: String): VMessBean {
                     if (this.startsWith("{")) {
                         host = JSONObject(this).getStr("Host")
                     } else if (security == "tls") {
-                        sni = this
+                        sni = stripPortFromHostAuthority(this)
                     }
                 }
             }
@@ -476,12 +514,17 @@ fun parseV2RayN(link: String): VMessBean {
     when (vmessQRCode.tls?.trim()?.lowercase()) {
         "tls", "reality" -> {
             bean.security = "tls"
-            bean.sni = vmessQRCode.sni
+            bean.sni = stripPortFromHostAuthority(vmessQRCode.sni)
             if (bean.sni.isNullOrBlank()) {
-                bean.sni = bean.host?.listByLineOrComma()?.firstOrNull().orEmpty()
+                bean.sni = extractTlsSniHostFromAuthority(bean.host)
             }
             bean.alpn = vmessQRCode.alpn
-            bean.utlsFingerprint = vmessQRCode.fp
+            if (isCertSha256Fingerprint(vmessQRCode.fp)) {
+                bean.pinnedPeerCertificateSha256 = parseCertSha256PinList(vmessQRCode.fp).joinToString("\n")
+                bean.utlsFingerprint = ""
+            } else {
+                bean.utlsFingerprint = vmessQRCode.fp
+            }
         }
     }
 
@@ -563,8 +606,8 @@ fun VMessBean.toV2rayN(): String {
 fun StandardV2RayBean.toUriVMessVLESSTrojan(isTrojan: Boolean): String {
     // VMess
     if (this is VMessBean && !isVLESS) {
-        // v2rayN JSON cannot represent Reality keys or ECH; fall back to universal link to avoid silent downgrade/corruption.
-        if (isTLS() && (!realityPubKey.isNullOrBlank() || enableECH == true)) {
+        // v2rayN JSON cannot represent Reality keys, ECH, or SHA-256 cert pins; fall back to universal link to avoid silent downgrade.
+        if (isTLS() && (!realityPubKey.isNullOrBlank() || enableECH == true || !pinnedPeerCertificateSha256.isNullOrBlank())) {
             return toUniversalLink()
         }
         return toV2rayN()
@@ -645,7 +688,11 @@ fun StandardV2RayBean.toUriVMessVLESSTrojan(isTrojan: Boolean): String {
                 if (certificates!!.isNotBlank()) {
                     builder.addQueryParameter("cert", certificates!!)
                 }
-                if (allowInsecure!!) {
+                val pins = parseCertSha256PinList(pinnedPeerCertificateSha256)
+                if (pins.isNotEmpty()) {
+                    builder.addQueryParameter("pcs", pins.joinToString(";"))
+                }
+                if (allowInsecure!! && pins.isEmpty()) {
                     builder.addQueryParameter("allowInsecure", "1")
                 }
                 if (utlsFingerprint!!.isNotBlank()) {
@@ -730,9 +777,27 @@ internal fun parseV2RayCustomHeaders(raw: String?): Map<String, String> {
     return result
 }
 
+/**
+ * Resolves the effective TLS SNI for [bean], stripping accidental `:port` suffixes and falling back
+ * to a DNS hostname extracted from [StandardV2RayBean.host] on HTTP-based CDN transports (`ws`,
+ * `httpupgrade`, `http`/`h2`, `xhttp`/`splithttp`) when `sni` and `realityPubKey` are blank,
+ * matching Mihomo (`adapter/outbound/vless.go`) so domestic CDNs (e.g. Alibaba Cloud CDN) do not
+ * reject connections with HTTP 403 due to TLS SNI != HTTP Host domain-fronting checks.
+ */
+internal fun resolveEffectiveTlsServerName(bean: StandardV2RayBean): String {
+    val explicitSni = stripPortFromHostAuthority(bean.sni)
+    if (explicitSni.isNotEmpty()) return explicitSni
+    if (!bean.realityPubKey.isNullOrBlank()) return ""
+    return when (bean.type?.trim()?.lowercase()) {
+        "ws", "httpupgrade", "http", "h2", "xhttp", "splithttp" ->
+            extractTlsSniHostFromAuthority(bean.host)
+        else -> ""
+    }
+}
+
 fun buildSingBoxOutboundStreamSettings(bean: StandardV2RayBean): V2RayTransportOptions? {
     val customHeaders = parseV2RayCustomHeaders(bean.headers)
-    val sniHostFallback = if (bean.isTLS()) sanitizeHttpHeaderValue(bean.sni) else null
+    val sniHostFallback = if (bean.isTLS()) sanitizeHttpHeaderValue(stripPortFromHostAuthority(bean.sni)) else null
     when (bean.type) {
         "tcp" -> {
             return null
@@ -802,6 +867,8 @@ fun buildSingBoxOutboundStreamSettings(bean: StandardV2RayBean): V2RayTransportO
                     ?: if (!bean.isTLS()) "GET" else null // v2ray tcp header
                 if (bean.host!!.isNotBlank()) {
                     host = bean.host!!.listByLineOrComma()
+                } else if (!sniHostFallback.isNullOrBlank()) {
+                    host = listOf(sniHostFallback)
                 }
                 path = bean.path!!.takeIf { it.isNotBlank() } ?: "/"
                 if (customHeaders.isNotEmpty()) {
@@ -863,11 +930,22 @@ fun buildSingBoxOutboundTLS(
     if (!bean.isTLS()) return null
     return OutboundTLSOptions().apply {
         enabled = true
-        val droppedCertPin = isCertSha256Fingerprint(bean.utlsFingerprint) && bean.certificates.isNullOrBlank()
-        insecure = (!droppedCertPin && bean.allowInsecure == true) || globalAllowInsecure
-        if (bean.sni!!.isNotBlank()) server_name = bean.sni!!
+        val certPins = buildList {
+            addAll(parseCertSha256PinList(bean.pinnedPeerCertificateSha256))
+            if (isCertSha256Fingerprint(bean.utlsFingerprint)) {
+                addAll(parseCertSha256PinList(bean.utlsFingerprint))
+            }
+        }.distinct()
+        val hasCertPin = certPins.isNotEmpty() || isCertSha256Fingerprint(bean.utlsFingerprint)
+        insecure = (!hasCertPin && bean.allowInsecure == true) || globalAllowInsecure
+        val effectiveSni = resolveEffectiveTlsServerName(bean)
+        if (effectiveSni.isNotEmpty()) server_name = effectiveSni
         alpn = resolveSingBoxAlpn(bean)
-        if (bean.certificates!!.isNotBlank()) certificate = bean.certificates!!
+        if (bean.certificates!!.isNotBlank()) {
+            certificate = bean.certificates!!
+        } else if (certPins.isNotEmpty() && bean.realityPubKey.isNullOrBlank()) {
+            certificate_sha256 = certPins
+        }
         var fp = normalizeUtlsFingerprint(bean.utlsFingerprint)
         if (bean.realityPubKey!!.isNotBlank()) {
             reality = OutboundRealityOptions().apply {
@@ -943,26 +1021,25 @@ fun buildSingBoxOutboundStandardV2RayBean(
                         }
                         tls = bean.isTLS()
                         if (bean.isTLS()) {
-                            if (!bean.sni.isNullOrBlank()) {
-                                server_name = bean.sni
+                            val effectiveSni = resolveEffectiveTlsServerName(bean)
+                            if (effectiveSni.isNotEmpty()) {
+                                server_name = effectiveSni
                             }
                             val rawFp = bean.utlsFingerprint?.trim().orEmpty()
+                            val pinnedHex = firstCertSha256PinAsHexOrNull(bean.pinnedPeerCertificateSha256)
+                                ?: rawFp.takeIf(::isCertSha256Fingerprint)
                             if (!bean.realityPubKey.isNullOrBlank()) {
                                 reality_public_key = bean.realityPubKey
                                 reality_short_id = bean.realityShortId
                             }
-                            if (isCertSha256Fingerprint(rawFp)) {
-                                fingerprint = rawFp
-                                if (!bean.realityPubKey.isNullOrBlank()) {
-                                    client_fingerprint = "chrome"
-                                }
-                            } else {
-                                val normalizedFp = normalizeUtlsFingerprint(rawFp)
-                                if (normalizedFp.isNotEmpty()) {
-                                    client_fingerprint = normalizedFp
-                                } else if (!bean.realityPubKey.isNullOrBlank()) {
-                                    client_fingerprint = "chrome"
-                                }
+                            if (!pinnedHex.isNullOrBlank() && bean.realityPubKey.isNullOrBlank()) {
+                                fingerprint = pinnedHex
+                            }
+                            val normalizedFp = normalizeUtlsFingerprint(rawFp)
+                            if (normalizedFp.isNotEmpty()) {
+                                client_fingerprint = normalizedFp
+                            } else if (!bean.realityPubKey.isNullOrBlank()) {
+                                client_fingerprint = "chrome"
                             }
                             if (!bean.alpn.isNullOrBlank()) {
                                 alpn = bean.alpn!!.listByLineOrComma()
@@ -976,11 +1053,16 @@ fun buildSingBoxOutboundStandardV2RayBean(
                                     ech_config = bean.echConfig
                                 }
                             }
-                            skip_cert_verify = bean.allowInsecure == true || globalAllowInsecure
+                            skip_cert_verify = (pinnedHex.isNullOrBlank() && bean.allowInsecure == true) || globalAllowInsecure
                         }
                         if (isXHTTP) {
                             xhttp_path = bean.path
-                            xhttp_host = bean.host
+                            val sniFallbackHost = if (bean.isTLS()) sanitizeHttpHeaderValue(stripPortFromHostAuthority(bean.sni)) else null
+                            xhttp_host = sanitizeHttpHeaderValue(bean.host) ?: sniFallbackHost
+                            val customHeaders = parseV2RayCustomHeaders(bean.headers)
+                            if (customHeaders.isNotEmpty()) {
+                                xhttp_headers = LinkedHashMap(customHeaders)
+                            }
                             if (!bean.xhttpMode.isNullOrBlank()) {
                                 xhttp_mode = bean.xhttpMode
                             }

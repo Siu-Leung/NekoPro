@@ -97,6 +97,10 @@ func resolveNetwork(network string) (string, error) {
 }
 
 func applyXHTTPExtra(opts *outbound.XHTTPOptions, rawExtra string) error {
+	return applyXHTTPExtraWithResolver(opts, rawExtra, nil)
+}
+
+func applyXHTTPExtraWithResolver(opts *outbound.XHTTPOptions, rawExtra string, outboundResolver C.DNSResolver) error {
 	rawExtra = strings.TrimSpace(rawExtra)
 	if rawExtra == "" {
 		return nil
@@ -123,21 +127,106 @@ func applyXHTTPExtra(opts *outbound.XHTTPOptions, rawExtra string) error {
 		}
 		return ""
 	}
+	getBool := func(m map[string]any, keys ...string) (bool, bool) {
+		for _, k := range keys {
+			if v, ok := m[k]; ok && v != nil {
+				switch val := v.(type) {
+				case bool:
+					return val, true
+				case string:
+					if b, err := strconv.ParseBool(strings.TrimSpace(val)); err == nil {
+						return b, true
+					}
+				}
+			}
+		}
+		return false, false
+	}
+	getInt := func(m map[string]any, keys ...string) (int, bool) {
+		for _, k := range keys {
+			if v, ok := m[k]; ok && v != nil {
+				switch val := v.(type) {
+				case float64:
+					return int(val), true
+				case string:
+					if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil {
+						return n, true
+					}
+				}
+			}
+		}
+		return 0, false
+	}
+	getMap := func(m map[string]any, keys ...string) (map[string]any, bool) {
+		for _, k := range keys {
+			if v, ok := m[k]; ok && v != nil {
+				if sub, isMap := v.(map[string]any); isMap {
+					return sub, true
+				}
+			}
+		}
+		return nil, false
+	}
+
 	if v := getStr(extra, "xPaddingBytes", "x-padding-bytes"); v != "" {
 		opts.XPaddingBytes = v
 	}
-	if v, ok := extra["noGRPCHeader"].(bool); ok {
-		opts.NoGRPCHeader = v
-	} else if v, ok := extra["noGrpcHeader"].(bool); ok {
-		opts.NoGRPCHeader = v
-	} else if v, ok := extra["no-grpc-header"].(bool); ok {
-		opts.NoGRPCHeader = v
+	if b, ok := getBool(extra, "xPaddingObfsMode", "x-padding-obfs-mode"); ok {
+		opts.XPaddingObfsMode = b
+	}
+	if v := getStr(extra, "xPaddingKey", "x-padding-key"); v != "" {
+		opts.XPaddingKey = v
+	}
+	if v := getStr(extra, "xPaddingHeader", "x-padding-header"); v != "" {
+		opts.XPaddingHeader = v
+	}
+	if v := getStr(extra, "xPaddingPlacement", "x-padding-placement"); v != "" {
+		opts.XPaddingPlacement = v
+	}
+	if v := getStr(extra, "xPaddingMethod", "x-padding-method"); v != "" {
+		opts.XPaddingMethod = v
+	}
+	if v := getStr(extra, "uplinkHTTPMethod", "uplinkHttpMethod", "uplink-http-method"); v != "" {
+		opts.UplinkHTTPMethod = v
+	}
+	if v := getStr(extra, "sessionPlacement", "session-placement"); v != "" {
+		opts.SessionPlacement = v
+	}
+	if v := getStr(extra, "sessionKey", "session-key"); v != "" {
+		opts.SessionKey = v
+	}
+	if v := getStr(extra, "sessionTable", "session-table"); v != "" {
+		opts.SessionTable = v
+	}
+	if v := getStr(extra, "sessionLength", "session-length"); v != "" {
+		opts.SessionLength = v
+	}
+	if v := getStr(extra, "seqPlacement", "seq-placement"); v != "" {
+		opts.SeqPlacement = v
+	}
+	if v := getStr(extra, "seqKey", "seq-key"); v != "" {
+		opts.SeqKey = v
+	}
+	if v := getStr(extra, "uplinkDataPlacement", "uplink-data-placement"); v != "" {
+		opts.UplinkDataPlacement = v
+	}
+	if v := getStr(extra, "uplinkDataKey", "uplink-data-key"); v != "" {
+		opts.UplinkDataKey = v
+	}
+	if v := getStr(extra, "uplinkChunkSize", "uplink-chunk-size"); v != "" {
+		opts.UplinkChunkSize = v
+	}
+	if b, ok := getBool(extra, "noGRPCHeader", "noGrpcHeader", "no-grpc-header"); ok {
+		opts.NoGRPCHeader = b
 	}
 	if v := getStr(extra, "scMaxEachPostBytes", "sc-max-each-post-bytes"); v != "" {
 		opts.ScMaxEachPostBytes = v
 	}
 	if v := getStr(extra, "scMinPostsIntervalMs", "sc-min-posts-interval-ms"); v != "" {
 		opts.ScMinPostsIntervalMs = v
+	}
+	if n, ok := getInt(extra, "maxReceiveBufferPerStream", "max-receive-buffer-per-stream"); ok && n > 0 {
+		opts.MaxReceiveBufferPerStream = n
 	}
 	if hdrs, ok := extra["headers"].(map[string]any); ok && len(hdrs) > 0 {
 		if opts.Headers == nil {
@@ -155,17 +244,116 @@ func applyXHTTPExtra(opts *outbound.XHTTPOptions, rawExtra string) error {
 			HMaxRequestTimes: getStr(m, "hMaxRequestTimes", "h-max-request-times"),
 			HMaxReusableSecs: getStr(m, "hMaxReusableSecs", "h-max-reusable-secs"),
 		}
-		if kp, ok := m["hKeepAlivePeriod"].(float64); ok {
-			rs.HKeepAlivePeriod = int(kp)
-		} else if kp, ok := m["h-keep-alive-period"].(float64); ok {
-			rs.HKeepAlivePeriod = int(kp)
+		if kp, ok := getInt(m, "hKeepAlivePeriod", "h-keep-alive-period"); ok {
+			rs.HKeepAlivePeriod = kp
 		}
 		return rs
 	}
-	if xmux, ok := extra["xmux"].(map[string]any); ok {
+	if xmux, ok := getMap(extra, "xmux", "reuseSettings", "reuse-settings"); ok {
 		opts.ReuseSettings = parseReuse(xmux)
-	} else if rs, ok := extra["reuse-settings"].(map[string]any); ok {
-		opts.ReuseSettings = parseReuse(rs)
+	}
+	if dlMap, ok := getMap(extra, "downloadSettings", "download-settings"); ok {
+		dl := &outbound.XHTTPDownloadSettings{}
+		if v := getStr(dlMap, "path"); v != "" {
+			dl.Path = &v
+		}
+		if v := getStr(dlMap, "host"); v != "" {
+			dl.Host = &v
+		}
+		if hdrs, hasHdrs := dlMap["headers"].(map[string]any); hasHdrs && len(hdrs) > 0 {
+			m := make(map[string]string, len(hdrs))
+			for k, v := range hdrs {
+				m[k] = fmt.Sprint(v)
+			}
+			dl.Headers = &m
+		}
+		if rsMap, hasRs := getMap(dlMap, "xmux", "reuseSettings", "reuse-settings"); hasRs {
+			dl.ReuseSettings = parseReuse(rsMap)
+		}
+		if n, hasBuf := getInt(dlMap, "maxReceiveBufferPerStream", "max-receive-buffer-per-stream"); hasBuf && n > 0 {
+			dl.MaxReceiveBufferPerStream = &n
+		}
+		if v := strings.Trim(strings.TrimSpace(getStr(dlMap, "server", "address")), "[]"); v != "" {
+			dl.Server = &v
+		}
+		if p, hasPort := getInt(dlMap, "port"); hasPort && p > 0 && p <= 65535 {
+			dl.Port = &p
+		}
+		if tlsVal, hasTLS := getBool(dlMap, "tls"); hasTLS {
+			dl.TLS = &tlsVal
+		} else if sec := strings.ToLower(strings.TrimSpace(getStr(dlMap, "security"))); sec == "tls" || sec == "reality" {
+			t := true
+			dl.TLS = &t
+		}
+		if rawAlpn, exists := dlMap["alpn"]; exists && rawAlpn != nil {
+			var alpnList []string
+			switch av := rawAlpn.(type) {
+			case []any:
+				for _, item := range av {
+					if s := strings.TrimSpace(fmt.Sprint(item)); s != "" {
+						alpnList = append(alpnList, s)
+					}
+				}
+			case string:
+				for _, item := range strings.Split(av, ",") {
+					if s := strings.TrimSpace(item); s != "" {
+						alpnList = append(alpnList, s)
+					}
+				}
+			}
+			if len(alpnList) > 0 {
+				dl.ALPN = &alpnList
+			}
+		}
+		if sni := strings.TrimSpace(getStr(dlMap, "servername", "serverName", "sni")); sni != "" {
+			dl.ServerName = &sni
+		}
+		if scv, hasScv := getBool(dlMap, "skipCertVerify", "skip-cert-verify", "allowInsecure"); hasScv {
+			dl.SkipCertVerify = &scv
+		}
+		dlCertFP, dlBrowserFP, fpErr := parseFingerprintStrict(
+			getStr(dlMap, "fingerprint"),
+			getStr(dlMap, "clientFingerprint", "client-fingerprint"),
+		)
+		if fpErr != nil {
+			return fpErr
+		}
+		if dlCertFP != "" {
+			dl.Fingerprint = &dlCertFP
+		}
+		if dlBrowserFP != "" && !strings.EqualFold(dlBrowserFP, "none") {
+			dl.ClientFingerprint = &dlBrowserFP
+		}
+		if realityMap, hasReality := getMap(dlMap, "realityOpts", "reality-opts", "realitySettings"); hasReality {
+			pubKey := strings.TrimSpace(getStr(realityMap, "publicKey", "public-key"))
+			shortID := strings.TrimSpace(getStr(realityMap, "shortId", "short-id"))
+			if pubKey != "" {
+				dl.RealityOpts = &outbound.RealityOptions{
+					PublicKey: pubKey,
+					ShortID:   shortID,
+				}
+				t := true
+				dl.TLS = &t
+				if dl.ClientFingerprint == nil {
+					defFP := "chrome"
+					dl.ClientFingerprint = &defFP
+				}
+			}
+		}
+		if echMap, hasECH := getMap(dlMap, "echOpts", "ech-opts"); hasECH {
+			enabled, hasEn := getBool(echMap, "enable", "enabled")
+			if !hasEn {
+				enabled = true
+			}
+			if enabled {
+				dl.ECHOpts = &outbound.ECHOptions{
+					Enable:   true,
+					Config:   strings.TrimSpace(getStr(echMap, "config")),
+					Resolver: outboundResolver,
+				}
+			}
+		}
+		opts.DownloadSettings = dl
 	}
 	return nil
 }
@@ -273,7 +461,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 				CMaxReuseTimes: "0",
 			}
 		}
-		if err := applyXHTTPExtra(&vlessOption.XHTTPOpts, options.XHTTPExtra); err != nil {
+		if err := applyXHTTPExtraWithResolver(&vlessOption.XHTTPOpts, options.XHTTPExtra, outboundResolver); err != nil {
 			return nil, err
 		}
 	}

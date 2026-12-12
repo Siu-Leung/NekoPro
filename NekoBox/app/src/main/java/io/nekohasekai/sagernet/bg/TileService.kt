@@ -11,6 +11,7 @@ import io.nekohasekai.sagernet.database.SagerDatabase
 import io.nekohasekai.sagernet.ktx.Logs
 import io.nekohasekai.sagernet.ktx.runOnIoDispatcher
 import io.nekohasekai.sagernet.ktx.runOnMainDispatcher
+import kotlinx.coroutines.Job
 import android.service.quicksettings.TileService as BaseTileService
 
 @RequiresApi(24)
@@ -21,10 +22,19 @@ class TileService : BaseTileService(), SagerConnection.Callback {
         Icon.createWithResource(this, R.drawable.ic_service_active)
     }
     private var tapPending = false
+    @Volatile
+    private var currentServiceState: BaseService.State = BaseService.State.Idle
+    private var selectorUpdateJob: Job? = null
 
     private val connection = SagerConnection(SagerConnection.CONNECTION_ID_TILE)
-    override fun stateChanged(state: BaseService.State, profileName: String?, msg: String?) =
+    override fun stateChanged(state: BaseService.State, profileName: String?, msg: String?) {
+        currentServiceState = state
+        if (state != BaseService.State.Connected) {
+            selectorUpdateJob?.cancel()
+            selectorUpdateJob = null
+        }
         updateTile(state, profileName)
+    }
 
     override fun onServiceConnected(service: ISagerNetService) {
         val stateOrdinal = try {
@@ -40,6 +50,7 @@ class TileService : BaseTileService(), SagerConnection.Callback {
             null
         }
         val state = BaseService.State.values().getOrNull(stateOrdinal) ?: BaseService.State.Idle
+        currentServiceState = state
         updateTile(state, profileTitle)
         if (tapPending) {
             tapPending = false
@@ -48,16 +59,20 @@ class TileService : BaseTileService(), SagerConnection.Callback {
     }
 
     override fun cbSelectorUpdate(id: Long) {
-        runOnIoDispatcher {
+        selectorUpdateJob?.cancel()
+        val job = runOnIoDispatcher {
             val profile = SagerDatabase.proxyDao.getById(id) ?: return@runOnIoDispatcher
             val title = io.nekohasekai.sagernet.ipinfo.AddressRedactor.beanTitle(
                 profile.requireBean(),
                 io.nekohasekai.sagernet.database.DataStore.hideNodeAddress,
             )
             runOnMainDispatcher {
-                updateTile(BaseService.State.Connected, title)
+                if (connection.service != null && currentServiceState == BaseService.State.Connected) {
+                    updateTile(BaseService.State.Connected, title)
+                }
             }
         }
+        selectorUpdateJob = job
     }
 
     override fun onStartListening() {
@@ -67,6 +82,9 @@ class TileService : BaseTileService(), SagerConnection.Callback {
 
     override fun onStopListening() {
         tapPending = false
+        selectorUpdateJob?.cancel()
+        selectorUpdateJob = null
+        currentServiceState = BaseService.State.Idle
         connection.disconnect(this)
         super.onStopListening()
     }

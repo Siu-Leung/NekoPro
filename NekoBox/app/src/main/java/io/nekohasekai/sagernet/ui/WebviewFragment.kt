@@ -1082,7 +1082,12 @@ class WebviewFragment : ToolbarFragment(R.layout.layout_webview), Toolbar.OnMenu
                     } else {
                         consoleMessage.message()
                     }
-                    Logs.d("WebView Console [${consoleMessage.messageLevel()}]: $sanitizedMsg ($sanitizedSource:${consoleMessage.lineNumber()})")
+                    val level = consoleMessage.messageLevel()
+                    if (level == ConsoleMessage.MessageLevel.ERROR || level == ConsoleMessage.MessageLevel.WARNING) {
+                        Logs.w("WebView Console [$level]: $sanitizedMsg ($sanitizedSource:${consoleMessage.lineNumber()})")
+                    } else if (io.nekohasekai.sagernet.BuildConfig.DEBUG) {
+                        Logs.d("WebView Console [$level]: $sanitizedMsg ($sanitizedSource:${consoleMessage.lineNumber()})")
+                    }
                 }
                 return super.onConsoleMessage(consoleMessage)
             }

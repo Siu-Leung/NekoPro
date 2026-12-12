@@ -272,6 +272,7 @@ type HTTPRequest interface {
 }
 
 type HTTPResponse interface {
+	GetFinalURL() *StringBox
 	GetHeader(string) *StringBox
 	GetContent() ([]byte, error)
 	GetContentWithLimit(maxBytes int64) ([]byte, error)
@@ -1138,6 +1139,13 @@ func (h *httpResponse) errorString() string {
 		content = content[:100] + " ..."
 	}
 	return fmt.Sprint("HTTP ", h.Status, ": ", content)
+}
+
+func (h *httpResponse) GetFinalURL() *StringBox {
+	if h != nil && h.Response != nil && h.Response.Request != nil && h.Response.Request.URL != nil {
+		return wrapString(h.Response.Request.URL.String())
+	}
+	return wrapString("")
 }
 
 func (h *httpResponse) GetHeader(key string) *StringBox {

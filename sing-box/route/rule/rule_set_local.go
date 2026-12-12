@@ -2,6 +2,7 @@ package rule
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -59,6 +60,13 @@ func NewLocalRuleSet(ctx context.Context, logger logger.Logger, tag string, opti
 			}
 			rules, err := provider(strings.TrimPrefix(options.LocalOptions.Path, "geoip:"))
 			if err != nil {
+				if errors.Is(err, nekoutils.ErrGeoCodeNotFound) {
+					if logger != nil {
+						logger.Warn("ignore missing ", options.LocalOptions.Path, " in rule-set[", tag, "]: ", err)
+					}
+					ruleSet.content.Store(&ruleSetContent{})
+					return ruleSet, nil
+				}
 				return nil, err
 			}
 			err = ruleSet.reloadRules(rules)
@@ -74,6 +82,13 @@ func NewLocalRuleSet(ctx context.Context, logger logger.Logger, tag string, opti
 			}
 			rules, err := provider(strings.TrimPrefix(options.LocalOptions.Path, "geosite:"))
 			if err != nil {
+				if errors.Is(err, nekoutils.ErrGeoCodeNotFound) {
+					if logger != nil {
+						logger.Warn("ignore missing ", options.LocalOptions.Path, " in rule-set[", tag, "]: ", err)
+					}
+					ruleSet.content.Store(&ruleSetContent{})
+					return ruleSet, nil
+				}
 				return nil, err
 			}
 			err = ruleSet.reloadRules(rules)

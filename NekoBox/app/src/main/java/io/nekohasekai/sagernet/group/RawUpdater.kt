@@ -13,9 +13,18 @@ import io.nekohasekai.sagernet.fmt.socks.SOCKSBean
 import io.nekohasekai.sagernet.fmt.trojan.TrojanBean
 import io.nekohasekai.sagernet.fmt.trojan_go.parseTrojanGo
 import io.nekohasekai.sagernet.fmt.tuic.TuicBean
+import com.google.gson.JsonArray
+import com.google.gson.JsonElement
+import com.google.gson.JsonNull
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
+import com.google.gson.JsonPrimitive
+import io.nekohasekai.sagernet.fmt.parseCertSha256PinList
 import io.nekohasekai.sagernet.fmt.v2ray.StandardV2RayBean
 import io.nekohasekai.sagernet.fmt.v2ray.VMessBean
+import io.nekohasekai.sagernet.fmt.v2ray.extractTlsSniHostFromAuthority
 import io.nekohasekai.sagernet.fmt.v2ray.isCertSha256Fingerprint
+import io.nekohasekai.sagernet.fmt.v2ray.stripPortFromHostAuthority
 import io.nekohasekai.sagernet.fmt.v2ray.isTLS
 import io.nekohasekai.sagernet.fmt.v2ray.normalizeUtlsFingerprint
 import io.nekohasekai.sagernet.fmt.v2ray.normalizeVlessEncryption
@@ -991,8 +1000,32 @@ object RawUpdater : GroupUpdater() {
                     else -> v?.toString()?.let { it.equals("true", ignoreCase = true) || it == "1" } == true
                 }
                 fun Map<*, *>.hasCertSha256Pin(key: String = "fingerprint"): Boolean = when (val v = this[key]) {
-                    is List<*> -> v.any { isCertSha256Fingerprint(it?.toString()) }
-                    else -> isCertSha256Fingerprint(v?.toString())
+                    is List<*> -> v.any { !it?.toString().isNullOrBlank() }
+                    else -> !v?.toString().isNullOrBlank()
+                }
+                fun Map<*, *>.extractCertSha256Pins(key: String = "fingerprint"): String = when (val v = this[key]) {
+                    is List<*> -> parseCertSha256PinList(v.mapNotNull { it?.toString() }.joinToString("\n")).joinToString("\n")
+                    else -> parseCertSha256PinList(v?.toString()).joinToString("\n")
+                }
+                fun yamlAnyToGsonElement(value: Any?): JsonElement = when (value) {
+                    null -> JsonNull.INSTANCE
+                    is Boolean -> JsonPrimitive(value)
+                    is Number -> JsonPrimitive(value)
+                    is String -> JsonPrimitive(value)
+                    is Map<*, *> -> JsonObject().apply {
+                        for ((mk, mv) in value) {
+                            val kStr = mk?.toString()?.trim().orEmpty()
+                            if (kStr.isNotEmpty() && mv != null) {
+                                add(kStr, yamlAnyToGsonElement(mv))
+                            }
+                        }
+                    }
+                    is Iterable<*> -> JsonArray().apply {
+                        for (item in value) {
+                            if (item != null) add(yamlAnyToGsonElement(item))
+                        }
+                    }
+                    else -> JsonPrimitive(value.toString())
                 }
 
                 val explicitClientFpBeans = java.util.Collections.newSetFromMap(
@@ -1027,16 +1060,20 @@ object RawUpdater : GroupUpdater() {
                                 val server = proxy.optStr("server")?.trim()?.removeSurrounding("[", "]")
                                     ?.takeIf { it.isNotEmpty() } ?: return@runCatching
                                 val port = proxy.optInt("port")?.takeIf { it in 1..65535 } ?: return@runCatching
-                                val hasDroppedCertPin = proxy.hasCertSha256Pin()
+                                val hasCertPinField = proxy.hasCertSha256Pin()
+                                val extractedPins = proxy.extractCertSha256Pins()
                                 proxies.add(HttpBean().apply {
                                     serverAddress = server
                                     serverPort = port
                                     username = proxy.optStr("username")
                                     password = proxy.optStr("password")
                                     setTLS(proxy.optBool("tls"))
-                                    sni = proxy.optStr("sni") ?: proxy.optStr("servername")
+                                    sni = stripPortFromHostAuthority(proxy.optStr("sni") ?: proxy.optStr("servername"))
                                     name = proxy.optStr("name")
-                                    allowInsecure = !hasDroppedCertPin && proxy.optBool("skip-cert-verify")
+                                    if (extractedPins.isNotEmpty()) {
+                                        pinnedPeerCertificateSha256 = extractedPins
+                                    }
+                                    allowInsecure = !hasCertPinField && proxy.optBool("skip-cert-verify")
                                 })
                             }
 
@@ -1174,7 +1211,7 @@ object RawUpdater : GroupUpdater() {
                                                 if (proxy.optBool("tls")) "tls" else ""
                                         }
 
-                                        "servername", "sni" -> bean.sni = rawVal?.toString()
+                                        "servername", "sni" -> bean.sni = stripPortFromHostAuthority(rawVal?.toString())
 
                                         "alpn" -> bean.alpn = when (rawVal) {
                                             is List<*> -> rawVal.mapNotNull { it?.toString() }.joinToString("\n")
@@ -1274,20 +1311,77 @@ object RawUpdater : GroupUpdater() {
                                         val xhttpOpts = (proxy["xhttp-opts"] ?: proxy["splithttp-opts"]) as? Map<*, *>
                                         xhttpOpts?.also { opts ->
                                             bean.type = "xhttp"
+                                            val extraHeaders = LinkedHashMap<String, String>()
+                                            var baseExtraObj: JsonObject? = null
+                                            val topLevelExtra = JsonObject()
                                             for ((xk, xv) in opts) {
-                                                when (xk?.toString()?.lowercase()) {
-                                                    "path" -> bean.path = xv?.toString()
-                                                    "host" -> bean.host = xv?.toString()
-                                                    "mode" -> bean.xhttpMode = xv?.toString()
+                                                if (xv == null) continue
+                                                val normKey = xk?.toString()?.trim().orEmpty()
+                                                when (normKey.lowercase()) {
+                                                    "path" -> bean.path = xv.toString()
+                                                    "host" -> bean.host = xv.toString().trim().replace("\r", "").replace("\n", "")
+                                                    "mode" -> bean.xhttpMode = xv.toString()
                                                     "extra" -> {
-                                                        bean.xhttpExtra = if (xv is Map<*, *>) org.json.JSONObject(xv).toString() else xv?.toString()
-                                                    }
-                                                    "headers" -> (xv as? Map<*, *>)?.forEach { (k, v) ->
-                                                        if (k?.toString().equals("host", ignoreCase = true) && bean.host.isNullOrBlank()) {
-                                                            bean.host = v?.toString()
+                                                        baseExtraObj = when (xv) {
+                                                            is Map<*, *> -> yamlAnyToGsonElement(xv).takeIf { it.isJsonObject }?.asJsonObject
+                                                            else -> runCatching {
+                                                                JsonParser.parseString(xv.toString()).takeIf { it.isJsonObject }?.asJsonObject
+                                                            }.getOrNull()
+                                                        }
+                                                        if (baseExtraObj == null) {
+                                                            bean.xhttpExtra = xv.toString()
                                                         }
                                                     }
+                                                    "headers" -> (xv as? Map<*, *>)?.forEach { (rawK, rawV) ->
+                                                        val hk = rawK?.toString()?.trim()?.replace("\r", "")?.replace("\n", "").orEmpty()
+                                                        if (hk.isEmpty()) return@forEach
+                                                        val hv = when (rawV) {
+                                                            is List<*> -> rawV.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }.firstOrNull()
+                                                            else -> rawV?.toString()?.trim()
+                                                        }?.replace("\r", "")?.replace("\n", "").orEmpty()
+                                                        if (hv.isEmpty()) return@forEach
+                                                        if (hk.equals("host", ignoreCase = true)) {
+                                                            if (bean.host.isNullOrBlank()) bean.host = hv
+                                                        } else {
+                                                            extraHeaders[hk] = hv
+                                                        }
+                                                    }
+                                                    "no-grpc-header", "nogrpcheader",
+                                                    "x-padding-bytes", "xpaddingbytes",
+                                                    "x-padding-obfs-mode", "xpaddingobfsmode",
+                                                    "x-padding-key", "xpaddingkey",
+                                                    "x-padding-header", "xpaddingheader",
+                                                    "x-padding-placement", "xpaddingplacement",
+                                                    "x-padding-method", "xpaddingmethod",
+                                                    "uplink-http-method", "uplinkhttpmethod",
+                                                    "session-placement", "sessionplacement",
+                                                    "session-key", "sessionkey",
+                                                    "session-table", "sessiontable",
+                                                    "session-length", "sessionlength",
+                                                    "seq-placement", "seqplacement",
+                                                    "seq-key", "seqkey",
+                                                    "uplink-data-placement", "uplinkdataplacement",
+                                                    "uplink-data-key", "uplinkdatakey",
+                                                    "uplink-chunk-size", "uplinkchunksize",
+                                                    "sc-max-each-post-bytes", "scmaxeachpostbytes",
+                                                    "sc-min-posts-interval-ms", "scminpostsintervalms",
+                                                    "max-receive-buffer-per-stream", "maxreceivebufferperstream",
+                                                    "reuse-settings", "reusesettings", "xmux",
+                                                    "download-settings", "downloadsettings" -> {
+                                                        topLevelExtra.add(normKey, yamlAnyToGsonElement(xv))
+                                                    }
                                                 }
+                                            }
+                                            if (extraHeaders.isNotEmpty()) {
+                                                bean.headers = extraHeaders.entries.joinToString("\n") { (k, v) -> "$k: $v" }
+                                            }
+                                            if (baseExtraObj != null || topLevelExtra.size() > 0) {
+                                                val merged = JsonObject()
+                                                baseExtraObj?.entrySet()?.forEach { (k, v) -> merged.add(k, v) }
+                                                topLevelExtra.entrySet().forEach { (k, v) ->
+                                                    if (!merged.has(k)) merged.add(k, v)
+                                                }
+                                                bean.xhttpExtra = merged.toString()
                                             }
                                         }
                                     }
@@ -1404,6 +1498,10 @@ object RawUpdater : GroupUpdater() {
 
                                 if (proxy.hasCertSha256Pin()) {
                                     bean.allowInsecure = false
+                                    val pins = proxy.extractCertSha256Pins()
+                                    if (pins.isNotEmpty()) {
+                                        bean.pinnedPeerCertificateSha256 = pins
+                                    }
                                 }
                                 if (explicitClientFpSpecified) {
                                     explicitClientFpBeans.add(bean)
@@ -1443,13 +1541,36 @@ object RawUpdater : GroupUpdater() {
 
                             "mieru" -> {
                                 val bean = io.nekohasekai.sagernet.fmt.mieru.MieruBean()
+                                fun applyMieruPortToken(rawToken: String) {
+                                    val first = rawToken.split(',').map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: return
+                                    if ('-' in first || ':' in first) {
+                                        if (bean.portRange.isNullOrBlank()) {
+                                            bean.portRange = io.nekohasekai.sagernet.fmt.mieru.normalizeMieruPortRange(first)
+                                        }
+                                    } else {
+                                        val p = first.toIntOrNull()
+                                        if (p != null && p in 1..65535 && (bean.serverPort ?: 0) !in 1..65535) {
+                                            bean.serverPort = p
+                                        }
+                                    }
+                                }
                                 for ((rawKey, rawVal) in proxy) {
                                     if (rawVal == null) continue
                                     when (rawKey?.toString()?.replace("_", "-")) {
                                         "name" -> bean.name = rawVal.toString()
                                         "server" -> bean.serverAddress = rawVal.toString().trim().removeSurrounding("[", "]")
-                                        "port" -> bean.serverPort = rawVal.toString().toIntOrNull() ?: 0
-                                        "port-range" -> bean.portRange = rawVal.toString().trim().replace(':', '-')
+                                        "port" -> applyMieruPortToken(rawVal.toString())
+                                        "ports" -> when (rawVal) {
+                                            is List<*> -> rawVal.mapNotNull { it?.toString()?.trim()?.takeIf(String::isNotEmpty) }
+                                                .firstOrNull()?.let(::applyMieruPortToken)
+                                            else -> applyMieruPortToken(rawVal.toString())
+                                        }
+                                        "port-range" -> {
+                                            val rawRange = rawVal.toString().trim()
+                                            if (rawRange.isNotEmpty()) {
+                                                bean.portRange = io.nekohasekai.sagernet.fmt.mieru.normalizeMieruPortRange(rawRange)
+                                            }
+                                        }
                                         "transport" -> bean.protocol = rawVal.toString().trim().uppercase()
                                         "username" -> bean.username = rawVal.toString()
                                         "password" -> bean.password = rawVal.toString()
@@ -1463,6 +1584,12 @@ object RawUpdater : GroupUpdater() {
                                 }
                                 if (bean.serverAddress.isNullOrBlank()) return@runCatching
                                 if (bean.username.isNullOrBlank() || bean.password.isNullOrBlank()) return@runCatching
+                                if (!bean.portRange.isNullOrBlank()) {
+                                    bean.portRange = io.nekohasekai.sagernet.fmt.mieru.normalizeMieruPortRange(bean.portRange)
+                                    if ((bean.serverPort ?: 0) !in 1..65535) {
+                                        bean.serverPort = bean.portRange!!.substringBefore('-').toInt()
+                                    }
+                                }
                                 if ((bean.serverPort ?: 0) !in 1..65535 && bean.portRange.isNullOrBlank()) return@runCatching
                                 proxies.add(bean)
                             }
@@ -1665,6 +1792,8 @@ object RawUpdater : GroupUpdater() {
                                 }
                                 if (proxy.hasCertSha256Pin()) {
                                     bean.allowInsecure = false
+                                    val pins = proxy.extractCertSha256Pins()
+                                    if (pins.isNotEmpty()) bean.pinnedPeerCertificateSha256 = pins
                                 }
                                 if (hopPorts.isNotBlank()) {
                                     bean.serverPorts = hopPorts
@@ -1716,6 +1845,8 @@ object RawUpdater : GroupUpdater() {
                                 }
                                 if (proxy.hasCertSha256Pin()) {
                                     bean.allowInsecure = false
+                                    val pins = proxy.extractCertSha256Pins()
+                                    if (pins.isNotEmpty()) bean.pinnedPeerCertificateSha256 = pins
                                 }
                                 if (hopPorts.isNotBlank()) {
                                     bean.serverPorts = hopPorts
@@ -1792,6 +1923,8 @@ object RawUpdater : GroupUpdater() {
                                 }
                                 if (proxy.hasCertSha256Pin()) {
                                     bean.allowInsecure = false
+                                    val pins = proxy.extractCertSha256Pins()
+                                    if (pins.isNotEmpty()) bean.pinnedPeerCertificateSha256 = pins
                                 }
                                 if (bean.serverAddress.isNullOrBlank()) return@runCatching
                                 proxies.add(bean)
@@ -1872,11 +2005,11 @@ object RawUpdater : GroupUpdater() {
                 proxies.forEach {
                     it.initializeDefaultValues()
                     if (it is StandardV2RayBean) {
-                        // 1. SNI: only take the first host if multi-host list was imported.
+                        // 1. SNI: only take the first DNS hostname (without :port) if host was imported.
                         if (it.isTLS() && it.sni.isNullOrBlank() && !it.host.isNullOrBlank()) {
-                            val firstHost = it.host!!.substringBefore(',').substringBefore('\n').trim()
-                            if (firstHost.isNotEmpty() && !firstHost.isIpAddress()) {
-                                it.sni = firstHost
+                            val cleanHost = extractTlsSniHostFromAuthority(it.host)
+                            if (cleanHost.isNotEmpty()) {
+                                it.sni = cleanHost
                             }
                         }
                         // 2. globalClientFingerprint
