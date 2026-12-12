@@ -1,9 +1,17 @@
 #!/usr/bin/env python3
 """Verify all 64-bit native .so libraries in built APKs are 16 KB ELF page-aligned."""
 
+import os
 import struct
 import sys
 import zipfile
+
+SIXTY_FOUR_BIT_APK_SUFFIXES = (
+    "-arm64-v8a.apk",
+    "-arm64-v8a-unsigned.apk",
+    "-x86_64.apk",
+    "-x86_64-unsigned.apk",
+)
 
 
 def main() -> None:
@@ -12,7 +20,8 @@ def main() -> None:
 
     checked_64bit_apks = 0
     for apk_path in sys.argv[1:]:
-        if "-arm64-v8a.apk" not in apk_path and "-x86_64.apk" not in apk_path:
+        basename = os.path.basename(apk_path)
+        if not basename.endswith(SIXTY_FOUR_BIT_APK_SUFFIXES):
             continue
         checked_64bit_apks += 1
         with zipfile.ZipFile(apk_path, "r") as zf:
