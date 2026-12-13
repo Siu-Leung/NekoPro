@@ -16,6 +16,7 @@ import io.nekohasekai.sagernet.fmt.hysteria.HysteriaBean
 import io.nekohasekai.sagernet.ktx.*
 import io.nekohasekai.sagernet.ui.VpnRequestActivity
 import io.nekohasekai.sagernet.utils.Subnet
+import java.util.concurrent.atomic.AtomicLong
 import android.net.VpnService as BaseVpnService
 
 class VpnService : BaseVpnService(),
@@ -35,13 +36,14 @@ class VpnService : BaseVpnService(),
     var conn: ParcelFileDescriptor? = null
 
     private var metered = false
+    private val protectServerOwner = AtomicLong()
 
     override var upstreamInterfaceName: String? = null
     override var lastConnectedInterfaceName: String? = null
 
     override suspend fun startProcesses() {
         DataStore.vpnService = this
-        libcore.Libcore.startProtectServer()
+        protectServerOwner.set(libcore.Libcore.startProtectServer())
         super.startProcesses() // launch proxy instance
     }
 
@@ -62,7 +64,7 @@ class VpnService : BaseVpnService(),
     }
 
     override fun onDestroyPlatformAsyncCleanup() {
-        runCatching { libcore.Libcore.stopProtectServer() }.onFailure { Logs.w(it) }
+        runCatching { releaseProtectServer() }.onFailure { Logs.w(it) }
     }
 
     @Suppress("EXPERIMENTAL_API_USAGE")
@@ -71,8 +73,12 @@ class VpnService : BaseVpnService(),
         try {
             super.killProcesses()
         } finally {
-            libcore.Libcore.stopProtectServer()
+            releaseProtectServer()
         }
+    }
+
+    private fun releaseProtectServer() {
+        libcore.Libcore.stopProtectServer(protectServerOwner.getAndSet(0))
     }
 
     override fun onBind(intent: Intent) = when (intent.action) {

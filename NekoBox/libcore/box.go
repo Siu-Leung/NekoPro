@@ -556,28 +556,41 @@ func createProxyHttpClientWithContext(instance *box.Box, instCtx context.Context
 }
 
 var (
-	protectMu           sync.Mutex
-	protectCloser       io.Closer
-	protectServerPinned bool
+	protectMu               sync.Mutex
+	protectCloser           io.Closer
+	protectServerGeneration int64
+	protectServerOwner      int64
 )
 
 // StartProtectServer starts the Unix-domain socket protect listener (if not
 // already active) and pins it across BoxInstance.Close() reloads so UI test
 // sockets never see a missing protect_path mid-switch while VPN stays up.
-func StartProtectServer() {
+func StartProtectServer() int64 {
 	protectMu.Lock()
 	defer protectMu.Unlock()
-	protectServerPinned = true
+	protectServerGeneration++
+	if protectServerGeneration == 0 {
+		protectServerGeneration++
+	}
+	protectServerOwner = protectServerGeneration
 	ensureProtectServerLocked()
+	return protectServerOwner
 }
 
-// StopProtectServer unpins and closes the Unix-domain socket protect listener
-// when the Android VpnService tears down.
-func StopProtectServer() {
+// StopProtectServer releases only the pin acquired by this Android service.
+func StopProtectServer(owner int64) {
+	// Match BoxInstance's lock order: main instance, then protect server.
+	mainInstanceAccess.RLock()
+	defer mainInstanceAccess.RUnlock()
 	protectMu.Lock()
 	defer protectMu.Unlock()
-	protectServerPinned = false
-	stopProtectServerLocked()
+	if owner == 0 || owner != protectServerOwner {
+		return
+	}
+	protectServerOwner = 0
+	if mainInstance == nil {
+		stopProtectServerLocked()
+	}
 }
 
 func ensureProtectServerLocked() {
@@ -611,7 +624,7 @@ func goServeProtect(start bool) {
 		ensureProtectServerLocked()
 		return
 	}
-	if !protectServerPinned {
+	if protectServerOwner == 0 {
 		stopProtectServerLocked()
 	}
 }

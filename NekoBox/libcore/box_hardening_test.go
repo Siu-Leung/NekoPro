@@ -99,12 +99,12 @@ func TestPinnedProtectServerSurvivesBoxClose(t *testing.T) {
 	if err := os.Chdir(tmpDir); err != nil {
 		t.Fatal(err)
 	}
+	owner := StartProtectServer()
 	t.Cleanup(func() {
-		StopProtectServer()
+		StopProtectServer(owner)
 		_ = os.Chdir(origDir)
 	})
 
-	StartProtectServer()
 	if _, err := os.Stat(filepath.Join(tmpDir, protectSocketPath)); err != nil {
 		t.Fatalf("expected protect_path socket to exist after StartProtectServer: %v", err)
 	}
@@ -114,18 +114,60 @@ func TestPinnedProtectServerSurvivesBoxClose(t *testing.T) {
 	_ = b.Close()
 
 	protectMu.Lock()
-	stillRunning := protectCloser != nil && protectServerPinned
+	stillRunning := protectCloser != nil && protectServerOwner == owner
 	protectMu.Unlock()
 	if !stillRunning {
 		t.Fatal("expected pinned protect server to stay alive across BoxInstance.Close()")
 	}
 
-	StopProtectServer()
+	StopProtectServer(owner)
 	protectMu.Lock()
-	stopped := protectCloser == nil && !protectServerPinned
+	stopped := protectCloser == nil && protectServerOwner == 0
 	protectMu.Unlock()
 	if !stopped {
 		t.Fatal("expected StopProtectServer to unpin and close protect server")
+	}
+}
+
+type countedProtectClose struct {
+	calls int
+}
+
+func (c *countedProtectClose) Close() error {
+	c.calls++
+	return nil
+}
+
+func TestProtectServerOwnershipAcrossServiceReplacement(t *testing.T) {
+	listener := new(countedProtectClose)
+	protectMu.Lock()
+	if protectCloser != nil || protectServerOwner != 0 {
+		protectMu.Unlock()
+		t.Fatal("unexpected active protect server")
+	}
+	protectCloser = listener
+	protectMu.Unlock()
+
+	oldOwner := StartProtectServer()
+	newOwner := StartProtectServer()
+	t.Cleanup(func() { StopProtectServer(newOwner) })
+	if oldOwner == 0 || newOwner == 0 || oldOwner == newOwner {
+		t.Fatal("expected distinct service ownership tokens")
+	}
+	StopProtectServer(oldOwner)
+	if listener.calls != 0 {
+		t.Fatal("old service closed its replacement’s listener")
+	}
+	active := &BoxInstance{}
+	active.SetAsMain()
+	t.Cleanup(func() { _ = active.Close() })
+	StopProtectServer(newOwner)
+	if listener.calls != 0 {
+		t.Fatal("stopping the VPN pin closed the active box listener")
+	}
+	_ = active.Close()
+	if listener.calls != 1 {
+		t.Fatalf("listener closed %d times after all owners stopped", listener.calls)
 	}
 }
 
