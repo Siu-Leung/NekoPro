@@ -37,6 +37,9 @@ type Outbound struct {
 	outboundAdapter.Adapter
 	ctx       context.Context
 	proxy     C.ProxyAdapter
+	options   outbound.MieruOption
+	used      bool
+	retiring  sync.WaitGroup
 	logger    log.ContextLogger
 	hookMu    sync.Mutex
 	closed    bool
@@ -191,6 +194,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		Adapter: outboundAdapter.NewAdapterWithDialerOptions(boxConstant.TypeMieru, tag, networks, options.DialerOptions),
 		ctx:     ctx,
 		proxy:   proxy,
+		options: mieruOpt,
 		logger:  logger,
 	}, nil
 }
@@ -208,27 +212,65 @@ func buildMetadata(network C.NetWork, destination M.Socksaddr) *C.Metadata {
 	return meta
 }
 
-func (h *Outbound) isClosed() bool {
+var _ adapter.InterfaceUpdateListener = (*Outbound)(nil)
+
+// The Mieru client owns multiplexed transports outside sing-box's connection
+// manager. Retire them on network reset and rebuild only on the next dial.
+func (h *Outbound) InterfaceUpdated(context.Context) {
 	h.hookMu.Lock()
 	defer h.hookMu.Unlock()
-	return h.closed
+	if h.closed || !h.used {
+		return
+	}
+	old := h.proxy
+	h.proxy = nil
+	h.used = false
+	h.retiring.Add(1)
+	go func() {
+		defer h.retiring.Done()
+		_ = old.Close()
+	}()
+}
+
+func (h *Outbound) acquireProxy() (C.ProxyAdapter, error) {
+	h.hookMu.Lock()
+	defer h.hookMu.Unlock()
+	if h.closed {
+		return nil, net.ErrClosed
+	}
+	if h.proxy == nil {
+		proxy, err := outbound.NewMieru(h.options)
+		if err != nil {
+			return nil, err
+		}
+		h.proxy = proxy
+	}
+	h.used = true
+	return h.proxy, nil
+}
+
+func (h *Outbound) stale(proxy C.ProxyAdapter) bool {
+	h.hookMu.Lock()
+	defer h.hookMu.Unlock()
+	return h.closed || h.proxy != proxy
 }
 
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	if h.isClosed() {
-		return nil, net.ErrClosed
-	}
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.Outbound = h.Tag()
 	metadata.Destination = destination
 	switch N.NetworkName(network) {
 	case N.NetworkTCP:
-		h.logger.InfoContext(ctx, "mieru outbound connection to ", destination)
-		conn, err := h.proxy.DialContext(ctx, buildMetadata(C.TCP, destination))
+		proxy, err := h.acquireProxy()
 		if err != nil {
 			return nil, err
 		}
-		if h.isClosed() {
+		h.logger.InfoContext(ctx, "mieru outbound connection to ", destination)
+		conn, err := proxy.DialContext(ctx, buildMetadata(C.TCP, destination))
+		if err != nil {
+			return nil, err
+		}
+		if h.stale(proxy) {
 			_ = conn.Close()
 			return nil, net.ErrClosed
 		}
@@ -245,19 +287,20 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 }
 
 func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	if h.isClosed() {
-		return nil, net.ErrClosed
+	proxy, err := h.acquireProxy()
+	if err != nil {
+		return nil, err
 	}
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.Outbound = h.Tag()
 	metadata.Destination = destination
 	h.logger.InfoContext(ctx, "mieru outbound packet connection to ", destination)
 	meta := buildMetadata(C.UDP, destination)
-	pc, err := h.proxy.ListenPacketContext(ctx, meta)
+	pc, err := proxy.ListenPacketContext(ctx, meta)
 	if err != nil {
 		return nil, err
 	}
-	if h.isClosed() {
+	if h.stale(proxy) {
 		_ = pc.Close()
 		return nil, net.ErrClosed
 	}
@@ -289,18 +332,17 @@ func (h *Outbound) Close() error {
 		release := h.release
 		h.release = nil
 		h.hookMu.Unlock()
-		if h.proxy == nil {
-			if release != nil {
-				release()
-			}
-			return
-		}
 		done := make(chan error, 1)
 		go func() {
 			if release != nil {
 				defer release()
 			}
-			done <- h.proxy.Close()
+			var err error
+			if h.proxy != nil {
+				err = h.proxy.Close()
+			}
+			h.retiring.Wait()
+			done <- err
 		}()
 		timer := time.NewTimer(mieruCloseTimeout)
 		defer timer.Stop()

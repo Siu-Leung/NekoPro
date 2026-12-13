@@ -24,3 +24,4 @@ proj=../app/libs
 mkdir -p "$proj"
 cp -f libcore.aar "$proj"
 echo ">> install $(realpath "$proj")/libcore.aar"
+bash ./build_mieru.sh

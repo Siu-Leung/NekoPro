@@ -3,10 +3,12 @@ package outbound
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"sync"
 	"testing"
+	"time"
 
 	mieruclient "github.com/enfein/mieru/v3/apis/client"
 	"github.com/metacubex/mihomo/component/resolver"
@@ -311,4 +313,37 @@ func TestMieruClosePreventsSubsequentAndConcurrentDialsUnderRace(t *testing.T) {
 			t.Fatalf("post-Close ensureClientIsRunning = %v, want net.ErrClosed", err)
 		}
 	})
+}
+
+type failedHandshakeClient struct {
+	*fakeMieruLifecycleClient
+	conn net.Conn
+}
+
+func (f *failedHandshakeClient) DialContext(context.Context, net.Addr) (net.Conn, error) {
+	return f.conn, context.DeadlineExceeded
+}
+
+func TestMieruFailedHandshakeClosesSession(t *testing.T) {
+	for _, network := range []C.NetWork{C.TCP, C.UDP} {
+		m, fake := newTestMieruWithFakeClient(t, &blockingUDPResolver{})
+		left, right := net.Pipe()
+		defer left.Close()
+		defer right.Close()
+		defer m.Close()
+		m.client = &failedHandshakeClient{fake, left}
+		meta := &C.Metadata{NetWork: network, DstIP: netip.MustParseAddr("192.0.2.1"), DstPort: 443}
+		var err error
+		if network == C.TCP {
+			_, err = m.DialContext(context.Background(), meta)
+		} else {
+			_, err = m.ListenPacketContext(context.Background(), meta)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("%v handshake: %v", network, err)
+		}
+		if err := left.SetDeadline(time.Time{}); !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("%v session still open: %v", network, err)
+		}
+	}
 }

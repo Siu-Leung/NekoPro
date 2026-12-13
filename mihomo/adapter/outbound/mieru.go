@@ -80,13 +80,23 @@ func (m *Mieru) isClosed() bool {
 	return m.closed
 }
 
+// Mieru can return a live mux session alongside a SOCKS handshake error.
+func (m *Mieru) dialSession(ctx context.Context, addr net.Addr) (net.Conn, error) {
+	conn, err := m.client.DialContext(ctx, addr)
+	if err != nil && conn != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, err
+}
+
 // DialContext implements C.ProxyAdapter
 func (m *Mieru) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
 	if err := m.ensureClientIsRunning(); err != nil {
 		return nil, err
 	}
 	addr := metadataToMieruNetAddrSpec(metadata)
-	c, err := m.client.DialContext(ctx, addr)
+	c, err := m.dialSession(ctx, addr)
 	if err != nil {
 		return nil, fmt.Errorf("dial to %s failed: %w", addr, err)
 	}
@@ -108,7 +118,7 @@ func (m *Mieru) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 	if err := m.ensureClientIsRunning(); err != nil {
 		return nil, err
 	}
-	c, err := m.client.DialContext(ctx, metadata.UDPAddr())
+	c, err := m.dialSession(ctx, metadata.UDPAddr())
 	if err != nil {
 		return nil, fmt.Errorf("dial to %s failed: %w", metadata.UDPAddr(), err)
 	}

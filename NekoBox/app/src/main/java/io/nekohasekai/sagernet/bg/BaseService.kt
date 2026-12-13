@@ -12,6 +12,7 @@ import io.nekohasekai.sagernet.R
 import io.nekohasekai.sagernet.SagerNet
 import io.nekohasekai.sagernet.aidl.ISagerNetService
 import io.nekohasekai.sagernet.aidl.ISagerNetServiceCallback
+import io.nekohasekai.sagernet.bg.proto.MIERU_URL_TEST_MS
 import io.nekohasekai.sagernet.bg.proto.ProxyInstance
 import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.database.ProxyEntity
@@ -231,8 +232,11 @@ class BaseService {
                 error("core not started")
             }
             try {
+                val tag = proxy.config.profileTagMap[proxy.activeProfileId]
+                val mieru = proxy.config.trafficMap[tag]?.any { it.mieruBean != null }
+                    ?: (proxy.profile.mieruBean != null)
                 return Libcore.urlTest(
-                    proxy.box, DataStore.connectionTestURL, 3000
+                    proxy.box, DataStore.connectionTestURL, if (mieru) MIERU_URL_TEST_MS else 3000
                 )
             } catch (e: Exception) {
                 error(Protocols.sanitizeErrorMessage(e.readableMessage))

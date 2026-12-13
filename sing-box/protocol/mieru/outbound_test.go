@@ -213,3 +213,54 @@ func TestMieruProtectHookLifecycleAndAsyncCloseOrdering(t *testing.T) {
 		t.Fatal("protect hook was not released after background proxy.Close() completed")
 	}
 }
+
+type delayedMieruProxy struct {
+	C.ProxyAdapter
+	started chan struct{}
+	retired chan struct{}
+	conn    C.Conn
+}
+
+func (p *delayedMieruProxy) DialContext(context.Context, *C.Metadata) (C.Conn, error) {
+	close(p.started)
+	<-p.retired
+	return p.conn, nil
+}
+
+func (p *delayedMieruProxy) Close() error {
+	close(p.retired)
+	return nil
+}
+
+type lateMieruConn struct {
+	C.Conn
+	closed bool
+}
+
+func (c *lateMieruConn) Close() error {
+	c.closed = true
+	return nil
+}
+
+func TestMieruResetDiscardsLateHandshake(t *testing.T) {
+	c := &lateMieruConn{}
+	p := &delayedMieruProxy{started: make(chan struct{}), retired: make(chan struct{}), conn: c}
+	out := &Outbound{proxy: p, logger: log.NewNOPFactory().Logger()}
+	defer out.Close()
+	ctx := context.Background()
+	done := make(chan error, 1)
+	go func() {
+		_, err := out.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddrHostPort("192.0.2.1", 443))
+		done <- err
+	}()
+	<-p.started
+	out.InterfaceUpdated(ctx)
+	select {
+	case err := <-done:
+		if !errors.Is(err, net.ErrClosed) || !c.closed {
+			t.Fatalf("late handshake: err=%v closed=%v", err, c.closed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("old client was not retired")
+	}
+}
