@@ -2,6 +2,7 @@ package updater
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"time"
@@ -22,7 +23,15 @@ func downloadForBytes(url string) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 
-	return io.ReadAll(resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("UI download: HTTP %d", resp.StatusCode)
+	}
+	const limit = 64 << 20
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if len(data) > limit {
+		return nil, fmt.Errorf("UI download exceeds 64 MiB")
+	}
+	return data, err
 }
 
 func saveFile(bytes []byte, path string) error {

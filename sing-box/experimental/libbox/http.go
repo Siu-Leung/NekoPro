@@ -149,6 +149,7 @@ func (c *httpClient) TrySocks5(port int32) {
 			}
 			_, err = socks.ClientHandshake5(socksConn, socks5.CommandConnect, M.ParseSocksaddr(addr), "", "")
 			if err != nil {
+				_ = socksConn.Close()
 				break
 			}
 			//nolint:staticcheck

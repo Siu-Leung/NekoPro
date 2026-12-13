@@ -72,6 +72,7 @@ class ConfigBuildResult(
     val selectorGroupMetaDigest: String = "",
     val referencedProfileIds: Set<Long> = emptySet(),
     val selectorCandidateTags: Set<String>? = null,
+    val rootCustomProfileId: Long = 0L,
 ) {
     data class IndexEntity(var chain: LinkedHashMap<Int, ProxyEntity>)
 }
@@ -1006,6 +1007,7 @@ fun buildConfig(
             tagMap,
             if (buildSelector) group.id else -1L,
             profileConfigDigests = profileConfigDigests,
+            rootCustomProfileId = if (proxy.requireBean().customConfigJson.isNullOrBlank()) 0L else proxy.id,
             tagToProfileId = tagMap.entries.associate { (id, tag) -> tag to id },
             selectorGroupMetaDigest = if (buildSelector) computeGroupMetaDigest(group) else "",
             referencedProfileIds = referencedProfileIds.toSet(),

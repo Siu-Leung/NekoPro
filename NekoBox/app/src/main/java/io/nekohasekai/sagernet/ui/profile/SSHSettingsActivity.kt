@@ -9,10 +9,22 @@ import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.database.preference.EditTextPreferenceModifiers
 import io.nekohasekai.sagernet.fmt.ssh.SSHBean
 import moe.matsuri.nb4a.ui.SimpleMenuPreference
+import moe.matsuri.nb4a.utils.listByLineOrComma
+import io.nekohasekai.sagernet.ktx.onMainDispatcher
 
 class SSHSettingsActivity : ProfileSettingsActivity<SSHBean>() {
 
     override fun createEntity() = SSHBean()
+
+    override suspend fun validateBeforeSave(): Boolean {
+        if (DataStore.serverAuthType != SSHBean.AUTH_TYPE_PASSWORD ||
+            DataStore.serverPassword.isEmpty() || DataStore.serverCertificates.listByLineOrComma().isNotEmpty()
+        ) return true
+        onMainDispatcher {
+            android.widget.Toast.makeText(this@SSHSettingsActivity, R.string.ssh_host_key_required, android.widget.Toast.LENGTH_LONG).show()
+        }
+        return false
+    }
 
     override fun SSHBean.init() {
         DataStore.profileName = name!!

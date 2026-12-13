@@ -159,15 +159,25 @@ func (u *UIUpdater) prepareUIPath() error {
 	return nil
 }
 
+const maxUIEntries = 16384
+const maxUIBytes = 256 << 20
+
 func unzip(data []byte, dest string) error {
 	r, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return err
 	}
 
-	// check whether or not only exists singleRoot dir
+	if len(r.File) > maxUIEntries {
+		return fmt.Errorf("too many UI entries")
+	}
+	remaining := uint64(maxUIBytes)
 
 	for _, f := range r.File {
+		if f.UncompressedSize64 > remaining {
+			return fmt.Errorf("UI archive exceeds 256 MiB")
+		}
+		remaining -= f.UncompressedSize64
 		fpath := filepath.Join(dest, f.Name)
 
 		if !inDest(fpath, dest) {
@@ -190,6 +200,7 @@ func unzip(data []byte, dest string) error {
 		}
 		rc, err := f.Open()
 		if err != nil {
+			_ = outFile.Close()
 			return err
 		}
 		_, err = io.Copy(outFile, rc)
@@ -209,9 +220,9 @@ func untgz(data []byte, dest string) error {
 	}
 	defer gzr.Close()
 
-	tr := tar.NewReader(gzr)
-
-	for {
+	tr := tar.NewReader(io.LimitReader(gzr, maxUIBytes+maxUIEntries*1024))
+	remaining := int64(maxUIBytes)
+	for i := 0; ; i++ {
 		header, err := tr.Next()
 		if err == io.EOF {
 			break
@@ -220,6 +231,10 @@ func untgz(data []byte, dest string) error {
 			return err
 		}
 
+		if i >= maxUIEntries || header.Size > remaining {
+			return fmt.Errorf("UI archive exceeds extraction limits")
+		}
+		remaining -= header.Size
 		fpath := filepath.Join(dest, header.Name)
 
 		if !inDest(fpath, dest) {

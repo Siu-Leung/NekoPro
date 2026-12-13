@@ -159,6 +159,7 @@ func (b *BoxInstance) acquireActiveBox() (*box.Box, context.Context, func(), err
 }
 
 func NewSingBoxInstance(config string, localTransport LocalDNSTransport) (b *BoxInstance, err error) {
+	syncRootCACertsFromDisk()
 	defer device.DeferPanicToError("NewSingBoxInstance", func(err_ error) { err = err_ })
 
 	// create box context
@@ -211,6 +212,7 @@ func NewSingBoxInstance(config string, localTransport LocalDNSTransport) (b *Box
 
 // NewTestSingBoxInstance 供 URL 测速与 SpeedTest 实例使用：不注册全局 PlatformLogWriter
 func NewTestSingBoxInstance(config string, localTransport LocalDNSTransport) (b *BoxInstance, err error) {
+	syncRootCACertsFromDisk()
 	defer device.DeferPanicToError("NewTestSingBoxInstance", func(err_ error) { err = err_ })
 
 	baseCtx, cancel := context.WithCancel(context.Background())

@@ -81,6 +81,7 @@ class SagerNet : Application(),
         }
 
         if (isMainProcess) {
+            io.nekohasekai.sagernet.bg.ServiceStateObserver.start()
             Theme.apply(this)
             Theme.applyNightTheme()
             runOnDefaultDispatcher {

@@ -139,6 +139,7 @@ class RouteFragment : ToolbarFragment(R.layout.layout_route), Toolbar.OnMenuItem
                                 DataStore.rulesFirstCreate = false
                             }
                             ruleAdapter.reload()
+                            onMainDispatcher { if (isAdded) needReload() }
                         }
                     }
                     .setNegativeButton(R.string.no, null)

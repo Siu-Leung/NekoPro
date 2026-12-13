@@ -64,7 +64,7 @@ class BaseService {
     interface ExpectedException
 
     class Data internal constructor(private val service: Interface) {
-        var state = State.Stopped
+        @Volatile var state = State.Stopped
         var proxy: ProxyInstance? = null
         var notification: ServiceNotification? = null
 
@@ -140,6 +140,7 @@ class BaseService {
                 profileTagMap = cfg.profileTagMap,
                 tagToProfileId = cfg.tagToProfileId,
                 profileConfigDigests = cfg.profileConfigDigests,
+                rootCustomProfileId = cfg.rootCustomProfileId,
                 selectorGroupMetaDigest = cfg.selectorGroupMetaDigest,
             )
         }
@@ -186,12 +187,12 @@ class BaseService {
 
         override val coroutineContext = Dispatchers.Main.immediate + Job()
 
-        override fun getState(): Int = (data?.state ?: State.Idle).ordinal
+        override fun getState(): Int = (DataStore.baseService?.data?.state ?: data?.state ?: State.Idle).ordinal
         override fun getProfileName(): String = data?.proxy?.displayProfileName ?: "Idle"
 
         override fun registerCallback(cb: ISagerNetServiceCallback, id: Int) {
             if (id == SagerConnection.CONNECTION_ID_RESTART_BG) {
-                Runtime.getRuntime().exit(0)
+                if (getState() == State.Stopped.ordinal) Runtime.getRuntime().exit(0)
                 return
             }
             val binder = cb.asBinder()
@@ -360,7 +361,7 @@ class BaseService {
         }
 
         fun killProcesses() {
-            data.proxy?.close()
+            runCatching { data.proxy?.close() }.onFailure { Logs.w(it) }
             wakeLock?.apply {
                 if (isHeld) release()
                 wakeLock = null
@@ -401,7 +402,7 @@ class BaseService {
             lastConnectedInterfaceName = null
             data.lastConnectedNetwork = null
             data.state = State.Stopped
-            DataStore.serviceState = State.Stopped
+            if (DataStore.baseService == null) DataStore.serviceState = State.Stopped
             data.close()
             data.binder.close()
             val serviceInterface = this
@@ -418,8 +419,6 @@ class BaseService {
         }
 
         fun stopRunner(restart: Boolean = false, msg: String? = null) {
-            DataStore.baseService = null
-
             if (data.state == State.Stopping) {
                 // WHY: Honor explicit user Stop (`restart = false`) even if a reload had previously
                 // set `pendingRestart = true`.
@@ -438,7 +437,7 @@ class BaseService {
                 data.connectingJob?.cancelAndJoin() // ensure stop connecting first
                 // run blocking teardown off the main thread
                 withContext(Dispatchers.IO) {
-                    killProcesses()
+                    runCatching { killProcesses() }.onFailure { Logs.w(it) }
                 }
                 DataStore.vpnService = null
                 val data = data
@@ -454,6 +453,7 @@ class BaseService {
                 val shouldRestart = data.pendingRestart
                 data.pendingRestart = false
                 // change the state
+                if (DataStore.baseService === this@Interface) DataStore.baseService = null
                 data.changeState(State.Stopped, msg)
                 // stop the service if nothing has bound to it
                 if (shouldRestart) startRunner() else {
@@ -541,6 +541,13 @@ class BaseService {
         }
 
         fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+            val owner = DataStore.baseService
+            if (owner != null && owner !== this) {
+                // Both service classes run on the same :bg main thread.
+                createNotification("").apply { showImmediate(); destroy() }
+                (this as Service).stopSelf(startId)
+                return Service.START_NOT_STICKY
+            }
             DataStore.baseService = this
 
             val data = data

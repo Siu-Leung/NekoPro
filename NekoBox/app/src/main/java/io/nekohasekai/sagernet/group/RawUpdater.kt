@@ -361,6 +361,7 @@ object RawUpdater : GroupUpdater() {
         proxyGroup: ProxyGroup,
         editedText: String,
         byUser: Boolean = true,
+        expectedVersion: Pair<Long, Long>? = null,
     ): Int {
         currentCoroutineContext().ensureActive()
         val subscription = proxyGroup.subscription
@@ -384,6 +385,7 @@ object RawUpdater : GroupUpdater() {
             store = SubscriptionConfigStore.fileStore,
             groupId = proxyGroup.id,
             editedText = editedText,
+            expectedVersion = expectedVersion,
         ) { commitDisk ->
             commitPreparedSnapshotLocked(
                 proxyGroup = proxyGroup,
@@ -485,7 +487,7 @@ object RawUpdater : GroupUpdater() {
             var lastDisposition = ""
             proxies = emptyList()
 
-            val forceProxy = DataStore.serviceState.connected ||
+            val forceProxy = io.nekohasekai.sagernet.bg.ServiceStateObserver.awaitState().connected ||
                 (!byUser && subscription.updateWhenConnectedOnly == true)
 
             for (candidate in candidateUserAgents) {
@@ -797,18 +799,10 @@ object RawUpdater : GroupUpdater() {
                         existsBean != bean -> {
                             changed++
                             modifiedBeanIds.add(entity.id)
-                            val endpointChanged =
-                                existsBean.serverAddress?.trim() != bean.serverAddress?.trim() ||
-                                    existsBean.serverPort != bean.serverPort
+                            val previousFingerprint = entity.endpointFingerprint()
                             entity.userOrder = userOrder
                             entity.putBean(bean)
-                            if (endpointChanged) {
-                                entity.entryIp = ""
-                                entity.entryProvider = ""
-                                entity.exitIp = ""
-                                entity.exitProvider = ""
-                                entity.ipInfoUpdatedAt = 0L
-                            }
+                            if (previousFingerprint != entity.endpointFingerprint()) entity.invalidateTestResults()
                             toUpdate.add(entity)
                             updated[entity.displayName()] = name
                         }

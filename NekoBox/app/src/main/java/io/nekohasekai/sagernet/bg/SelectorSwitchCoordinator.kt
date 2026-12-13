@@ -32,7 +32,11 @@ internal data class SelectorRuntimeSnapshot(
     val tagToProfileId: Map<String, Long>,
     val profileConfigDigests: Map<Long, String>,
     val selectorGroupMetaDigest: String,
-)
+    val rootCustomProfileId: Long = 0L,
+) {
+    fun matchesRoot(target: ProxyEntity): Boolean =
+        rootCustomProfileId == (if (target.requireBean().customConfigJson.isNullOrBlank()) 0L else target.id)
+}
 
 /**
  * Serializes all selector fast-switches (`ReloadReason.SelectorOnly`) and core/Clash Dashboard
@@ -72,6 +76,7 @@ internal class SelectorSwitchCoordinator(
         val currentProfileDigest = ent?.let { computeTargetDigest(it, group) }
         // Re-read runtime snapshot after suspending IO in case the service stopped or replaced ProxyInstance.
         val latest = readSnapshot() ?: return@withLock SelectorSwitchOutcome.RequiresFullReload
+        if (ent != null && !latest.matchesRoot(ent)) return@withLock SelectorSwitchOutcome.RequiresFullReload
         val currentCoreTag = runCatching { querySelectedCoreTag() }.getOrDefault("")
         val targetTag = latest.profileTagMap[targetProfileId]?.takeIf { it.isNotBlank() }
         val builtProfileDigest = latest.profileConfigDigests[targetProfileId] ?: ""
@@ -105,8 +110,9 @@ internal class SelectorSwitchCoordinator(
         }
 
         val liveTag = runCatching { querySelectedCoreTag() }.getOrDefault("").ifEmpty { targetTag }
-        val liveId = latest.tagToProfileId[liveTag] ?: targetProfileId
-        val liveEnt = if (liveId == ent.id) ent else (loadProfile(liveId) ?: ent)
+        val liveId = latest.tagToProfileId[liveTag] ?: return@withLock SelectorSwitchOutcome.RequiresFullReload
+        val liveEnt = if (liveId == ent.id) ent else loadProfile(liveId)
+        if (liveEnt == null || !latest.matchesRoot(liveEnt)) return@withLock SelectorSwitchOutcome.RequiresFullReload
         val newTitle = generateTitle(liveEnt)
         commitSelection(liveId, newTitle)
         SelectorSwitchOutcome.FastSwitched(
@@ -160,7 +166,7 @@ internal class SelectorSwitchCoordinator(
         ) {
             return@withLock SelectorCallbackOutcome.RequiresFullReload(confirmedEnt?.id)
         }
-        if (computeGroupMetaDigest(confirmedGroup) != latest.selectorGroupMetaDigest) {
+        if (!latest.matchesRoot(confirmedEnt) || computeGroupMetaDigest(confirmedGroup) != latest.selectorGroupMetaDigest) {
             return@withLock SelectorCallbackOutcome.RequiresFullReload(confirmedId)
         }
         val builtProfileDigest = latest.profileConfigDigests[confirmedId]

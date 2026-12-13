@@ -13,7 +13,9 @@ import io.nekohasekai.sagernet.ktx.app
 import io.nekohasekai.sagernet.ktx.onMainDispatcher
 import io.nekohasekai.sagernet.ktx.runOnDefaultDispatcher
 
-class BootReceiver : BroadcastReceiver() {
+class PackageReplacedReceiver : BootReceiver()
+
+open class BootReceiver : BroadcastReceiver() {
     companion object {
         private val componentName by lazy { ComponentName(app, BootReceiver::class.java) }
         var enabled: Boolean
@@ -40,6 +42,7 @@ class BootReceiver : BroadcastReceiver() {
                     SubscriptionUpdater.reconfigureUpdater()
                 }.onFailure { Logs.w(it) }
 
+                enabled = DataStore.persistAcrossReboot && DataStore.selectedProxy > 0L
                 if (!DataStore.persistAcrossReboot) {   // sanity check
                     enabled = false
                     return@runOnDefaultDispatcher

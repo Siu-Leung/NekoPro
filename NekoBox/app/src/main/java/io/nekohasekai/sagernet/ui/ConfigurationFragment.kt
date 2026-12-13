@@ -1037,28 +1037,21 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                             MaterialAlertDialogBuilder(ctx).setTitle(R.string.confirm)
                                 .setMessage(R.string.delete_confirm_prompt)
                                 .setPositiveButton(R.string.yes) { _, _ ->
-                                    val liveCanStop = DataStore.serviceState.canStop
-                                    val liveSelectedId = DataStore.selectedProxy
-                                    val liveCurrentId = DataStore.currentProfile
-                                    val deletable = toClear.filterNot { p ->
-                                        isProtectedActiveProfile(p.id, liveCanStop, liveSelectedId, liveCurrentId)
-                                    }
-                                    val groupAdapter = findGroupFragment(targetGroupId)?.adapter
-                                    for (profile in deletable) {
-                                        autoProbeFailureAt.remove(profile.id)
-                                        groupAdapter?.apply {
-                                            val index = configurationIdList.indexOf(profile.id)
-                                            if (index >= 0) {
-                                                configurationIdList.removeAt(index)
-                                                configurationList.remove(profile.id)
-                                                notifyItemRemoved(index)
-                                            }
-                                        }
-                                    }
                                     runOnDefaultDispatcher {
-                                        deletable.groupBy { it.groupId }.forEach { (gid, list) ->
-                                            ProfileManager.deleteProfiles(gid, list.map { it.id })
+                                        val expected = toClear.associate { it.id to it.endpointFingerprint() }
+                                        ProfileManager.deleteProfiles(targetGroupId, expected.keys) { live ->
+                                            val protected = buildSet {
+                                                add(DataStore.selectedProxy)
+                                                if (DataStore.serviceState.canStop) add(DataStore.currentProfile)
+                                            }
+                                            val candidates = live.filter { p ->
+                                                p.status !in 0..1 && p.speedTestDownloadBitsPerSecond <= 0L &&
+                                                    p.speedTestUploadBitsPerSecond <= 0L
+                                            }
+                                            candidates.filter { it.id !in protected && expected[it.id] == it.endpointFingerprint() }
+                                                .mapTo(hashSetOf()) { it.id }
                                         }
+                                        GroupManager.postReload(targetGroupId)
                                     }
                                 }
                                 .setNegativeButton(R.string.no, null)
@@ -1106,29 +1099,23 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                                             }.joinToString("\n")
                                 )
                                 .setPositiveButton(R.string.yes) { _, _ ->
-                                    val liveProtectedIds = buildSet {
-                                        if (DataStore.selectedProxy > 0L) add(DataStore.selectedProxy)
-                                        if (DataStore.serviceState.canStop && DataStore.currentProfile > 0L) {
-                                            add(DataStore.currentProfile)
-                                        }
-                                    }
-                                    val deletable = toClear.filterNot { it.id in liveProtectedIds }
-                                    val groupAdapter = findGroupFragment(targetGroupId)?.adapter
-                                    for (profile in deletable) {
-                                        autoProbeFailureAt.remove(profile.id)
-                                        groupAdapter?.apply {
-                                            val index = configurationIdList.indexOf(profile.id)
-                                            if (index >= 0) {
-                                                configurationIdList.removeAt(index)
-                                                configurationList.remove(profile.id)
-                                                notifyItemRemoved(index)
-                                            }
-                                        }
-                                    }
                                     runOnDefaultDispatcher {
-                                        deletable.groupBy { it.groupId }.forEach { (gid, list) ->
-                                            ProfileManager.deleteProfiles(gid, list.map { it.id })
+                                        val expected = toClear.associate { it.id to it.endpointFingerprint() }
+                                        ProfileManager.deleteProfiles(targetGroupId, expected.keys) { live ->
+                                            val protected = buildSet {
+                                                add(DataStore.selectedProxy)
+                                                if (DataStore.serviceState.canStop) add(DataStore.currentProfile)
+                                            }
+                                            val candidates = selectDuplicateProfilesToDelete(
+                                                profiles = live,
+                                                keyOf = { Protocols.Deduplication(it.requireBean(), it.displayType()) },
+                                                idOf = { it.id },
+                                                protectedIds = protected,
+                                            )
+                                            candidates.filter { it.id !in protected && expected[it.id] == it.endpointFingerprint() }
+                                                .mapTo(hashSetOf()) { it.id }
                                         }
+                                        GroupManager.postReload(targetGroupId)
                                     }
                                 }
                                 .setNegativeButton(R.string.no, null)
@@ -1944,6 +1931,13 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                     return@runOnDefaultDispatcher
                 }
                 val profilesById = profiles.associateBy { it.id }
+                val endpoints = profiles.associate { it.id to (it.groupId to it.endpointFingerprint()) }
+                fun persistIfCurrent(id: Long, update: () -> Int): Boolean =
+                    SagerDatabase.instance.runInTransaction(java.util.concurrent.Callable {
+                        val row = SagerDatabase.proxyDao.getById(id) ?: return@Callable false
+                        DataStore.isTestTokenActive(testToken) &&
+                            endpoints[id] == (row.groupId to row.endpointFingerprint()) && update() > 0
+                    })
                 onMainDispatcher {
                     if (!DataStore.isTestTokenActive(testToken)) return@onMainDispatcher
                     binding.progressLinear.max = profiles.size
@@ -1971,23 +1965,26 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                         uploadBitsPerSecond = sample.uploadBitsPerSecond,
                     )
                     val measuredLatencyMs = sample.latencyMs.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
-                    if (outcome != null && SagerDatabase.proxyDao.updateSpeedTestResult(
+                    if (outcome != null && persistIfCurrent(sample.profileId) {
+                        SagerDatabase.proxyDao.updateSpeedTestResult(
                             proxyId = sample.profileId,
                             mode = outcome.mode,
                             downloadBitsPerSecond = outcome.downloadBitsPerSecond,
                             uploadBitsPerSecond = outcome.uploadBitsPerSecond,
                             latencyMs = measuredLatencyMs,
-                        ) > 0
-                    ) {
+                        )
+                    }) {
                         runOnMainDispatcher {
                             if (!DataStore.isTestTokenActive(testToken)) return@runOnMainDispatcher
                             activeGroupFragments().forEach { fragment ->
                                 fragment.adapter?.updateSpeedTestResult(sample.profileId, outcome, measuredLatencyMs)
                             }
                         }
-                    } else if (sample.done && sanitizedSampleError.isNotBlank()) {
-                        // 测速失败时清空过期速度值，若原本已有延迟（status==1）则保留其可用状态
-                        SagerDatabase.proxyDao.updateSpeedTestFailure(sample.profileId, sanitizedSampleError)
+                    } else if (sample.done && !sample.cancelled && sanitizedSampleError.isNotBlank() &&
+                        persistIfCurrent(sample.profileId) {
+                            SagerDatabase.proxyDao.updateSpeedTestFailure(sample.profileId, sanitizedSampleError)
+                        }
+                    ) {
                         runOnMainDispatcher {
                             if (!DataStore.isTestTokenActive(testToken)) return@runOnMainDispatcher
                             activeGroupFragments().forEach { fragment ->

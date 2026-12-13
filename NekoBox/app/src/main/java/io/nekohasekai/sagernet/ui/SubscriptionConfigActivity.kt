@@ -67,6 +67,18 @@ class SubscriptionConfigActivity : ThemedActivity() {
     private var restoredUnsavedDraft: Boolean = false
     private var isSuppressingDirtyTracking: Boolean = false
     private var editorEditGeneration: Long = 0L
+    private var baseRevision = -1L
+    private var baseTimestamp = -1L
+    private var baseSource: ByteArray? = null
+
+    private fun sourceDigest(group: ProxyGroup): ByteArray =
+        java.security.MessageDigest.getInstance("SHA-256").digest(group.subscription?.link.orEmpty().toByteArray())
+
+    private fun rememberBase(group: ProxyGroup, stored: StoredSubscriptionConfig?) {
+        baseRevision = stored?.revision ?: 0L
+        baseTimestamp = stored?.updatedAtMs ?: 0L
+        baseSource = sourceDigest(group)
+    }
     private var isBusy: Boolean = false
     private var manualDnsSaved: Boolean = false
     private var savedManualDns: String = ""
@@ -126,6 +138,9 @@ class SubscriptionConfigActivity : ThemedActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        outState.putLong("draftRevision", baseRevision)
+        outState.putLong("draftTimestamp", baseTimestamp)
+        outState.putByteArray("draftSource", baseSource)
         outState.putLong(STATE_GROUP_ID, groupId)
         outState.putBoolean(STATE_HAS_UNSAVED_EDITS, hasUnsavedEdits)
         outState.putBoolean(STATE_MANUAL_DNS_SAVED, manualDnsSaved)
@@ -181,6 +196,9 @@ class SubscriptionConfigActivity : ThemedActivity() {
                     isSuppressingDirtyTracking = false
                 }
                 hasUnsavedEdits = true
+                baseRevision = savedInstanceState.getLong("draftRevision", -1L)
+                baseTimestamp = savedInstanceState.getLong("draftTimestamp", -1L)
+                baseSource = savedInstanceState.getByteArray("draftSource")
                 restoredUnsavedDraft = true
                 editorEditGeneration++
             }
@@ -284,6 +302,7 @@ class SubscriptionConfigActivity : ThemedActivity() {
                 finish()
                 return@launch
             }
+            if (!restoredUnsavedDraft) rememberBase(group, cached)
             updateMetaBanner(group, cached)
             if (restoredUnsavedDraft || hasUnsavedEdits) {
                 return@launch
@@ -424,7 +443,7 @@ class SubscriptionConfigActivity : ThemedActivity() {
                     return@launch
                 }
                 val customUa = group.subscription?.customUserAgent?.trim()?.takeIf { it.isNotEmpty() }
-                val forceProxy = DataStore.serviceState.connected
+                val forceProxy = io.nekohasekai.sagernet.bg.ServiceStateObserver.awaitState().connected
                 if (isAutoLoad) {
                     val (body, stored) = withContext(Dispatchers.IO) {
                         val preToken = SubscriptionConfigStore.snapshotToken(groupId)
@@ -453,6 +472,7 @@ class SubscriptionConfigActivity : ThemedActivity() {
                             )
                         ) {
                             deleteDraftFile()
+                            rememberBase(group, stored)
                             setEditorTextCleanly(stored?.content ?: body)
                             if (focusDnsOnLoad) {
                                 binding.editor.post { jumpToDnsSection(showToastWhenMissing = false) }
@@ -478,6 +498,7 @@ class SubscriptionConfigActivity : ThemedActivity() {
                         if (!isFinishing && !isDestroyed && editorEditGeneration == startEditGeneration) {
                             isSuppressingDirtyTracking = true
                             try {
+                                rememberBase(group, existingStored)
                                 binding.editor.setTextContent(body)
                             } finally {
                                 isSuppressingDirtyTracking = false
@@ -597,16 +618,16 @@ class SubscriptionConfigActivity : ThemedActivity() {
                 val (committedCount, updatedHasAdoptedDns) = withContext(Dispatchers.IO) {
                     val group = SagerDatabase.groupDao.getById(groupId)
                         ?: error("Subscription group no longer exists")
-                    val count = RawUpdater.applyEditedSubscriptionConfig(group, editedText, byUser = true)
+                    check(sourceDigest(group).contentEquals(baseSource)) { "Subscription source changed; reopen the editor" }
+                    val count = RawUpdater.applyEditedSubscriptionConfig(
+                        group, editedText, byUser = true, expectedVersion = baseRevision to baseTimestamp,
+                    )
                     val updatedGroup = SagerDatabase.groupDao.getById(groupId) ?: group
                     count to !updatedGroup.subscription?.adoptedNodeDns.isNullOrBlank()
                 }
                 adoptedDnsUpdated = true
                 hasAdoptedDns = updatedHasAdoptedDns
                 publishActivityResultIfNeeded()
-                if (DataStore.serviceState.connected) {
-                    SagerNet.reloadService()
-                }
                 val finalized = finalizeEditedConfigSave(
                     saveGeneration = saveGeneration,
                     currentEditGeneration = { editorEditGeneration },

@@ -509,6 +509,7 @@ class Batch4ProtocolAndChainRegressionTest {
 
         val passwordBean = noneWithStaleCredentials.clone().apply {
             authType = SSHBean.AUTH_TYPE_PASSWORD
+            publicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
         }
         val passwordOut = buildSingBoxOutboundSSHBean(passwordBean)
         assertEquals("stale-saved-password", passwordOut.password)

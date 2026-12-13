@@ -213,8 +213,9 @@ func (w *boxPlatformInterfaceWrapper) FindConnectionOwner(request *adapter.FindC
 	}
 	var packageNames []string
 	if intfBox != nil {
-		packageName, _ := intfBox.PackageNameByUid(uid)
-		packageNames = []string{packageName}
+		if names, err := intfBox.PackageNameByUid(uid); err == nil {
+			packageNames = strings.Fields(names)
+		}
 	}
 	return &adapter.ConnectionOwner{
 		UserId:              uid,

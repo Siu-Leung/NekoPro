@@ -306,6 +306,7 @@ type httpClient struct {
 }
 
 func NewHttpClient() HTTPClient {
+	syncRootCACertsFromDisk()
 	client := new(httpClient)
 	client.h1h2Client.Transport = &client.h1h2Transport
 	client.h1h2Client.CheckRedirect = validateRedirectPolicy

@@ -68,8 +68,11 @@ class VpnService : BaseVpnService(),
     @Suppress("EXPERIMENTAL_API_USAGE")
     override fun killProcesses() {
         onDestroyPlatformCleanup()
-        super.killProcesses()
-        libcore.Libcore.stopProtectServer()
+        try {
+            super.killProcesses()
+        } finally {
+            libcore.Libcore.stopProtectServer()
+        }
     }
 
     override fun onBind(intent: Intent) = when (intent.action) {
@@ -123,10 +126,11 @@ class VpnService : BaseVpnService(),
 //        val tunOptions = JSONObject(tunOptionsJson)
 
         // address & route & MTU ...... use NB4A GUI config
+        val tun = checkNotNull(data.proxy?.tunSettings) { "No VPN configuration for this session" }
         val builder = Builder().setConfigureIntent(SagerNet.configureIntent(this))
             .setSession(getString(R.string.app_name))
-            .setMtu(DataStore.mtu)
-        val ipv6Mode = DataStore.ipv6Mode
+            .setMtu(tun.mtu)
+        val ipv6Mode = tun.ipv6Mode
 
         // The GUI, not the inbound JSON, chooses the actual TUN client addresses.
         fun addClientAddress(host: String, prefixLength: Int) {

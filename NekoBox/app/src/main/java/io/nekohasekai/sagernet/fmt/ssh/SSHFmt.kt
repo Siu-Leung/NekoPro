@@ -19,6 +19,9 @@ fun buildSingBoxOutboundSSHBean(bean: SSHBean): SingBoxOptions.Outbound_SSHOptio
                 private_key_passphrase = bean.privateKeyPassphrase
             }
             SSHBean.AUTH_TYPE_PASSWORD -> {
+                require(bean.password.isNullOrEmpty() || !host_key.isNullOrEmpty()) {
+                    "SSH password authentication requires a server host public key"
+                }
                 password = bean.password
             }
         }

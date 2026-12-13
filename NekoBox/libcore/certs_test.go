@@ -8,6 +8,8 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -214,5 +216,47 @@ func TestUpdateRootCACertsSynchronizesMihomoAndComposesWithOutboundCustomCA(t *t
 	}
 	if _, err := appCert.Verify(x509.VerifyOptions{DNSName: "app-global-ca.internal", Roots: resetTLS.RootCAs}); err == nil {
 		t.Fatal("expected mihomo pool to drop app-imported CA after UpdateRootCACerts(nil)")
+	}
+}
+
+func TestRootsFollowDisk(t *testing.T) {
+	old := internalAssetsPath
+	internalAssetsPath = t.TempDir()
+	defer func() { internalAssetsPath = old; UpdateRootCACerts(nil) }()
+	path := filepath.Join(internalAssetsPath, "ca.pem")
+	for i := 0; i < 2; i++ {
+		cert := x509.Certificate{Subject: pkix.Name{CommonName: "Test root"}, BasicConstraintsValid: true, IsCA: true, NotBefore: time.Now(), NotAfter: time.Now().Add(time.Hour)}
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert.SerialNumber = big.NewInt(int64(i + 1))
+		der, err := x509.CreateCertificate(rand.Reader, &cert, &cert, &key.PublicKey, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+		if err = os.WriteFile(path+".new", body, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err = os.Rename(path+".new", path); err != nil {
+			t.Fatal(err)
+		}
+		NewHttpClient()
+		if currentCustomCAPEM() != string(body) {
+			t.Fatal("certificate not updated")
+		}
+		gen := currentCustomCAGen()
+		NewHttpClient()
+		if gen != currentCustomCAGen() {
+			t.Fatal("unnecessary pool rebuild")
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	NewHttpClient()
+	if currentCustomCAPEM() != "" {
+		t.Fatal("deleted certificate retained")
 	}
 }

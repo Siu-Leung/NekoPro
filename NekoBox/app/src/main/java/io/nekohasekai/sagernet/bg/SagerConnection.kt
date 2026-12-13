@@ -48,6 +48,7 @@ class SagerConnection internal constructor(
         const val CONNECTION_ID_MAIN_ACTIVITY_FOREGROUND = 2
         const val CONNECTION_ID_MAIN_ACTIVITY_BACKGROUND = 3
         const val CONNECTION_ID_RESTART_BG = 4
+        const val CONNECTION_ID_OBSERVER = 5
 
         @Volatile
         var restartingApp = false
@@ -236,12 +237,17 @@ class SagerConnection internal constructor(
         callbackRegistered = false
     }
 
+    private var boundClass: Class<*>? = null
+    val needsRebind get() = connectionActive && boundClass != serviceClass
+
     fun connect(context: Context, callback: Callback?) {
         if (connectionActive) return
         connectionActive = true
         check(this.callback == null)
         this.callback = callback
-        val intent = Intent(context, serviceClass).setAction(Action.SERVICE)
+        val target = serviceClass
+        boundClass = target
+        val intent = Intent(context, target).setAction(Action.SERVICE)
         context.bindService(intent, this, Context.BIND_AUTO_CREATE)
     }
 

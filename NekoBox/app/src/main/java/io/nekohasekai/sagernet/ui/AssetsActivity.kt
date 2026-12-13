@@ -260,10 +260,12 @@ class AssetsActivity : ThemedActivity() {
             val pathsToDelete = filesToDelete.map { it.absolutePath }
             val job = runOnDefaultDispatcher {
                 try {
+                    var removed = false
                     filesToDelete.forEach { assetFile ->
-                        assetFile.deleteRecursively()
+                        if (assetFile.deleteRecursively()) removed = true
                         File(assetFile.parentFile, "${assetFile.nameWithoutExtension}.version.txt").delete()
                     }
+                    if (removed && DataStore.serviceState.canStop) SagerNet.reloadService()
                 } finally {
                     pendingUndoDeletePaths.removeAll(pathsToDelete)
                 }

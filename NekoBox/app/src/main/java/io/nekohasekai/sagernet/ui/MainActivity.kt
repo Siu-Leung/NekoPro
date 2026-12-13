@@ -109,7 +109,7 @@ class MainActivity : ThemedActivity(),
         binding.stats.setOnClickListener { if (DataStore.serviceState.connected) binding.stats.testConnection() }
 
         setContentView(binding.root)
-        changeState(BaseService.State.Idle)
+        changeState(DataStore.serviceState)
         connection.connect(this, this)
         DataStore.configurationStore.registerChangeListener(this)
         groupInterfaceAdapter = GroupInterfaceAdapter(this)

@@ -36,7 +36,7 @@ class SubscriptionCommitBoundaryTest {
                     }
                 }
                 if (localEdit) {
-                    coordinator.commitLocalEditAtomically(store, 1L, "new", transaction)
+                    coordinator.commitLocalEditAtomically(store, 1L, "new", commitRoomAndDisk = transaction)
                 } else {
                     coordinator.commitRefreshAtomically(
                         store, 1L, store.snapshotToken(1L), "new", "remote",
@@ -67,6 +67,25 @@ class SubscriptionCommitBoundaryTest {
         }
         assertTrue(failure.exceptionOrNull() is IOException)
         assertEquals(original, store.read(1L))
+    }
+
+    @Test
+    fun outdatedEditorDoesNotPublishOverRefresh() = runBlocking {
+        val store = SubscriptionConfigFileStore(temp.newFolder())
+        store.save(1L, "first", "agent")
+        val first = store.snapshotToken(1L)
+        store.save(1L, "second", "agent")
+        val coordinator = SubscriptionCommitCoordinator()
+        val failed = runCatching {
+            coordinator.commitLocalEditAtomically(store, 1L, "draft", first.revision to first.updatedAtMs) {
+                it()
+            }
+        }
+        assertTrue(failed.exceptionOrNull() is IllegalStateException)
+        assertEquals("second", store.read(1L)?.content)
+        val second = store.snapshotToken(1L)
+        coordinator.commitLocalEditAtomically(store, 1L, "edited", second.revision to second.updatedAtMs) { it() }
+        assertEquals("edited", store.read(1L)?.content)
     }
 
     @Test
