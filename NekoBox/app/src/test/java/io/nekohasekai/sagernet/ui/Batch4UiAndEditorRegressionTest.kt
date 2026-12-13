@@ -25,6 +25,16 @@ class Batch4UiAndEditorRegressionTest {
     @get:Rule
     val tempFolder = TemporaryFolder()
 
+    @Test
+    fun restoredDraftOnlyAdvancesOverItsOwnLocalSave() {
+        val saved = io.nekohasekai.sagernet.group.StoredSubscriptionConfig(1L, "draft", "local-edit", 12L, 2L)
+        assertTrue(matchesCommittedDraft(saved, 1L, "draft", true))
+        assertFalse(matchesCommittedDraft(saved, 1L, "draft", false))
+        assertFalse(matchesCommittedDraft(saved.copy(userAgent = "remote"), 1L, "draft", true))
+        assertFalse(matchesCommittedDraft(saved, 1L, "other", true))
+        assertFalse(matchesCommittedDraft(saved, 0L, "draft", true))
+    }
+
     private data class OrderedItem(val name: String, var userOrder: Long)
 
     @Test

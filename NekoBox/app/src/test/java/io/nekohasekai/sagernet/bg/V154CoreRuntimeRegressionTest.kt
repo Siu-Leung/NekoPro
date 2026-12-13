@@ -307,6 +307,33 @@ class V154CoreRuntimeRegressionTest {
     }
 
     @Test
+    fun observerRetriesFailedBindingsWithoutLoopingAfterRecovery() = runBlocking {
+        var calls = 0
+        retryServiceBinding({ calls == 2 }, { calls++ }, { })
+        assertEquals(2, calls)
+        retryServiceBinding({ true }, { calls++ }, { })
+        assertEquals(2, calls)
+        retryServiceBinding({ false }, { calls++ }, { })
+        assertEquals(5, calls)
+    }
+
+    @Test
+    fun queuedDeathCannotClearReplacementService() {
+        val queue = mutableListOf<() -> Unit>()
+        val connection = SagerConnection(
+            SagerConnection.CONNECTION_ID_OBSERVER, true, { null },
+            { fakeCallbackProxy() }, { queue.add(it) },
+        )
+        val first = FakeBinderState()
+        connection.onServiceConnectedInternal(first.binder, fakeService())
+        first.linkedRecipients.single().binderDied()
+        val replacement = fakeService()
+        connection.onServiceConnectedInternal(FakeBinderState().binder, replacement)
+        queue.single().invoke()
+        assertSame(replacement, connection.service)
+    }
+
+    @Test
     fun sagerConnectionRestartBgInvokesCallbackOnRemoteErrorAndHandlesStaleBinderDeath() {
         val prevRestarting = SagerConnection.restartingApp
         try {

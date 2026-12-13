@@ -302,7 +302,12 @@ class SubscriptionConfigActivity : ThemedActivity() {
                 finish()
                 return@launch
             }
-            if (!restoredUnsavedDraft || baseRevision < 0L || baseSource == null) rememberBase(group, cached)
+            // A rotation can save the draft while a non-cancellable commit is
+            // finishing. Only advance a known baseline over matching local data.
+            if (!restoredUnsavedDraft || baseRevision < 0L || baseTimestamp < 0L || baseSource == null ||
+                matchesCommittedDraft(cached, baseRevision, binding.editor.text.toString(),
+                    sourceDigest(group).contentEquals(baseSource))
+            ) rememberBase(group, cached)
             updateMetaBanner(group, cached)
             if (restoredUnsavedDraft || hasUnsavedEdits) {
                 return@launch
@@ -454,9 +459,13 @@ class SubscriptionConfigActivity : ThemedActivity() {
                             customUserAgent = if (preferredUserAgents == null) customUa else null,
                         )
                         val canSeed = withContext(Dispatchers.Main.immediate) {
-                            !isFinishing && !isDestroyed && canPopulateAutoLoadedConfig(
+                            val clean = !isFinishing && !isDestroyed && canPopulateAutoLoadedConfig(
                                 hasUnsavedEdits, restoredUnsavedDraft, startEditGeneration, editorEditGeneration,
                             )
+                            // Keep typing available during the download. Only lock
+                            // input across the cache write and baseline update.
+                            if (clean) setEditorInputEnabled(false)
+                            clean
                         }
                         val seeded = canSeed && RawUpdater.commitCoordinator.seedInspectionCacheIfEmpty(
                             store = SubscriptionConfigStore.fileStore,
@@ -493,13 +502,16 @@ class SubscriptionConfigActivity : ThemedActivity() {
                     // Explicit user re-download: stage into editor draft without mutating
                     // SubscriptionConfigStore behind Room's back; disk + Room commit together on Save & Apply.
                     val (body, existingStored) = withContext(Dispatchers.IO) {
+                        // Keep the version preceding the download. A refresh during
+                        // the request must trigger a conflict when applying the draft.
+                        val beforeDownload = SubscriptionConfigStore.read(groupId)
                         val (fetchedBody, _) = RawUpdater.fetchSubscriptionConfigText(
                             link = link,
                             userAgents = preferredUserAgents ?: RawUpdater.DNS_CANDIDATE_USER_AGENTS,
                             forceProxy = forceProxy,
                             customUserAgent = if (preferredUserAgents == null) customUa else null,
                         )
-                        fetchedBody to SubscriptionConfigStore.read(groupId)
+                        fetchedBody to beforeDownload
                     }
                     if (!isFinishing && !isDestroyed && editorEditGeneration == startEditGeneration) {
                         withContext(Dispatchers.IO) {
@@ -533,6 +545,7 @@ class SubscriptionConfigActivity : ThemedActivity() {
             } finally {
                 isBusy = false
                 if (!isFinishing && !isDestroyed) {
+                    if (isAutoLoad) setEditorInputEnabled(true)
                     binding.configLoadingProgress.isVisible = false
                 }
             }
@@ -622,6 +635,8 @@ class SubscriptionConfigActivity : ThemedActivity() {
         }
         isBusy = true
         val saveGeneration = editorEditGeneration
+        val expectedVersion = baseRevision to baseTimestamp
+        val expectedSource = baseSource
         setEditorInputEnabled(false)
         binding.configLoadingProgress.isVisible = true
         lifecycleScope.launch {
@@ -630,17 +645,17 @@ class SubscriptionConfigActivity : ThemedActivity() {
                 val (committedCount, updatedGroup, savedSnapshot) = withContext(Dispatchers.IO) {
                     val group = SagerDatabase.groupDao.getById(groupId)
                         ?: error("Subscription group no longer exists")
-                    check(sourceDigest(group).contentEquals(baseSource)) { "Subscription source changed; reopen the editor" }
+                    check(sourceDigest(group).contentEquals(expectedSource)) { "Subscription source changed; reopen the editor" }
                     val count = RawUpdater.applyEditedSubscriptionConfig(
-                        group, editedText, byUser = true, expectedVersion = baseRevision to baseTimestamp,
+                        group, editedText, byUser = true, expectedVersion = expectedVersion,
                     )
                     val updatedGroup = SagerDatabase.groupDao.getById(groupId) ?: group
                     Triple(count, updatedGroup, SubscriptionConfigStore.read(groupId))
                 }
                 adoptedDnsUpdated = true
                 hasAdoptedDns = !updatedGroup.subscription?.adoptedNodeDns.isNullOrBlank()
-                if (savedSnapshot?.revision == baseRevision + 1L && savedSnapshot.content == editedText &&
-                    sourceDigest(updatedGroup).contentEquals(baseSource)
+                if (matchesCommittedDraft(savedSnapshot, expectedVersion.first, editedText,
+                        sourceDigest(updatedGroup).contentEquals(expectedSource))
                 ) rememberBase(updatedGroup, savedSnapshot)
                 publishActivityResultIfNeeded()
                 val finalized = finalizeEditedConfigSave(
@@ -805,3 +820,12 @@ internal fun shouldAutoFetchSubscriptionConfig(
     if (trimmed.isEmpty()) return false
     return !requiresSubscriptionFetchConfirmation(trimmed, updateWhenConnectedOnly, isConnected)
 }
+
+internal fun matchesCommittedDraft(
+    stored: StoredSubscriptionConfig?,
+    previousRevision: Long,
+    draft: String,
+    sameSource: Boolean,
+): Boolean = sameSource && previousRevision >= 0L && stored != null &&
+    stored.revision == previousRevision + 1L &&
+    stored.userAgent == SubscriptionConfigStore.LOCAL_EDIT_USER_AGENT && stored.content == draft

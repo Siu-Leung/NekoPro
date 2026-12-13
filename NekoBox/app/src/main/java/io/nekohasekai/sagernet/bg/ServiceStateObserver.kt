@@ -21,7 +21,7 @@ internal object ServiceStateObserver : SagerConnection.Callback, OnPreferenceDat
     }
 
     override fun onServiceConnected(service: ISagerNetService) {
-        DataStore.serviceState = remoteState() ?: BaseService.State.Idle
+        DataStore.serviceState = remoteState() ?: BaseService.State.Idle.also { scheduleReconnect() }
     }
 
     override fun stateChanged(state: BaseService.State, profileName: String?, msg: String?) {
@@ -35,10 +35,10 @@ internal object ServiceStateObserver : SagerConnection.Callback, OnPreferenceDat
         reconnectPending = true
         runOnMainDispatcher {
             try {
-                delay(350)
-                // Android may reattach before this fallback. A failed bind may
-                // synchronously call onServiceDisconnected during rebind.
-                if (remoteState() == null) rebind()
+                retryServiceBinding(
+                    isReady = { remoteState() != null },
+                    bind = ::rebind,
+                )
             } finally {
                 reconnectPending = false
             }
@@ -50,7 +50,7 @@ internal object ServiceStateObserver : SagerConnection.Callback, OnPreferenceDat
         DataStore.serviceState = BaseService.State.Idle
     }
 
-    override fun onBinderDied() = scheduleReconnect()
+    override fun onBinderDied() = onServiceDisconnected()
 
     override fun onPreferenceDataStoreChanged(store: PreferenceDataStore, key: String) {
         if (key == Key.SERVICE_MODE) runOnMainDispatcher { rebind() }
@@ -100,5 +100,20 @@ internal object ServiceStateObserver : SagerConnection.Callback, OnPreferenceDat
             while (remoteState() != BaseService.State.Stopped) delay(100L)
             true
         } ?: false
+    }
+}
+
+// A failed bind may synchronously notify the observer. Keep a single retry
+// sequence and stop as soon as Android has restored a live binding.
+internal suspend fun retryServiceBinding(
+    isReady: () -> Boolean,
+    bind: () -> Unit,
+    pause: suspend (Long) -> Unit = { delay(it) },
+) {
+    for (wait in listOf(350L, 850L, 1700L)) {
+        pause(wait)
+        if (isReady()) return
+        bind()
+        if (isReady()) return
     }
 }

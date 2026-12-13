@@ -374,22 +374,17 @@ func TestMieruCancellationReturnsBeforeLateHandshake(t *testing.T) {
 	}
 }
 
-type earlyConnStub struct {
-	net.Conn
-	initiated chan struct{}
-}
-
-func (c *earlyConnStub) Write(p []byte) (int, error) {
-	close(c.initiated)
-	_ = c.Conn.SetReadDeadline(time.Time{})
-	return len(p), nil
-}
 func TestMieruReadFirstStartsHandshakeAndRestoresDeadline(t *testing.T) {
 	left, right := net.Pipe()
 	defer left.Close()
 	defer right.Close()
-	stub := &earlyConnStub{left, make(chan struct{})}
-	conn := &mieruEarlyConn{Conn: stub}
+	conn := &mieruEarlyConn{Conn: left, request: []byte{1}}
+	go func() {
+		var b [1]byte
+		if _, err := right.Read(b[:]); err == nil && b[0] == 1 {
+			_, _ = right.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 80})
+		}
+	}()
 	_ = conn.SetDeadline(time.Now().Add(40 * time.Millisecond))
 	done := make(chan error, 1)
 	go func() { _, err := conn.Read(make([]byte, 1)); done <- err }()
@@ -401,9 +396,52 @@ func TestMieruReadFirstStartsHandshakeAndRestoresDeadline(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("read-first handshake lost deadline")
 	}
+}
+
+func TestMieruCancelPartialReply(t *testing.T) {
+	left, right := net.Pipe()
+	defer right.Close()
+	defer left.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- exchangeMieruReply(ctx, left, []byte{1}) }()
+	_ = right.SetDeadline(time.Now().Add(time.Second))
+	if _, err := right.Read(make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := right.Write([]byte{5}); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
 	select {
-	case <-stub.initiated:
-	default:
-		t.Fatal("missing handshake")
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("session read survived cancellation")
+	}
+}
+
+func TestMieruEarlyDeadlineChangedDuringReply(t *testing.T) {
+	left, right := net.Pipe()
+	defer right.Close()
+	defer left.Close()
+	conn := &mieruEarlyConn{Conn: left, request: []byte{1}}
+	done := make(chan error, 1)
+	go func() { _, err := conn.Write(nil); done <- err }()
+	_ = right.SetDeadline(time.Now().Add(time.Second))
+	if _, err := right.Read(make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(time.Millisecond * 15))
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("deadline update did not interrupt handshake")
 	}
 }

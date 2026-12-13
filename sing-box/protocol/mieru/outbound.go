@@ -2,6 +2,7 @@ package mieru
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"os"
@@ -37,6 +38,7 @@ type Outbound struct {
 	outboundAdapter.Adapter
 	ctx    context.Context
 	pool   *mihomo_adapter.ProxyPool
+	early  bool
 	logger log.ContextLogger
 }
 
@@ -188,6 +190,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	return &Outbound{
 		Adapter: outboundAdapter.NewAdapterWithDialerOptions(boxConstant.TypeMieru, tag, networks, options.DialerOptions),
 		ctx:     ctx,
+		early:   mieruOpt.HandshakeMode == "HANDSHAKE_NO_WAIT",
 		pool:    mihomo_adapter.NewProxyPool(proxy, func() (C.ProxyAdapter, error) { return outbound.NewMieruBridge(mieruOpt) }),
 
 		logger: logger,
@@ -209,6 +212,18 @@ func buildMetadata(network C.NetWork, destination M.Socksaddr) *C.Metadata {
 
 var _ adapter.InterfaceUpdateListener = (*Outbound)(nil)
 
+func (h *Outbound) dialContext(lease *mihomo_adapter.Lease) context.Context {
+	if !h.early {
+		return lease.Context
+	}
+	record := lease.DeferHandshake()
+	return outbound.WithMieruHandshakeResult(lease.Context, func(err error) {
+		if err == nil || mieruHandshakeFailure(err) {
+			record(err != nil)
+		}
+	})
+}
+
 func (h *Outbound) InterfaceUpdated(context.Context) { h.pool.Reset() }
 
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
@@ -223,7 +238,7 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 			return nil, err
 		}
 		defer lease.Release()
-		conn, err := lease.Proxy().DialContext(lease.Context, buildMetadata(C.TCP, destination))
+		conn, err := lease.Proxy().DialContext(h.dialContext(lease), buildMetadata(C.TCP, destination))
 		release, err := lease.FinishStream(conn, err, mieruHandshakeFailure(err))
 		if err != nil {
 			return nil, err
@@ -251,7 +266,7 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 		return nil, err
 	}
 	defer lease.Release()
-	pc, err := lease.Proxy().ListenPacketContext(lease.Context, meta)
+	pc, err := lease.Proxy().ListenPacketContext(h.dialContext(lease), meta)
 	release, err := lease.FinishStream(pc, err, mieruHandshakeFailure(err))
 	if err != nil {
 		return nil, err
@@ -379,5 +394,5 @@ func mieruHandshakeFailure(err error) bool {
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "failed to read socks5 connection response from the server:") &&
-		(strings.HasSuffix(msg, "TIMEOUT") || strings.HasSuffix(msg, "EOF"))
+		(strings.HasSuffix(msg, "TIMEOUT") || strings.HasSuffix(msg, "EOF") || errors.Is(err, context.DeadlineExceeded))
 }

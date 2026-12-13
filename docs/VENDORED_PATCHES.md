@@ -34,7 +34,7 @@ NekoPro vendors upstream `SagerNet/sing-box` (`v1.14.8`) and `MetaCubeX/mihomo` 
   - VLESS-XHTTP (`splithttp`) outbound adapter backed by mihomo XHTTP transport (`DialerForAPI`, `BasicOption.Resolver`, UDP `TargetResolver`, REALITY, XMUX `extra`, PEM/Base64 ECH with per-outbound `Resolver`, uTLS with fail-closed `parseFingerprintStrict`, and `options.Certificate` mapped to isolated `CustomCAOnly` server `CustomCA` with upfront PEM validation rather than client mTLS).
   - Also carries VLESS Encryption (`encryption`) and a `network: tcp` mode so VLESS Encryption nodes on raw TCP use the mihomo VLESS client; other networks are rejected.
 - `protocol/masque/`:
-  - Cloudflare WARP / MASQUE (CONNECT-IP over HTTP/3) outbound adapter backed by mihomo MASQUE outbound (`DialerForAPI`, `BasicOption.Resolver` for QUIC server domain resolution, `MasqueOption.TargetResolver` for instance-scoped remote/local DNS resolution, and `sync.Once` lifecycle cleanup).
+  - Cloudflare WARP / MASQUE (CONNECT-IP over HTTP/3) outbound adapter backed by mihomo MASQUE outbound (`DialerForAPI`, `BasicOption.Resolver` for QUIC server domain resolution, `MasqueOption.TargetResolver` for instance-scoped remote/local DNS resolution, and generation-based client replacement on network changes).
 - `protocol/mieru/`:
   - Built-in Mieru outbound adapter backed by mihomo Mieru outbound, with per-outbound `options.DomainResolver` / `ResolveDialer` (rejecting FakeIP transports), UDP `TargetResolver`, `"ip4"`/`"ip6"` filtering wired into `MieruBridgeOption.Resolver`, colon-to-hyphen port-range normalization, uppercase enum normalization for `multiplexing`/`handshake_mode`, and deferred protect-hook release inside background `proxy.Close()` teardown.
 - `nekoutils/` & `protocol/group/selector.go`:
@@ -53,7 +53,8 @@ NekoPro vendors upstream `SagerNet/sing-box` (`v1.14.8`) and `MetaCubeX/mihomo` 
 - `adapter/outbound/base.go`, `masque.go`, `vless.go`, `ech.go`:
   - Added optional `BasicOption.Resolver` / `BaseOption.Resolver` (propagated via `Base.DialOptions()` -> `dialer.WithResolver(...)`), `ECHOptions.Resolver`, PEM/multi-line Base64 normalization in `ECHOptions.Parse()`, `VlessOption.CustomCA` / `CustomCAOnly` / `XHTTPDownloadSettings.CustomCA`, MTU validation, in-tunnel IP-literal DoH/H3 bootstrap collection, `system`/`dhcp` rejection under `remote-dns-resolve`, and full `outbound.Close()` error-path cleanup in `NewMasque`.
   - Added optional `MasqueOption.TargetResolver` / `Masque.targetResolver` so MASQUE target lookups (`remote-dns-resolve == false`) use the owning instance's DNS router instead of global `resolver.DefaultResolver`.
-- `adapter/outbound/mieru_bridge.go` keeps Android integration separate from unmodified upstream `adapter/outbound/mieru.go` (Mihomo v1.19.35).
+- `adapter/outbound/mieru_bridge.go` and `mieru_session.go` keep Android integration separate from unmodified upstream `adapter/outbound/mieru.go` (Mihomo v1.19.35).
+  - The bridge uses the upstream client configuration validator, public NewClientMuxFromProfile and SOCKS request/response codecs. It owns each handshake so cancellation closes the affected session even during a partial response. NO_WAIT reports lazy handshake completion to the originating generation.
   - Applied configured UDP `MTU` to `mieruclient.ClientConfig.Profile.Mtu` (TCP unaffected).
   - Added optional `MieruBridgeOption.Resolver` (`mierucommon.DNSResolver`) for per-outbound server and UDP target domain resolution.
 

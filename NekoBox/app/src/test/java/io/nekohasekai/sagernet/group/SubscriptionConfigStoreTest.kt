@@ -28,6 +28,33 @@ class SubscriptionConfigStoreTest {
     val tempFolder = TemporaryFolder()
 
     @Test
+    fun editorRejectsRefreshDuringDownloadAndAllowsSubsequentOwnWrites() = runBlocking {
+        val store = SubscriptionConfigFileStore(tempFolder.newFolder("editor"))
+        val coordinator = SubscriptionCommitCoordinator()
+        val id = 9L
+        store.save(id, "first", "ua", updatedAtMs = 100L)
+        val before = store.snapshotToken(id)
+        store.save(id, "refresh", "ua", updatedAtMs = 100L)
+        var commits = 0
+        suspend fun applyDraft(token: SubscriptionSnapshotToken, text: String) {
+            coordinator.commitLocalEditAtomically(
+                store, id, text, expectedVersion = token.revision to token.updatedAtMs,
+            ) { commitDisk ->
+                commits++
+                commitDisk()
+            }
+        }
+        val conflict = runCatching { applyDraft(before, "stale") }.exceptionOrNull()
+        assertTrue(conflict is IllegalStateException)
+        assertEquals(0, commits)
+        assertEquals("refresh", store.read(id)?.content)
+        applyDraft(store.snapshotToken(id), "edit 1")
+        applyDraft(store.snapshotToken(id), "edit 2")
+        assertEquals(2, commits)
+        assertEquals("edit 2", store.read(id)?.content)
+    }
+
+    @Test
     fun savesReadsAndDeletesSubscriptionConfigAtomically() {
         val store = SubscriptionConfigFileStore(tempFolder.newFolder("sub_configs"))
         val sampleYaml = """

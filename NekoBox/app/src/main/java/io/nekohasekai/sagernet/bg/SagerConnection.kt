@@ -87,9 +87,10 @@ class SagerConnection internal constructor(
             override fun stateChanged(state: Int, profileName: String?, msg: String?) {
                 if (state < 0) return // skip private
                 val s = BaseService.State.values().getOrNull(state) ?: return
-                DataStore.serviceState = s
                 val callback = callback ?: return
                 mainDispatcher {
+                    if (serviceCallback !== this || this@SagerConnection.callback !== callback) return@mainDispatcher
+                    DataStore.serviceState = s
                     callback.stateChanged(s, profileName, msg)
                 }
             }
@@ -97,6 +98,7 @@ class SagerConnection internal constructor(
             override fun cbSpeedUpdate(stats: SpeedDisplayData) {
                 val callback = callback ?: return
                 mainDispatcher {
+                    if (serviceCallback !== this || this@SagerConnection.callback !== callback) return@mainDispatcher
                     callback.cbSpeedUpdate(stats)
                 }
             }
@@ -104,6 +106,7 @@ class SagerConnection internal constructor(
             override fun cbTrafficUpdate(stats: TrafficData) {
                 val callback = callback ?: return
                 mainDispatcher {
+                    if (serviceCallback !== this || this@SagerConnection.callback !== callback) return@mainDispatcher
                     callback.cbTrafficUpdate(stats)
                 }
             }
@@ -111,6 +114,7 @@ class SagerConnection internal constructor(
             override fun cbSelectorUpdate(id: Long) {
                 val callback = callback ?: return
                 mainDispatcher {
+                    if (serviceCallback !== this || this@SagerConnection.callback !== callback) return@mainDispatcher
                     callback.cbSelectorUpdate(id)
                 }
             }
@@ -118,13 +122,15 @@ class SagerConnection internal constructor(
             override fun missingPlugin(profileName: String, pluginName: String) {
                 val callback = callback ?: return
                 mainDispatcher {
+                    if (serviceCallback !== this || this@SagerConnection.callback !== callback) return@mainDispatcher
                     callback.missingPlugin(profileName, pluginName)
                 }
             }
 
         }
 
-    private val serviceCallback: ISagerNetServiceCallback by lazy { callbackFactory(this) }
+    @Volatile
+    private var serviceCallback: ISagerNetServiceCallback? = null
 
     @Volatile
     private var binder: IBinder? = null
@@ -148,7 +154,7 @@ class SagerConnection internal constructor(
     fun updateConnectionId(id: Int) {
         connectionId = id
         try {
-            service?.registerCallback(serviceCallback, id)
+            serviceCallback?.let { service?.registerCallback(it, id) }
         } catch (e: RemoteException) {
             Logs.w(e)
         } catch (e: Exception) {
@@ -166,6 +172,7 @@ class SagerConnection internal constructor(
         service: ISagerNetService,
         isRemoteError: (Throwable) -> Boolean = { it is RemoteException },
     ) {
+        unregisterCallback()
         // Unlink any stale death recipient from a prior bind before rebinding.
         unlinkDeathRecipient(this.binder, this.deathRecipient)
         this.deathRecipient = null
@@ -180,8 +187,9 @@ class SagerConnection internal constructor(
                 linkedRecipient = recipient
                 this.deathRecipient = recipient
             }
-            check(!callbackRegistered)
-            service.registerCallback(serviceCallback, connectionId)
+            val registration = callbackFactory(this)
+            serviceCallback = registration
+            service.registerCallback(registration, connectionId)
             callbackRegistered = true
         } catch (t: Throwable) {
             if (!isRemoteError(t)) throw t
@@ -190,6 +198,7 @@ class SagerConnection internal constructor(
             this.service = null
             this.binder = null
             callbackRegistered = false
+            serviceCallback = null
             if (connectionId == CONNECTION_ID_RESTART_BG) {
                 // BaseService.Binder.registerCallback synchronously exits :bg for CONNECTION_ID_RESTART_BG,
                 // intentionally triggering DeadObjectException. Still notify RestartCallback to rebirth the app.
@@ -197,6 +206,7 @@ class SagerConnection internal constructor(
                 return
             }
             Logs.w(t)
+            callback?.onServiceDisconnected()
             return
         }
         callback?.onServiceConnected(service)
@@ -223,21 +233,26 @@ class SagerConnection internal constructor(
     }
 
     internal fun onBinderDied(deadBinder: IBinder) {
-        if (this.binder !== deadBinder) return
-        unlinkDeathRecipient(deadBinder, deathRecipient)
-        deathRecipient = null
-        this.binder = null
-        service = null
-        callbackRegistered = false
-        if (!restartingApp) {
-            callback?.also { mainDispatcher { it.onBinderDied() } }
+        // Serialize with ServiceConnection callbacks. A replacement may have
+        // arrived while the death notification was waiting on the main thread.
+        mainDispatcher {
+            if (binder !== deadBinder) return@mainDispatcher
+            unlinkDeathRecipient(deadBinder, deathRecipient)
+            deathRecipient = null
+            binder = null
+            service = null
+            serviceCallback = null
+            callbackRegistered = false
+            if (!restartingApp) callback?.onBinderDied()
         }
     }
 
     private fun unregisterCallback() {
         val service = service
-        if (service != null && callbackRegistered) try {
-            service.unregisterCallback(serviceCallback)
+        val registration = serviceCallback
+        serviceCallback = null
+        if (service != null && registration != null && callbackRegistered) try {
+            service.unregisterCallback(registration)
         } catch (_: RemoteException) {
         }
         callbackRegistered = false

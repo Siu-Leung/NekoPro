@@ -135,3 +135,28 @@ func TestRotationDrainsHealthyStreams(t *testing.T) {
 		}
 	}
 }
+
+func TestDeferredRepliesDriveRotation(t *testing.T) {
+	old := &poolStub{closed: make(chan struct{})}
+	pool := NewProxyPool(old, nil)
+	defer pool.Close(time.Second)
+	for _, failed := range []bool{true, false, true, true} {
+		l, err := pool.Acquire(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		report := l.DeferHandshake()
+		release, err := l.FinishStream(nil, nil, false)
+		l.Release()
+		if err != nil {
+			t.Fatal(err)
+		}
+		report(failed)
+		release()
+	}
+	select {
+	case <-old.closed:
+	case <-time.After(time.Second):
+		t.Fatal("lazy failures did not retire client")
+	}
+}

@@ -88,7 +88,7 @@ func (f *speedTestFixture) config(t *testing.T, mode string) speedTestConfig {
 	t.Helper()
 	config, err := newSpeedTestConfig(
 		mode,
-		150,
+		500, // Allow local discovery and fallback under race instrumentation.
 		f.server.URL+"/servers-primary",
 		f.server.URL+"/servers-fallback",
 		f.server.URL+"/simple.bin",

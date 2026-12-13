@@ -53,7 +53,7 @@ func NewMieruBridge(option MieruBridgeOption) (*MieruBridge, error) {
 		}
 	}
 	lifetime, cancel := context.WithCancel(context.Background())
-	session := &mieruBridgeClient{Client: m.client, resolver: option.Resolver, lifetime: lifetime, cancel: cancel}
+	session := &mieruBridgeClient{Client: &sessionClient{Client: m.client}, resolver: option.Resolver, lifetime: lifetime, cancel: cancel}
 	m.client = session
 	return &MieruBridge{Mieru: m, session: session}, nil
 }
@@ -74,10 +74,8 @@ func (c *mieruBridgeClient) Store(cfg *mieruclient.ClientConfig) error {
 	return c.Client.Store(cfg)
 }
 
-// The client API does not expose a session until its SOCKS handshake has
-// completed. Detach a cancelled caller while retaining ownership of any late
-// result. Stop must run after underlay creation, or a late underlay can be
-// registered on an already stopped mux (mieru v3.40.0).
+// A late underlay must not be registered after Stop. Detach cancelled
+// callers while retaining ownership until the mux finishes creating it.
 func (c *mieruBridgeClient) DialContext(ctx context.Context, addr net.Addr) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -123,9 +121,6 @@ func (c *mieruBridgeClient) DialContext(ctx context.Context, addr net.Addr) (net
 			}
 			return nil, ctx.Err()
 		}
-		if early, ok := r.conn.(interface{ NeedHandshake() bool }); ok && early.NeedHandshake() {
-			return &mieruEarlyConn{Conn: r.conn}, nil
-		}
 		return r.conn, r.err
 	case <-ctx.Done():
 		if c.closed.Load() {
@@ -144,29 +139,80 @@ type mieruEarlyConn struct {
 	err          error
 	mu           sync.Mutex
 	readDeadline time.Time
+	request      []byte
+	report       func(error)
+	timer        *time.Timer
+	abort        context.CancelFunc
 }
 
 func (c *mieruEarlyConn) SetReadDeadline(t time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.readDeadline = t
+	c.updateDeadline(t)
 	return c.Conn.SetReadDeadline(t)
 }
 
 func (c *mieruEarlyConn) SetDeadline(t time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.readDeadline = t
+	c.updateDeadline(t)
 	return c.Conn.SetDeadline(t)
+}
+
+// Session.Read does not resample an updated deadline during a blocking read.
+func (c *mieruEarlyConn) updateDeadline(t time.Time) {
+	c.readDeadline = t
+	if c.timer != nil {
+		c.timer.Stop()
+		c.timer = nil
+	}
+	if c.abort == nil || t.IsZero() {
+		return
+	}
+	if !t.After(time.Now()) {
+		c.abort()
+		return
+	}
+	c.timer = time.AfterFunc(time.Until(t), func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.abort != nil && c.readDeadline.Equal(t) {
+			c.abort()
+		}
+	})
 }
 
 func (c *mieruEarlyConn) handshake(b []byte) (n int, first bool) {
 	c.once.Do(func() {
 		first = true
-		n, c.err = c.Conn.Write(b)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 		c.mu.Lock()
+		c.abort = cancel
+		c.updateDeadline(c.readDeadline)
+		c.mu.Unlock()
+		c.err = exchangeMieruReply(ctx, c.Conn, append(c.request, b...))
+		c.mu.Lock()
+		c.abort = nil
+		if c.timer != nil {
+			c.timer.Stop()
+			c.timer = nil
+		}
+		if ctx.Err() != nil {
+			c.err = context.DeadlineExceeded
+		}
 		_ = c.Conn.SetReadDeadline(c.readDeadline)
 		c.mu.Unlock()
+		if c.report != nil {
+			c.report(c.err)
+			c.report = nil
+		}
+		c.request = nil
+		if c.err == nil {
+			n = len(b)
+		} else {
+			_ = c.Conn.Close()
+		}
 	})
 	return
 }

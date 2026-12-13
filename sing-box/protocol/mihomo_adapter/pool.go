@@ -121,6 +121,7 @@ func (p *ProxyPool) Close(timeout time.Duration) error {
 }
 
 type Lease struct {
+	deferredHandshake bool
 	*generation
 	pool    *ProxyPool
 	Context context.Context
@@ -179,6 +180,31 @@ func (l *Lease) FinishStream(conn io.Closer, err error, transportFailure bool) (
 	}), nil
 }
 
+// DeferHandshake accounts for lazy transports whose dial returns before the
+// server replies. Do not retain the request context for the life of the stream.
+func (l *Lease) DeferHandshake() func(bool) {
+	l.deferredHandshake = true
+	p, g := l.pool, l.generation
+	return func(failed bool) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.current == g {
+			p.recordHandshakeLocked(failed)
+		}
+	}
+}
+
+func (p *ProxyPool) recordHandshakeLocked(failed bool) {
+	if !failed {
+		p.current.failures = 0
+		return
+	}
+	p.current.failures++
+	if p.current.failures >= 2 {
+		p.retireLocked(true)
+	}
+}
+
 func (l *Lease) finish(conn io.Closer, err error, transportFailure, track bool) error {
 	p := l.pool
 	p.mu.Lock()
@@ -187,12 +213,11 @@ func (l *Lease) finish(conn io.Closer, err error, transportFailure, track bool) 
 	} else if ctxErr := l.Context.Err(); ctxErr != nil {
 		err = ctxErr
 	} else if transportFailure {
-		l.failures++
-		if l.failures >= 2 {
-			p.retireLocked(true)
-		}
+		p.recordHandshakeLocked(true)
 	} else if err == nil {
-		l.failures = 0
+		if !l.deferredHandshake {
+			p.recordHandshakeLocked(false)
+		}
 		if track {
 			l.streams++
 		}
