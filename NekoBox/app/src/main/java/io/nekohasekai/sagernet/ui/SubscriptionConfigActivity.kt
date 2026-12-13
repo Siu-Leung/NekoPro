@@ -302,7 +302,7 @@ class SubscriptionConfigActivity : ThemedActivity() {
                 finish()
                 return@launch
             }
-            if (!restoredUnsavedDraft) rememberBase(group, cached)
+            if (!restoredUnsavedDraft || baseRevision < 0L || baseSource == null) rememberBase(group, cached)
             updateMetaBanner(group, cached)
             if (restoredUnsavedDraft || hasUnsavedEdits) {
                 return@launch
@@ -315,7 +315,7 @@ class SubscriptionConfigActivity : ThemedActivity() {
             } else {
                 val link = group.subscription?.link.orEmpty()
                 val updateWhenConnectedOnly = group.subscription?.updateWhenConnectedOnly == true
-                val connected = DataStore.serviceState.connected
+                val connected = io.nekohasekai.sagernet.bg.ServiceStateObserver.resolveCurrentState().connected
                 if (shouldAutoFetchSubscriptionConfig(link, updateWhenConnectedOnly, connected)) {
                     // Automatically download the raw configuration on first open if allowed.
                     fetchRemoteSubscriptionConfig(preferredUserAgents = null, isAutoLoad = true)
@@ -411,7 +411,7 @@ class SubscriptionConfigActivity : ThemedActivity() {
                     savedManualDns = savedState.first
                     hasAdoptedDns = savedState.second
                     publishActivityResultIfNeeded()
-                    if (DataStore.serviceState.connected) {
+                    if (io.nekohasekai.sagernet.bg.ServiceStateObserver.resolveCurrentState().connected) {
                         SagerNet.reloadService()
                     }
                     Toast.makeText(
@@ -443,9 +443,9 @@ class SubscriptionConfigActivity : ThemedActivity() {
                     return@launch
                 }
                 val customUa = group.subscription?.customUserAgent?.trim()?.takeIf { it.isNotEmpty() }
-                val forceProxy = io.nekohasekai.sagernet.bg.ServiceStateObserver.awaitState().connected
+                val forceProxy = io.nekohasekai.sagernet.bg.ServiceStateObserver.awaitReadyForRequest()
                 if (isAutoLoad) {
-                    val (body, stored) = withContext(Dispatchers.IO) {
+                    val (body, stored, seeded) = withContext(Dispatchers.IO) {
                         val preToken = SubscriptionConfigStore.snapshotToken(groupId)
                         val (fetchedBody, winningUa) = RawUpdater.fetchSubscriptionConfigText(
                             link = link,
@@ -453,16 +453,26 @@ class SubscriptionConfigActivity : ThemedActivity() {
                             forceProxy = forceProxy,
                             customUserAgent = if (preferredUserAgents == null) customUa else null,
                         )
-                        RawUpdater.commitCoordinator.seedInspectionCacheIfEmpty(
+                        val canSeed = withContext(Dispatchers.Main.immediate) {
+                            !isFinishing && !isDestroyed && canPopulateAutoLoadedConfig(
+                                hasUnsavedEdits, restoredUnsavedDraft, startEditGeneration, editorEditGeneration,
+                            )
+                        }
+                        val seeded = canSeed && RawUpdater.commitCoordinator.seedInspectionCacheIfEmpty(
                             store = SubscriptionConfigStore.fileStore,
                             groupId = groupId,
                             preInspectToken = preToken,
                             content = fetchedBody,
                             userAgent = winningUa,
                         )
-                        fetchedBody to SubscriptionConfigStore.read(groupId)
+                        Triple(fetchedBody, SubscriptionConfigStore.read(groupId), seeded)
                     }
                     if (!isFinishing && !isDestroyed) {
+                        // Advance only over our own first inspection write. Never
+                        // adopt a different revision written by a concurrent refresh.
+                        if (seeded && baseRevision == 0L && stored?.revision == 1L &&
+                            stored.content == body && sourceDigest(group).contentEquals(baseSource)
+                        ) rememberBase(group, stored)
                         updateMetaBanner(group, stored)
                         if (canPopulateAutoLoadedConfig(
                                 hasUnsavedEdits = hasUnsavedEdits,
@@ -534,18 +544,20 @@ class SubscriptionConfigActivity : ThemedActivity() {
         updateWhenConnectedOnly: Boolean,
         preferredUserAgents: List<String>?,
     ) {
-        if (isFinishing || isDestroyed) return
-        val connected = DataStore.serviceState.connected
-        if (requiresSubscriptionFetchConfirmation(link, updateWhenConnectedOnly, connected)) {
-            MaterialAlertDialogBuilder(this@SubscriptionConfigActivity)
-                .setMessage(R.string.update_subscription_warning)
-                .setPositiveButton(android.R.string.ok) { _, _ ->
-                    fetchRemoteSubscriptionConfig(preferredUserAgents, isAutoLoad = false)
-                }
-                .setNegativeButton(android.R.string.cancel, null)
-                .show()
-        } else {
-            fetchRemoteSubscriptionConfig(preferredUserAgents, isAutoLoad = false)
+        lifecycleScope.launch {
+            if (isFinishing || isDestroyed) return@launch
+            val connected = io.nekohasekai.sagernet.bg.ServiceStateObserver.resolveCurrentState().connected
+            if (requiresSubscriptionFetchConfirmation(link, updateWhenConnectedOnly, connected)) {
+                MaterialAlertDialogBuilder(this@SubscriptionConfigActivity)
+                    .setMessage(R.string.update_subscription_warning)
+                    .setPositiveButton(android.R.string.ok) { _, _ ->
+                        fetchRemoteSubscriptionConfig(preferredUserAgents, isAutoLoad = false)
+                    }
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .show()
+            } else {
+                fetchRemoteSubscriptionConfig(preferredUserAgents, isAutoLoad = false)
+            }
         }
     }
 
@@ -615,7 +627,7 @@ class SubscriptionConfigActivity : ThemedActivity() {
         lifecycleScope.launch {
             var shouldFinish = false
             try {
-                val (committedCount, updatedHasAdoptedDns) = withContext(Dispatchers.IO) {
+                val (committedCount, updatedGroup, savedSnapshot) = withContext(Dispatchers.IO) {
                     val group = SagerDatabase.groupDao.getById(groupId)
                         ?: error("Subscription group no longer exists")
                     check(sourceDigest(group).contentEquals(baseSource)) { "Subscription source changed; reopen the editor" }
@@ -623,10 +635,13 @@ class SubscriptionConfigActivity : ThemedActivity() {
                         group, editedText, byUser = true, expectedVersion = baseRevision to baseTimestamp,
                     )
                     val updatedGroup = SagerDatabase.groupDao.getById(groupId) ?: group
-                    count to !updatedGroup.subscription?.adoptedNodeDns.isNullOrBlank()
+                    Triple(count, updatedGroup, SubscriptionConfigStore.read(groupId))
                 }
                 adoptedDnsUpdated = true
-                hasAdoptedDns = updatedHasAdoptedDns
+                hasAdoptedDns = !updatedGroup.subscription?.adoptedNodeDns.isNullOrBlank()
+                if (savedSnapshot?.revision == baseRevision + 1L && savedSnapshot.content == editedText &&
+                    sourceDigest(updatedGroup).contentEquals(baseSource)
+                ) rememberBase(updatedGroup, savedSnapshot)
                 publishActivityResultIfNeeded()
                 val finalized = finalizeEditedConfigSave(
                     saveGeneration = saveGeneration,

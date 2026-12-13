@@ -380,10 +380,11 @@ class AssetsActivity : ThemedActivity() {
         val repo = ruleProvider.repoByFileName[fileName]
             ?: error("Unsupported asset: $fileName")
 
+        val useProxy = io.nekohasekai.sagernet.bg.ServiceStateObserver.awaitReadyForRequest()
         val client = Libcore.newHttpClient().apply {
             modernTLS()
             keepAlive()
-            if (DataStore.serviceState.started) {
+            if (useProxy) {
                 forceSocks5(DataStore.mixedPort)
             }
         }

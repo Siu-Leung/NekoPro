@@ -9,8 +9,8 @@ import io.nekohasekai.sagernet.SagerNet
 class ProxyService : Service(), BaseService.Interface {
     override val data = BaseService.Data(this)
     override val tag: String get() = "SagerNetProxyService"
-    override fun createNotification(profileName: String): ServiceNotification =
-        ServiceNotification(this, profileName, "service-proxy", true)
+    override fun createNotification(profileName: String, notificationId: Int): ServiceNotification =
+        ServiceNotification(this, profileName, "service-proxy", true, notificationId)
 
     override var wakeLock: PowerManager.WakeLock? = null
     override var upstreamInterfaceName: String? = null

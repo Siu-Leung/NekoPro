@@ -81,8 +81,8 @@ object ProfileManager {
         val referencedGroupIds: Set<Long>,
     )
 
-    internal fun collectActiveServiceGraphDependencies(): ActiveServiceGraphDependencies? {
-        if (!DataStore.serviceState.canStop) return null
+    internal suspend fun collectActiveServiceGraphDependencies(): ActiveServiceGraphDependencies? {
+        if (!io.nekohasekai.sagernet.bg.ServiceStateObserver.resolveCurrentState().canStop) return null
         val currentId = DataStore.currentProfile
         val selectedId = DataStore.selectedProxy
         val activeIds = buildSet {
@@ -213,9 +213,7 @@ object ProfileManager {
             latest
         } ?: return false
         iterator { onUpdated(row, false) }
-        if (row.id == DataStore.selectedProxy) {
-            io.nekohasekai.sagernet.SagerNet.stopService()
-        } else if (deps != null && (row.id in deps.referencedProfileIds ||
+        if (deps != null && (row.id == DataStore.selectedProxy || row.id in deps.referencedProfileIds ||
                 deps.activeGroupIsSelector && row.groupId == deps.activeGroupId)) {
             io.nekohasekai.sagernet.SagerNet.reloadService()
         }
@@ -295,14 +293,14 @@ object ProfileManager {
         // chain without user consent. ConfigBuilder.resolveChainHops fails closed with an explicit missing-hop
         // error until the user reconfigures the chain or group settings.
 
-        if (triggerReloadIfActiveAffected && DataStore.serviceState.canStop) {
-            val deps = collectActiveServiceGraphDependencies()
+        if (triggerReloadIfActiveAffected) {
+            val deps = collectActiveServiceGraphDependencies() ?: return enabledRulesAffected
             val activeCleared = DataStore.selectedProxy == 0L ||
-                (deps != null && positiveIds.any { it in deps.activeProfileIds })
+                positiveIds.any { it in deps.activeProfileIds }
             val affectsSelectorMembership =
-                deps != null && deps.activeGroupIsSelector && affectedGroupIds.contains(deps.activeGroupId)
+                deps.activeGroupIsSelector && affectedGroupIds.contains(deps.activeGroupId)
             val affectsReferencedHops =
-                deps != null && positiveIds.any { it in deps.referencedProfileIds }
+                positiveIds.any { it in deps.referencedProfileIds }
             if (activeCleared || enabledRulesAffected || affectsSelectorMembership || affectsReferencedHops) {
                 io.nekohasekai.sagernet.SagerNet.reloadService(
                     io.nekohasekai.sagernet.bg.ReloadReason.CoreConfigChanged

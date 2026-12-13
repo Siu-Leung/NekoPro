@@ -705,6 +705,7 @@ fun buildConfig(
                 tag = TAG_PROXY
                 default_ = tagMap[proxy.id]
                 outbounds = selectorOutbounds
+                interrupt_exist_connections = true
             })
         } else {
             buildChain(0, proxy)

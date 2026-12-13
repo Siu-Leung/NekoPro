@@ -62,10 +62,7 @@ class TileService : BaseTileService(), SagerConnection.Callback {
         selectorUpdateJob?.cancel()
         val job = runOnIoDispatcher {
             val profile = SagerDatabase.proxyDao.getById(id) ?: return@runOnIoDispatcher
-            val title = io.nekohasekai.sagernet.ipinfo.AddressRedactor.beanTitle(
-                profile.requireBean(),
-                io.nekohasekai.sagernet.database.DataStore.hideNodeAddress,
-            )
+            val title = ServiceNotification.genTitle(profile)
             runOnMainDispatcher {
                 if (connection.service != null && currentServiceState == BaseService.State.Connected) {
                     updateTile(BaseService.State.Connected, title)

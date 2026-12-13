@@ -347,3 +347,63 @@ func TestMieruFailedHandshakeClosesSession(t *testing.T) {
 		}
 	}
 }
+
+func TestMieruCancellationReturnsBeforeLateHandshake(t *testing.T) {
+	m, fake := newTestMieruWithFakeClient(t, &blockingUDPResolver{})
+	started, release := make(chan struct{}), make(chan struct{})
+	fake.dialHook = func() { close(started); <-release }
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.DialContext(ctx, &C.Metadata{NetWork: C.TCP, DstIP: netip.MustParseAddr("192.0.2.1"), DstPort: 443})
+		done <- err
+	}()
+	<-started
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("dial returned %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Error("cancelled request still blocked behind SOCKS response")
+	}
+	close(release)
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type earlyConnStub struct {
+	net.Conn
+	initiated chan struct{}
+}
+
+func (c *earlyConnStub) Write(p []byte) (int, error) {
+	close(c.initiated)
+	_ = c.Conn.SetReadDeadline(time.Time{})
+	return len(p), nil
+}
+func TestMieruReadFirstStartsHandshakeAndRestoresDeadline(t *testing.T) {
+	left, right := net.Pipe()
+	defer left.Close()
+	defer right.Close()
+	stub := &earlyConnStub{left, make(chan struct{})}
+	conn := &mieruEarlyConn{Conn: stub}
+	_ = conn.SetDeadline(time.Now().Add(40 * time.Millisecond))
+	done := make(chan error, 1)
+	go func() { _, err := conn.Read(make([]byte, 1)); done <- err }()
+	select {
+	case err := <-done:
+		if e, ok := err.(net.Error); !ok || !e.Timeout() {
+			t.Fatalf("read: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("read-first handshake lost deadline")
+	}
+	select {
+	case <-stub.initiated:
+	default:
+		t.Fatal("missing handshake")
+	}
+}

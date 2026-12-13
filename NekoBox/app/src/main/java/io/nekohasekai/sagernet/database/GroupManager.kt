@@ -119,7 +119,7 @@ object GroupManager {
         if (group.type == GroupType.SUBSCRIPTION || previous?.type == GroupType.SUBSCRIPTION) {
             SubscriptionUpdater.reconfigureUpdater()
         }
-        if (metaChanged && DataStore.serviceState.canStop) {
+        if (metaChanged) {
             val deps = ProfileManager.collectActiveServiceGraphDependencies()
             if (deps != null && (group.id == deps.activeGroupId || group.id in deps.referencedGroupIds)) {
                 io.nekohasekai.sagernet.SagerNet.reloadService(

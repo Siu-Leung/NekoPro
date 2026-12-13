@@ -15,7 +15,6 @@ import io.nekohasekai.sagernet.ktx.app
 import io.nekohasekai.sagernet.ktx.runOnDefaultDispatcher
 import io.nekohasekai.sagernet.utils.PackageCache
 import libcore.BoxPlatformInterface
-import libcore.Libcore
 import libcore.NB4AInterface
 import libcore.TunClientAddresses
 import java.net.InetSocketAddress
@@ -93,11 +92,6 @@ class NativeInterface : BoxPlatformInterface, NB4AInterface {
             return
         }
         val service = DataStore.baseService ?: return
-        if (service.data.state == io.nekohasekai.sagernet.bg.BaseService.State.Connected) {
-            runOnDefaultDispatcher {
-                runCatching { Libcore.resetAllConnections(true) }.onFailure { Logs.w(it) }
-            }
-        }
         service.apply {
             runOnDefaultDispatcher {
                 var targetProxyRef: io.nekohasekai.sagernet.bg.proto.ProxyInstance? = null

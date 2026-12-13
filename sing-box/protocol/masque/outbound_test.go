@@ -79,6 +79,20 @@ func TestMasqueProtectHookLifecycleAndIdempotentClose(t *testing.T) {
 		t.Fatal("Start(StartStateInitialize) did not install protect hook")
 	}
 
+	old, err := out.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.InterfaceUpdated(ctx)
+	fresh, err := out.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if old.Proxy() == fresh.Proxy() || old.Finish(nil, nil, false) == nil || fresh.Finish(nil, nil, false) != nil {
+		t.Fatal("interface change did not isolate the old client")
+	}
+	old.Release()
+	fresh.Release()
 	if err := out.Close(); err != nil {
 		t.Fatalf("first Close: %v", err)
 	}
@@ -137,4 +151,3 @@ func TestMasqueL4ProxyAdvertisesTCPOnlyNetwork(t *testing.T) {
 		t.Fatalf("expected h3-l4proxy MASQUE networks [tcp], got %v", got)
 	}
 }
-

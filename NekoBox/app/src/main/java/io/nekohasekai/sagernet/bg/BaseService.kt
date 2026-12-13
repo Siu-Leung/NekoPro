@@ -12,7 +12,7 @@ import io.nekohasekai.sagernet.R
 import io.nekohasekai.sagernet.SagerNet
 import io.nekohasekai.sagernet.aidl.ISagerNetService
 import io.nekohasekai.sagernet.aidl.ISagerNetServiceCallback
-import io.nekohasekai.sagernet.bg.proto.MIERU_URL_TEST_MS
+import io.nekohasekai.sagernet.bg.proto.testBudget
 import io.nekohasekai.sagernet.bg.proto.ProxyInstance
 import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.database.ProxyEntity
@@ -232,12 +232,8 @@ class BaseService {
                 error("core not started")
             }
             try {
-                val tag = proxy.config.profileTagMap[proxy.activeProfileId]
-                val mieru = proxy.config.trafficMap[tag]?.any { it.mieruBean != null }
-                    ?: (proxy.profile.mieruBean != null)
-                return Libcore.urlTest(
-                    proxy.box, DataStore.connectionTestURL, if (mieru) MIERU_URL_TEST_MS else 3000
-                )
+                val timeout = proxy.config.testBudget(proxy.activeProfileId, 3000)
+                return Libcore.urlTest(proxy.box, DataStore.connectionTestURL, timeout)
             } catch (e: Exception) {
                 error(Protocols.sanitizeErrorMessage(e.readableMessage))
             }
@@ -268,7 +264,7 @@ class BaseService {
     interface Interface {
         val data: Data
         val tag: String
-        fun createNotification(profileName: String): ServiceNotification
+        fun createNotification(profileName: String, notificationId: Int = ServiceNotification.MAIN_ID): ServiceNotification
 
         fun onBind(intent: Intent): IBinder? =
             if (intent.action == Action.SERVICE) data.binder else null
@@ -548,7 +544,10 @@ class BaseService {
             val owner = DataStore.baseService
             if (owner != null && owner !== this) {
                 // Both service classes run on the same :bg main thread.
-                createNotification("").apply { showImmediate(); destroy() }
+                createNotification("", ServiceNotification.REJECTED_ID).apply {
+                    showImmediate()
+                    destroy()
+                }
                 (this as Service).stopSelf(startId)
                 return Service.START_NOT_STICKY
             }

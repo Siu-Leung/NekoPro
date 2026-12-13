@@ -162,7 +162,10 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 		conn = tracker.RoutedConnection(ctx, conn, metadata, selectedRule, selectedOutbound)
 	}
 	ctx = interrupt.ContextWithIsExternalConnection(ctx, true)
-	onClose = registerInterrupt(chain, conn, onClose)
+	onClose, err = registerInterrupt(chain, conn, onClose)
+	if err != nil {
+		return err
+	}
 	outbound := chain[len(chain)-1]
 	if outboundHandler, isHandler := outbound.(adapter.ConnectionHandler); isHandler {
 		outboundHandler.NewConnection(ctx, conn, metadata, onClose)
@@ -191,23 +194,46 @@ func resolveOutbound(outbound adapter.Outbound, network string) ([]adapter.Outbo
 	return chain, nil
 }
 
-func registerInterrupt(chain []adapter.Outbound, closer io.Closer, onClose N.CloseHandlerFunc) N.CloseHandlerFunc {
+type selectedConnectionGroup interface {
+	AttachSelectedConnection(adapter.Outbound, io.Closer) (func(), bool)
+}
+
+func attachInterrupts(chain []adapter.Outbound, closer io.Closer) ([]func(), bool) {
 	var removers []func()
-	for _, outbound := range chain {
-		group, isGroup := outbound.(adapter.OutboundGroup)
-		if !isGroup {
+	for i, outbound := range chain {
+		group, ok := outbound.(adapter.OutboundGroup)
+		if !ok {
 			continue
 		}
-		removers = append(removers, group.AttachConnection(closer))
+		if selected, ok := group.(selectedConnectionGroup); ok && i+1 < len(chain) {
+			remove, valid := selected.AttachSelectedConnection(chain[i+1], closer)
+			if !valid {
+				for _, detach := range removers {
+					detach()
+				}
+				return nil, false
+			}
+			removers = append(removers, remove)
+		} else {
+			removers = append(removers, group.AttachConnection(closer))
+		}
+	}
+	return removers, true
+}
+
+func registerInterrupt(chain []adapter.Outbound, closer io.Closer, onClose N.CloseHandlerFunc) (N.CloseHandlerFunc, error) {
+	removers, ok := attachInterrupts(chain, closer)
+	if !ok {
+		return onClose, net.ErrClosed
 	}
 	if len(removers) == 0 {
-		return onClose
+		return onClose, nil
 	}
-	return N.AppendClose(onClose, func(it error) {
+	return N.AppendClose(onClose, func(error) {
 		for _, remove := range removers {
 			remove()
 		}
-	})
+	}), nil
 }
 
 func (r *Router) RoutePacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext) error {
@@ -324,7 +350,10 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 		conn = newFakeIPNATPacketConn(bufio.NewNetPacketConn(conn), metadata.OriginDestination, metadata.Destination)
 	}
 	ctx = interrupt.ContextWithIsExternalConnection(ctx, true)
-	onClose = registerInterrupt(chain, conn, onClose)
+	onClose, err = registerInterrupt(chain, conn, onClose)
+	if err != nil {
+		return err
+	}
 	outbound := chain[len(chain)-1]
 	if outboundHandler, isHandler := outbound.(adapter.PacketConnectionHandler); isHandler {
 		outboundHandler.NewPacketConnection(ctx, conn, metadata, onClose)

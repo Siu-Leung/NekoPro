@@ -8,13 +8,13 @@ import io.nekohasekai.sagernet.bg.VpnService
 /** One immutable snapshot for the native stack and Android VPN builder. */
 internal data class AndroidTunSettings(val mtu: Int, val ipv6Mode: Int) {
     fun align(config: String): String {
-        val root = JsonParser.parseString(config).asJsonObject
+        val root = JsonParser.parseString(config).takeIf { it.isJsonObject }?.asJsonObject ?: return config
         val inbounds = root.get("inbounds")?.takeIf { it.isJsonArray } ?: return config
         var changed = false
         for (entry in inbounds.asJsonArray) {
             if (!entry.isJsonObject) continue
             val inbound = entry.asJsonObject
-            if (inbound.get("type")?.asString != "tun") continue
+            if (inbound.get("type")?.takeIf { it.isJsonPrimitive }?.asString != "tun") continue
             inbound.addProperty("mtu", mtu)
             inbound.remove("inet4_address")
             inbound.remove("inet6_address")

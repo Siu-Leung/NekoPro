@@ -206,9 +206,15 @@ class SagerConnection internal constructor(
         unregisterCallback()
         unlinkDeathRecipient(binder, deathRecipient)
         deathRecipient = null
-        callback?.onServiceDisconnected()
         service = null
         binder = null
+        callback?.onServiceDisconnected()
+    }
+
+    override fun onBindingDied(name: ComponentName?) {
+        onServiceDisconnected(name)
+        // Unlike a temporary disconnect, Android requires an explicit rebind.
+        if (!restartingApp) callback?.onBinderDied()
     }
 
     override fun binderDied() {
@@ -248,7 +254,12 @@ class SagerConnection internal constructor(
         val target = serviceClass
         boundClass = target
         val intent = Intent(context, target).setAction(Action.SERVICE)
-        context.bindService(intent, this, Context.BIND_AUTO_CREATE)
+        if (!context.bindService(intent, this, Context.BIND_AUTO_CREATE)) {
+            connectionActive = false
+            boundClass = null
+            this.callback = null
+            callback?.onServiceDisconnected()
+        }
     }
 
     fun disconnect(context: Context) {

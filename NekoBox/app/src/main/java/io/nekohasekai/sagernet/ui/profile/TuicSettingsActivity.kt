@@ -23,6 +23,7 @@ class TuicSettingsActivity : ProfileSettingsActivity<TuicBean>() {
         DataStore.serverPassword = token!!
         DataStore.serverALPN = alpn!!
         DataStore.serverCertificates = caText!!
+        DataStore.serverPinnedCertChainSha256 = pinnedPeerCertificateSha256.orEmpty()
         DataStore.serverUDPRelayMode = udpRelayMode!!
         DataStore.serverCongestionController = congestionController!!
         DataStore.serverDisableSNI = disableSNI!!
@@ -39,6 +40,7 @@ class TuicSettingsActivity : ProfileSettingsActivity<TuicBean>() {
         token = DataStore.serverPassword
         alpn = DataStore.serverALPN
         caText = DataStore.serverCertificates
+        pinnedPeerCertificateSha256 = DataStore.serverPinnedCertChainSha256.trim()
         udpRelayMode = DataStore.serverUDPRelayMode
         congestionController = DataStore.serverCongestionController
         disableSNI = DataStore.serverDisableSNI

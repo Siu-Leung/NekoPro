@@ -36,7 +36,7 @@ NekoPro vendors upstream `SagerNet/sing-box` (`v1.14.8`) and `MetaCubeX/mihomo` 
 - `protocol/masque/`:
   - Cloudflare WARP / MASQUE (CONNECT-IP over HTTP/3) outbound adapter backed by mihomo MASQUE outbound (`DialerForAPI`, `BasicOption.Resolver` for QUIC server domain resolution, `MasqueOption.TargetResolver` for instance-scoped remote/local DNS resolution, and `sync.Once` lifecycle cleanup).
 - `protocol/mieru/`:
-  - Built-in Mieru outbound adapter backed by mihomo Mieru outbound, with per-outbound `options.DomainResolver` / `ResolveDialer` (rejecting FakeIP transports), UDP `TargetResolver`, `"ip4"`/`"ip6"` filtering wired into `MieruOption.Resolver`, colon-to-hyphen port-range normalization, uppercase enum normalization for `multiplexing`/`handshake_mode`, and deferred protect-hook release inside background `proxy.Close()` teardown.
+  - Built-in Mieru outbound adapter backed by mihomo Mieru outbound, with per-outbound `options.DomainResolver` / `ResolveDialer` (rejecting FakeIP transports), UDP `TargetResolver`, `"ip4"`/`"ip6"` filtering wired into `MieruBridgeOption.Resolver`, colon-to-hyphen port-range normalization, uppercase enum normalization for `multiplexing`/`handshake_mode`, and deferred protect-hook release inside background `proxy.Close()` teardown.
 - `nekoutils/` & `protocol/group/selector.go`:
   - NekoBox selector callback bridge (`Selector_OnProxySelected`, loaded atomically into local before invocation) and GeoIP/GeoSite rule-set integration hooks.
 
@@ -53,9 +53,9 @@ NekoPro vendors upstream `SagerNet/sing-box` (`v1.14.8`) and `MetaCubeX/mihomo` 
 - `adapter/outbound/base.go`, `masque.go`, `vless.go`, `ech.go`:
   - Added optional `BasicOption.Resolver` / `BaseOption.Resolver` (propagated via `Base.DialOptions()` -> `dialer.WithResolver(...)`), `ECHOptions.Resolver`, PEM/multi-line Base64 normalization in `ECHOptions.Parse()`, `VlessOption.CustomCA` / `CustomCAOnly` / `XHTTPDownloadSettings.CustomCA`, MTU validation, in-tunnel IP-literal DoH/H3 bootstrap collection, `system`/`dhcp` rejection under `remote-dns-resolve`, and full `outbound.Close()` error-path cleanup in `NewMasque`.
   - Added optional `MasqueOption.TargetResolver` / `Masque.targetResolver` so MASQUE target lookups (`remote-dns-resolve == false`) use the owning instance's DNS router instead of global `resolver.DefaultResolver`.
-- `adapter/outbound/mieru.go`:
+- `adapter/outbound/mieru_bridge.go` keeps Android integration separate from unmodified upstream `adapter/outbound/mieru.go` (Mihomo v1.19.35).
   - Applied configured UDP `MTU` to `mieruclient.ClientConfig.Profile.Mtu` (TCP unaffected).
-  - Added optional `MieruOption.Resolver` (`mierucommon.DNSResolver`) for per-outbound server and UDP target domain resolution.
+  - Added optional `MieruBridgeOption.Resolver` (`mierucommon.DNSResolver`) for per-outbound server and UDP target domain resolution.
 
 ## Bundled Offline Dashboard Assets (`NekoBox/app/src/main/assets/`)
 

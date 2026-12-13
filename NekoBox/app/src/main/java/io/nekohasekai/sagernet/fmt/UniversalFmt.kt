@@ -76,6 +76,7 @@ internal fun AbstractBean.sanitizeForExport(): AbstractBean {
                 copy.sni = ""
                 copy.alpn = ""
                 copy.certificates = ""
+                copy.pinnedPeerCertificateSha256 = ""
                 copy.allowInsecure = false
                 copy.utlsFingerprint = ""
                 copy.realityPubKey = ""

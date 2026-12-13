@@ -82,10 +82,14 @@ class VpnService : BaseVpnService(),
 
     override val data = BaseService.Data(this)
     override val tag = "SagerNetVpnService"
-    override fun createNotification(profileName: String) =
-        ServiceNotification(this, profileName, "service-vpn")
+    override fun createNotification(profileName: String, notificationId: Int) =
+        ServiceNotification(this, profileName, "service-vpn", notificationId = notificationId)
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val owner = DataStore.baseService
+        if (owner != null && owner !== this) {
+            return super<BaseService.Interface>.onStartCommand(intent, flags, startId)
+        }
         if (DataStore.serviceMode == Key.MODE_VPN) {
             if (prepare(this) != null) {
                 runCatching {

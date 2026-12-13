@@ -235,15 +235,12 @@ class AboutFragment : ToolbarFragment(R.layout.layout_about) {
         fun checkUpdate() {
             if (!checkingUpdate.compareAndSet(false, true)) return
             runOnIoDispatcher {
-                val client = Libcore.newHttpClient().apply {
-                    modernTLS()
-                    // Only route through mixedPort while NekoPro's own service owns the port.
-                    // Avoids port-hijack via trySocks5 when Stopped and prevents direct leaks while Connecting.
-                    if (DataStore.serviceState.started) {
-                        forceSocks5(DataStore.mixedPort)
-                    }
-                }
+                val client = Libcore.newHttpClient()
                 try {
+                    client.modernTLS()
+                    if (io.nekohasekai.sagernet.bg.ServiceStateObserver.awaitReadyForRequest()) {
+                        client.forceSocks5(DataStore.mixedPort)
+                    }
                     val release = try {
                         val response = client.newRequest().apply {
                             setURL(AppUpdatePolicy.LATEST_RELEASE_API_URL)

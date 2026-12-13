@@ -6,7 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"strings"
-	"sync"
+
 	"time"
 
 	mierucommon "github.com/enfein/mieru/v3/apis/common"
@@ -35,16 +35,9 @@ func RegisterOutbound(registry *outboundAdapter.Registry) {
 
 type Outbound struct {
 	outboundAdapter.Adapter
-	ctx       context.Context
-	proxy     C.ProxyAdapter
-	options   outbound.MieruBridgeOption
-	used      bool
-	retiring  sync.WaitGroup
-	logger    log.ContextLogger
-	hookMu    sync.Mutex
-	closed    bool
-	release   func()
-	closeOnce sync.Once
+	ctx    context.Context
+	pool   *mihomo_adapter.ProxyPool
+	logger log.ContextLogger
 }
 
 // normalizeMieruPortRange normalizes whitespace and converts colon-delimited
@@ -195,9 +188,9 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	return &Outbound{
 		Adapter: outboundAdapter.NewAdapterWithDialerOptions(boxConstant.TypeMieru, tag, networks, options.DialerOptions),
 		ctx:     ctx,
-		proxy:   proxy,
-		options: mieruOpt,
-		logger:  logger,
+		pool:    mihomo_adapter.NewProxyPool(proxy, func() (C.ProxyAdapter, error) { return outbound.NewMieruBridge(mieruOpt) }),
+
+		logger: logger,
 	}, nil
 }
 
@@ -216,46 +209,7 @@ func buildMetadata(network C.NetWork, destination M.Socksaddr) *C.Metadata {
 
 var _ adapter.InterfaceUpdateListener = (*Outbound)(nil)
 
-// The Mieru client owns multiplexed transports outside sing-box's connection
-// manager. Retire them on network reset and rebuild only on the next dial.
-func (h *Outbound) InterfaceUpdated(context.Context) {
-	h.hookMu.Lock()
-	defer h.hookMu.Unlock()
-	if h.closed || !h.used {
-		return
-	}
-	old := h.proxy
-	h.proxy = nil
-	h.used = false
-	h.retiring.Add(1)
-	go func() {
-		defer h.retiring.Done()
-		_ = old.Close()
-	}()
-}
-
-func (h *Outbound) acquireProxy() (C.ProxyAdapter, error) {
-	h.hookMu.Lock()
-	defer h.hookMu.Unlock()
-	if h.closed {
-		return nil, net.ErrClosed
-	}
-	if h.proxy == nil {
-		proxy, err := outbound.NewMieruBridge(h.options)
-		if err != nil {
-			return nil, err
-		}
-		h.proxy = proxy
-	}
-	h.used = true
-	return h.proxy, nil
-}
-
-func (h *Outbound) stale(proxy C.ProxyAdapter) bool {
-	h.hookMu.Lock()
-	defer h.hookMu.Unlock()
-	return h.closed || h.proxy != proxy
-}
+func (h *Outbound) InterfaceUpdated(context.Context) { h.pool.Reset() }
 
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	ctx, metadata := adapter.ExtendContext(ctx)
@@ -263,20 +217,18 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 	metadata.Destination = destination
 	switch N.NetworkName(network) {
 	case N.NetworkTCP:
-		proxy, err := h.acquireProxy()
-		if err != nil {
-			return nil, err
-		}
 		h.logger.InfoContext(ctx, "mieru outbound connection to ", destination)
-		conn, err := proxy.DialContext(ctx, buildMetadata(C.TCP, destination))
+		lease, err := h.pool.Acquire(ctx)
 		if err != nil {
 			return nil, err
 		}
-		if h.stale(proxy) {
-			_ = conn.Close()
-			return nil, net.ErrClosed
+		defer lease.Release()
+		conn, err := lease.Proxy().DialContext(lease.Context, buildMetadata(C.TCP, destination))
+		release, err := lease.FinishStream(conn, err, mieruHandshakeFailure(err))
+		if err != nil {
+			return nil, err
 		}
-		return conn, nil
+		return &trackedConn{conn, release}, nil
 	case N.NetworkUDP:
 		pc, err := h.ListenPacket(ctx, destination)
 		if err != nil {
@@ -289,73 +241,61 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 }
 
 func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	proxy, err := h.acquireProxy()
-	if err != nil {
-		return nil, err
-	}
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.Outbound = h.Tag()
 	metadata.Destination = destination
 	h.logger.InfoContext(ctx, "mieru outbound packet connection to ", destination)
 	meta := buildMetadata(C.UDP, destination)
-	pc, err := proxy.ListenPacketContext(ctx, meta)
+	lease, err := h.pool.Acquire(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if h.stale(proxy) {
-		_ = pc.Close()
-		return nil, net.ErrClosed
+	defer lease.Release()
+	pc, err := lease.Proxy().ListenPacketContext(lease.Context, meta)
+	release, err := lease.FinishStream(pc, err, mieruHandshakeFailure(err))
+	if err != nil {
+		return nil, err
 	}
 	// mihomo resolved a domain destination into meta.DstIP and the returned
 	// connection only accepts IP addresses; translate between them.
-	return mihomo_adapter.WrapResolvedPacketConn(pc, meta, destination), nil
+	return &trackedPacketConn{mihomo_adapter.WrapResolvedPacketConn(pc, meta, destination), release}, nil
+}
+
+type trackedConn struct {
+	net.Conn
+	release func()
+}
+
+func (c *trackedConn) Close() error {
+	defer c.release()
+	return c.Conn.Close()
+}
+func (c *trackedConn) Upstream() any { return c.Conn }
+
+type trackedPacketConn struct {
+	net.PacketConn
+	release func()
+}
+
+func (c *trackedPacketConn) Close() error {
+	defer c.release()
+	return c.PacketConn.Close()
+}
+func (c *trackedPacketConn) Upstream() any {
+	return c.PacketConn
 }
 
 var _ adapter.Lifecycle = (*Outbound)(nil)
 
 func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
-	if stage != adapter.StartStateInitialize {
-		return nil
+	if stage == adapter.StartStateInitialize {
+		h.pool.Start(h.ctx)
+		scope.Add(h.Close)
 	}
-	h.hookMu.Lock()
-	if !h.closed && h.release == nil {
-		h.release = mihomo_adapter.InstallProtectHook(h.ctx)
-	}
-	h.hookMu.Unlock()
-	scope.Add(h.Close)
 	return nil
 }
 
-func (h *Outbound) Close() error {
-	var closeErr error
-	h.closeOnce.Do(func() {
-		h.hookMu.Lock()
-		h.closed = true
-		release := h.release
-		h.release = nil
-		h.hookMu.Unlock()
-		done := make(chan error, 1)
-		go func() {
-			if release != nil {
-				defer release()
-			}
-			var err error
-			if h.proxy != nil {
-				err = h.proxy.Close()
-			}
-			h.retiring.Wait()
-			done <- err
-		}()
-		timer := time.NewTimer(mieruCloseTimeout)
-		defer timer.Stop()
-		select {
-		case closeErr = <-done:
-		case <-timer.C:
-			// Finish mieru client.Stop() in the background so VPN reload does not stall.
-		}
-	})
-	return closeErr
-}
+func (h *Outbound) Close() error { return h.pool.Close(mieruCloseTimeout) }
 
 type singBoxMieruResolver struct {
 	router       adapter.DNSRouter
@@ -429,4 +369,15 @@ func (r *singBoxMieruResolver) LookupIP(ctx context.Context, network, host strin
 		return nil, os.ErrNotExist
 	}
 	return ips, nil
+}
+
+// v3.40.0 wraps the session timeout as text. A SOCKS reply code indicates
+// a reachable server and must not tear down unrelated sessions.
+func mieruHandshakeFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "failed to read socks5 connection response from the server:") &&
+		(strings.HasSuffix(msg, "TIMEOUT") || strings.HasSuffix(msg, "EOF"))
 }

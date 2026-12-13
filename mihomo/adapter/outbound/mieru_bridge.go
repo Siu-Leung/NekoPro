@@ -3,7 +3,9 @@ package outbound
 import (
 	"context"
 	"net"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	mieruclient "github.com/enfein/mieru/v3/apis/client"
 	mierucommon "github.com/enfein/mieru/v3/apis/common"
@@ -28,6 +30,10 @@ type mieruBridgeClient struct {
 	mieruclient.Client
 	resolver mierucommon.DNSResolver
 	closed   atomic.Bool
+	gate     sync.Mutex
+	pending  sync.WaitGroup
+	lifetime context.Context
+	cancel   context.CancelFunc
 }
 
 func NewMieruBridge(option MieruBridgeOption) (*MieruBridge, error) {
@@ -46,7 +52,8 @@ func NewMieruBridge(option MieruBridgeOption) (*MieruBridge, error) {
 			return nil, err
 		}
 	}
-	session := &mieruBridgeClient{Client: m.client, resolver: option.Resolver}
+	lifetime, cancel := context.WithCancel(context.Background())
+	session := &mieruBridgeClient{Client: m.client, resolver: option.Resolver, lifetime: lifetime, cancel: cancel}
 	m.client = session
 	return &MieruBridge{Mieru: m, session: session}, nil
 }
@@ -67,20 +74,116 @@ func (c *mieruBridgeClient) Store(cfg *mieruclient.ClientConfig) error {
 	return c.Client.Store(cfg)
 }
 
+// The client API does not expose a session until its SOCKS handshake has
+// completed. Detach a cancelled caller while retaining ownership of any late
+// result. Stop must run after underlay creation, or a late underlay can be
+// registered on an already stopped mux (mieru v3.40.0).
 func (c *mieruBridgeClient) DialContext(ctx context.Context, addr net.Addr) (net.Conn, error) {
-	if c.closed.Load() {
-		return nil, net.ErrClosed
-	}
-	conn, err := c.Client.DialContext(ctx, addr)
-	if err == nil && c.closed.Load() {
-		err = net.ErrClosed
-	}
-	if err != nil && conn != nil {
-		// A failed SOCKS handshake may still return a live mux session.
-		_ = conn.Close()
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return conn, err
+	c.gate.Lock()
+	if c.closed.Load() {
+		c.gate.Unlock()
+		return nil, net.ErrClosed
+	}
+	c.pending.Add(1)
+	c.gate.Unlock()
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(c.lifetime, cancel)
+	defer func() { stop(); cancel() }()
+	type result struct {
+		conn net.Conn
+		err  error
+	}
+	done := make(chan result)
+	go func() {
+		defer c.pending.Done()
+		conn, err := c.Client.DialContext(ctx, addr)
+		if err != nil && conn != nil {
+			_ = conn.Close()
+			conn = nil
+		}
+		select {
+		case done <- result{conn, err}:
+		case <-ctx.Done():
+			if conn != nil {
+				_ = conn.Close()
+			}
+		}
+	}()
+	select {
+	case r := <-done:
+		if c.closed.Load() || ctx.Err() != nil {
+			if r.conn != nil {
+				_ = r.conn.Close()
+			}
+			if c.closed.Load() {
+				return nil, net.ErrClosed
+			}
+			return nil, ctx.Err()
+		}
+		if early, ok := r.conn.(interface{ NeedHandshake() bool }); ok && early.NeedHandshake() {
+			return &mieruEarlyConn{Conn: r.conn}, nil
+		}
+		return r.conn, r.err
+	case <-ctx.Done():
+		if c.closed.Load() {
+			return nil, net.ErrClosed
+		}
+		return nil, ctx.Err()
+	}
+}
+
+// The upstream NO_WAIT connection waits for its first Write before Read and
+// clears the read deadline when that handshake completes. A server-first
+// protocol must be able to start the handshake with no application payload.
+type mieruEarlyConn struct {
+	net.Conn
+	once         sync.Once
+	err          error
+	mu           sync.Mutex
+	readDeadline time.Time
+}
+
+func (c *mieruEarlyConn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.readDeadline = t
+	return c.Conn.SetReadDeadline(t)
+}
+
+func (c *mieruEarlyConn) SetDeadline(t time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.readDeadline = t
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *mieruEarlyConn) handshake(b []byte) (n int, first bool) {
+	c.once.Do(func() {
+		first = true
+		n, c.err = c.Conn.Write(b)
+		c.mu.Lock()
+		_ = c.Conn.SetReadDeadline(c.readDeadline)
+		c.mu.Unlock()
+	})
+	return
+}
+
+func (c *mieruEarlyConn) Read(b []byte) (int, error) {
+	c.handshake(nil)
+	if c.err != nil {
+		return 0, c.err
+	}
+	return c.Conn.Read(b)
+}
+func (c *mieruEarlyConn) Write(b []byte) (int, error) {
+	n, first := c.handshake(b)
+	if first || c.err != nil {
+		return n, c.err
+	}
+	return c.Conn.Write(b)
 }
 
 func (m *MieruBridge) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
@@ -91,6 +194,10 @@ func (m *MieruBridge) ListenPacketContext(ctx context.Context, metadata *C.Metad
 }
 
 func (m *MieruBridge) Close() error {
+	m.session.gate.Lock()
 	m.session.closed.Store(true)
+	m.session.cancel()
+	m.session.gate.Unlock()
+	m.session.pending.Wait()
 	return m.Mieru.Close()
 }

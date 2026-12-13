@@ -12,6 +12,24 @@ import (
 
 // NewFingerprintVerifier returns a function that verifies whether a certificate's SHA-256 fingerprint matches the given one.
 func NewFingerprintVerifier(fingerprint string, time func() time.Time) (func(certs []*x509.Certificate, serverName string) error, error) {
+	if strings.Contains(fingerprint, ",") {
+		var verifiers []func([]*x509.Certificate, string) error
+		for _, pin := range strings.Split(fingerprint, ",") {
+			verify, err := NewFingerprintVerifier(pin, time)
+			if err != nil {
+				return nil, err
+			}
+			verifiers = append(verifiers, verify)
+		}
+		return func(certs []*x509.Certificate, serverName string) error {
+			for _, verify := range verifiers {
+				if verify(certs, serverName) == nil {
+					return nil
+				}
+			}
+			return errNotMatch
+		}, nil
+	}
 	switch fingerprint {
 	case "chrome", "firefox", "safari", "ios", "android", "edge", "360", "qq", "random", "randomized": // WTF???
 		return nil, fmt.Errorf("`fingerprint` is used for TLS certificate pinning. If you need to specify the browser fingerprint, use `client-fingerprint`")

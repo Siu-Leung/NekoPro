@@ -173,7 +173,7 @@ func TestMieruProtectHookLifecycleAndAsyncCloseOrdering(t *testing.T) {
 		started: make(chan struct{}),
 		unblock: make(chan struct{}),
 	}
-	out.proxy = slowProxy
+	out.pool = mihomo_adapter.NewProxyPool(slowProxy, nil)
 
 	scope := adapter.NewScope(ctx, log.NewNOPFactory().Logger())
 	if err := out.Start(adapter.StartStateInitialize, scope); err != nil {
@@ -245,7 +245,7 @@ func (c *lateMieruConn) Close() error {
 func TestMieruResetDiscardsLateHandshake(t *testing.T) {
 	c := &lateMieruConn{}
 	p := &delayedMieruProxy{started: make(chan struct{}), retired: make(chan struct{}), conn: c}
-	out := &Outbound{proxy: p, logger: log.NewNOPFactory().Logger()}
+	out := &Outbound{pool: mihomo_adapter.NewProxyPool(p, nil), logger: log.NewNOPFactory().Logger()}
 	defer out.Close()
 	ctx := context.Background()
 	done := make(chan error, 1)
@@ -262,5 +262,14 @@ func TestMieruResetDiscardsLateHandshake(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("old client was not retired")
+	}
+}
+
+func TestHandshakeFailureClassification(t *testing.T) {
+	const prefix = "failed to read socks5 connection response from the server: "
+	for message, want := range map[string]bool{prefix + "TIMEOUT": true, prefix + "EOF": true, "server returned socks5 error code 4": false, "context canceled": false, "EOF": false} {
+		if mieruHandshakeFailure(errors.New(message)) != want {
+			t.Errorf("wrong classification for %q", message)
+		}
 	}
 }

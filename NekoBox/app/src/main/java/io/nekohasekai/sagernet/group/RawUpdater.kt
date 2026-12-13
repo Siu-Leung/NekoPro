@@ -487,7 +487,7 @@ object RawUpdater : GroupUpdater() {
             var lastDisposition = ""
             proxies = emptyList()
 
-            val forceProxy = io.nekohasekai.sagernet.bg.ServiceStateObserver.awaitState().connected ||
+            val forceProxy = io.nekohasekai.sagernet.bg.ServiceStateObserver.awaitReadyForRequest() ||
                 (!byUser && subscription.updateWhenConnectedOnly == true)
 
             for (candidate in candidateUserAgents) {

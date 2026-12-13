@@ -28,11 +28,29 @@ internal object ServiceStateObserver : SagerConnection.Callback, OnPreferenceDat
         DataStore.serviceState = state
     }
 
+    private var reconnectPending = false
+
+    private fun scheduleReconnect() {
+        if (reconnectPending) return
+        reconnectPending = true
+        runOnMainDispatcher {
+            try {
+                delay(350)
+                // Android may reattach before this fallback. A failed bind may
+                // synchronously call onServiceDisconnected during rebind.
+                if (remoteState() == null) rebind()
+            } finally {
+                reconnectPending = false
+            }
+        }
+    }
+
     override fun onServiceDisconnected() {
+        scheduleReconnect()
         DataStore.serviceState = BaseService.State.Idle
     }
 
-    override fun onBinderDied() = rebind()
+    override fun onBinderDied() = scheduleReconnect()
 
     override fun onPreferenceDataStoreChanged(store: PreferenceDataStore, key: String) {
         if (key == Key.SERVICE_MODE) runOnMainDispatcher { rebind() }
@@ -48,8 +66,10 @@ internal object ServiceStateObserver : SagerConnection.Callback, OnPreferenceDat
         connection.service?.state?.let { BaseService.State.values().getOrNull(it) }
     }.getOrNull()
 
-    suspend fun awaitState(): BaseService.State {
-        if (app.isBgProcess) return DataStore.serviceState
+    suspend fun resolveCurrentState(): BaseService.State {
+        if (app.isBgProcess) return DataStore.baseService?.data?.state ?: BaseService.State.Stopped
+        remoteState()?.takeUnless { it == BaseService.State.Idle }?.let { return it }
+        runOnMainDispatcher { scheduleReconnect() }
         return withTimeoutOrNull(5_000L) {
             var state = remoteState()
             while (state == null || state == BaseService.State.Idle) {
@@ -57,7 +77,20 @@ internal object ServiceStateObserver : SagerConnection.Callback, OnPreferenceDat
                 state = remoteState()
             }
             state
-        } ?: error("Cannot confirm background service state")
+        } ?: BaseService.State.Idle
+    }
+
+    suspend fun awaitState(): BaseService.State = resolveCurrentState()
+        .takeUnless { it == BaseService.State.Idle } ?: error("Cannot confirm background service state")
+
+    suspend fun awaitReadyForRequest(): Boolean {
+        val state = awaitState()
+        if (state == BaseService.State.Stopped) return false
+        if (state.connected) return true
+        return withTimeoutOrNull(5000L) {
+            while (!awaitState().connected) delay(100)
+            true
+        } ?: error("Proxy service is not ready")
     }
 
     // Never accept an unbound or dead binder as evidence that teardown completed.

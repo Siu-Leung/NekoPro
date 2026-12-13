@@ -54,7 +54,11 @@ func TestMieruLoopback(t *testing.T) {
 			}
 			out := a.(*Outbound)
 			defer out.Close()
-			first := out.proxy
+			first, err := out.pool.Acquire(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			first.Release()
 			for attempt := 0; attempt < 2; attempt++ {
 				if attempt == 1 {
 					out.InterfaceUpdated(ctx)
@@ -75,7 +79,12 @@ func TestMieruLoopback(t *testing.T) {
 					t.Fatal(err)
 				}
 				c.Close()
-				if attempt == 1 && first == out.proxy {
+				current, err := out.pool.Acquire(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				current.Release()
+				if attempt == 1 && first.Proxy() == current.Proxy() {
 					t.Fatal("reset reused old Mieru client")
 				}
 				select {

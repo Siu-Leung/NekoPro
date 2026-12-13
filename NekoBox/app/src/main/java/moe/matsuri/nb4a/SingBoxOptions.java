@@ -4411,6 +4411,8 @@ public class SingBoxOptions {
 
     public static class Outbound_SelectorOptions extends Outbound {
 
+        public Boolean interrupt_exist_connections;
+
         public List<String> outbounds;
 
         @SerializedName("default")
