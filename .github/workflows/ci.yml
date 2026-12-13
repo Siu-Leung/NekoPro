@@ -144,6 +144,8 @@ jobs:
           test "${#apks[@]}" -eq 4
           python3 .github/scripts/check-apk-dex-api.py "$ANDROID_HOME/build-tools/35.0.1/dexdump" "${apks[@]}"
           python3 .github/scripts/check-apk-16kb.py "${apks[@]}"
+      - name: Scan packaged Go libraries for published advisories
+        run: bash .github/scripts/check-android-go-advisories.sh NekoBox/app/build/outputs/apk/oss/release
 
   android-build:
     name: Android build
@@ -247,6 +249,8 @@ jobs:
           mkdir -p checksums
           md5sum "${apks[@]}" > checksums/MD5SUMS.txt
           sha256sum "${apks[@]}" > checksums/SHA256SUMS.txt
+      - name: Scan packaged Go libraries for published advisories
+        run: bash .github/scripts/check-android-go-advisories.sh NekoBox/app/build/outputs/apk/oss/release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: NekoPro-signed-apks
@@ -299,6 +303,19 @@ jobs:
           target: google_apis
           disable-linux-hw-accel: false
           script: bash .github/scripts/check-android-upgrade.sh "$RUNNER_TEMP/nekopro-v1.5.1-x86_64.apk"
+      - name: Prepare v1.5.7 upgrade baseline
+        run: |
+          curl --fail --location --retry 3 --max-time 90 -o "$RUNNER_TEMP/nekopro-v1.5.7-x86_64.apk" \
+            'https://github.com/Siu-Leung/NekoPro/releases/download/v1.5.7/NekoBox-Neko-Pro-1.5.7-x86_64.apk'
+          printf '%s  %s\n' '445e4d24233905759812521109a97dbcfad8b1b0318acef01062d64b93a8250d' "$RUNNER_TEMP/nekopro-v1.5.7-x86_64.apk" | sha256sum --check
+      - name: Verify signed upgrade from previous stable v1.5.7 preserves saved profile
+        uses: ReactiveCircus/android-emulator-runner@e89f39f1abbbd05b1113a29cf4db69e7540cae5a # v2.37.0
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          disable-linux-hw-accel: false
+          script: bash .github/scripts/check-android-upgrade.sh "$RUNNER_TEMP/nekopro-v1.5.7-x86_64.apk"
       - name: Resolve release metadata
         id: release_meta
         env:
