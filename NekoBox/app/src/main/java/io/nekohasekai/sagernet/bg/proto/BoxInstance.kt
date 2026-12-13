@@ -10,7 +10,6 @@ import io.nekohasekai.sagernet.fmt.ConfigBuildResult
 import io.nekohasekai.sagernet.fmt.buildConfig
 import io.nekohasekai.sagernet.fmt.hysteria.HysteriaBean
 import io.nekohasekai.sagernet.fmt.hysteria.buildHysteria1Config
-import io.nekohasekai.sagernet.fmt.mieru.MieruBean
 import io.nekohasekai.sagernet.fmt.naive.NaiveBean
 import io.nekohasekai.sagernet.fmt.naive.buildNaiveConfig
 import io.nekohasekai.sagernet.fmt.trojan_go.TrojanGoBean
@@ -81,12 +80,8 @@ abstract class BoxInstance(
         return pluginPath.getOrPut(name) { PluginManager.init(name)!! }
     }
 
-    protected val mieruExecutable by lazy {
-        File(app.applicationInfo.nativeLibraryDir, "libmieru.so")
-    }
-
     protected open fun buildConfig() {
-        config = buildConfig(profile, standaloneMieru = mieruExecutable.canExecute())
+        config = buildConfig(profile)
     }
 
     internal var tunSettings: AndroidTunSettings? = null
@@ -101,14 +96,9 @@ abstract class BoxInstance(
 
     open suspend fun init() {
         buildConfig()
-        for (entry in config.externalIndex) {
-            val chain = entry.chain
+        for ((chain) in config.externalIndex) {
             chain.entries.forEachIndexed { index, (port, profile) ->
                 when (val bean = profile.requireBean()) {
-                    is MieruBean -> {
-                        pluginConfigs[port] = profile.type to entry.mieruConfigs.getValue(port)
-                    }
-
                     is TrojanGoBean -> {
                         initPlugin("trojan-go-plugin")
                         pluginConfigs[port] = profile.type to bean.buildTrojanGoConfig(port)
@@ -150,16 +140,6 @@ abstract class BoxInstance(
                 when {
                     externalInstances.containsKey(port) -> {
                         externalInstances[port]!!.launch()
-                    }
-
-                    bean is MieruBean -> {
-                        val file = File.createTempFile("mieru_", ".json", cacheDir)
-                        registerCacheFile(file)
-                        file.writeText(config)
-                        processes.start(
-                            listOf(mieruExecutable.absolutePath, "run"),
-                            mutableMapOf("MIERU_CONFIG_JSON_FILE" to file.absolutePath),
-                        )
                     }
 
                     bean is TrojanGoBean -> {

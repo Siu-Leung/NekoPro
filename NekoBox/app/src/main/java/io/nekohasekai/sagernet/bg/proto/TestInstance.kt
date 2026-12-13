@@ -127,7 +127,7 @@ class TestInstance(profile: ProxyEntity, val link: String, private val timeout: 
     }
 
     override fun buildConfig() {
-        config = buildConfig(profile, true, standaloneMieru = mieruExecutable.canExecute())
+        config = buildConfig(profile, true)
     }
 
     override suspend fun loadConfig() {

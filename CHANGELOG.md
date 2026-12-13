@@ -2,6 +2,12 @@
 
 本文件归档 **NekoPro** 历次版本的完整改动日志。当前最新正式版说明亦可参见 [`README.md`](README.md)。
 
+### v1.5.8-rc3 预览版改动日志 (2026-12-13)
+
+- 所有 Mieru 节点统一使用内嵌客户端。[Mihomo v1.19.35 的 Mieru 出站文件](https://github.com/MetaCubeX/mihomo/blob/v1.19.35/adapter/outbound/mieru.go) 原样引入，底层依赖仍为 Mieru v3.40.0。
+- 移除 RC2 的独立客户端、本地端口映射和额外进程。握手与多路复用按节点配置执行，保留分组 DNS、UDP MTU、握手失败清理、切网重建连接池和 15 秒连接测试。
+- RC2 可用于对照。请在同一网络、相同节点和相同握手设置下比较冷启动和切网表现。尚未确认所有真机握手超时均已解决。正式版用户升级前请留意 RC1 的 SSH 主机公钥要求。
+
 ### v1.5.8-rc2 预览版改动日志 (2026-12-13)
 
 - 参考 [Husi 的 Mieru 接入方式](https://github.com/xchacha20-poly1305/husi/blob/4bfa61c9382310d5d99699e07ad499b04a10d075/composeApp/src/jvmMain/kotlin/fr/husi/fmt/mieru/MieruFmt.kt)，APK 内置官方 Mieru v3.40.0 客户端。普通单端口节点优先使用独立进程和标准握手，无需另装插件，订阅原配置保持不变。

@@ -37,7 +37,7 @@ type Outbound struct {
 	outboundAdapter.Adapter
 	ctx       context.Context
 	proxy     C.ProxyAdapter
-	options   outbound.MieruOption
+	options   outbound.MieruBridgeOption
 	used      bool
 	retiring  sync.WaitGroup
 	logger    log.ContextLogger
@@ -86,24 +86,26 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		port = 0
 	}
 
-	mieruOpt := outbound.MieruOption{
-		BasicOption: outbound.BasicOption{
-			IPVersion:      mihomo_adapter.MapDomainStrategy(options.DialerOptions),
-			DialerForAPI:   mihomo_adapter.NewDialer(outboundDialer),
-			TargetResolver: mihomo_adapter.NewTargetResolver(ctx),
+	mieruOpt := outbound.MieruBridgeOption{
+		MTU: options.MTU,
+		MieruOption: outbound.MieruOption{
+			BasicOption: outbound.BasicOption{
+				IPVersion:      mihomo_adapter.MapDomainStrategy(options.DialerOptions),
+				DialerForAPI:   mihomo_adapter.NewDialer(outboundDialer),
+				TargetResolver: mihomo_adapter.NewTargetResolver(ctx),
+			},
+			Name:           tag,
+			Server:         options.Server,
+			Port:           port,
+			PortRange:      portRange,
+			Transport:      transport,
+			UDP:            udpEnabled,
+			UserName:       options.UserName,
+			Password:       options.Password,
+			Multiplexing:   strings.ToUpper(strings.TrimSpace(options.Multiplexing)),
+			HandshakeMode:  strings.ToUpper(strings.TrimSpace(options.HandshakeMode)),
+			TrafficPattern: strings.TrimSpace(options.TrafficPattern),
 		},
-		Name:           tag,
-		Server:         options.Server,
-		Port:           port,
-		PortRange:      portRange,
-		Transport:      transport,
-		UDP:            udpEnabled,
-		MTU:            options.MTU,
-		UserName:       options.UserName,
-		Password:       options.Password,
-		Multiplexing:   strings.ToUpper(strings.TrimSpace(options.Multiplexing)),
-		HandshakeMode:  strings.ToUpper(strings.TrimSpace(options.HandshakeMode)),
-		TrafficPattern: strings.TrimSpace(options.TrafficPattern),
 	}
 
 	strategy := boxConstant.DomainStrategy(options.DomainStrategy)
@@ -180,7 +182,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		}
 	}
 
-	proxy, err := outbound.NewMieru(mieruOpt)
+	proxy, err := outbound.NewMieruBridge(mieruOpt)
 	if err != nil {
 		return nil, err
 	}
@@ -239,7 +241,7 @@ func (h *Outbound) acquireProxy() (C.ProxyAdapter, error) {
 		return nil, net.ErrClosed
 	}
 	if h.proxy == nil {
-		proxy, err := outbound.NewMieru(h.options)
+		proxy, err := outbound.NewMieruBridge(h.options)
 		if err != nil {
 			return nil, err
 		}

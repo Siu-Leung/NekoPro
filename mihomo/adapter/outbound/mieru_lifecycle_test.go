@@ -130,7 +130,7 @@ func (r *blockingUDPResolver) Invalid() bool    { return true }
 func (r *blockingUDPResolver) ClearCache()      {}
 func (r *blockingUDPResolver) ResetConnection() {}
 
-func newTestMieruWithFakeClient(t *testing.T, targetResolver resolver.Resolver) (*Mieru, *fakeMieruLifecycleClient) {
+func newTestMieruWithFakeClient(t *testing.T, targetResolver resolver.Resolver) (*MieruBridge, *fakeMieruLifecycleClient) {
 	t.Helper()
 	opt := MieruOption{
 		BasicOption: BasicOption{
@@ -144,7 +144,7 @@ func newTestMieruWithFakeClient(t *testing.T, targetResolver resolver.Resolver) 
 		UserName:  "alice",
 		Password:  "secret",
 	}
-	m, err := NewMieru(opt)
+	m, err := NewMieruBridge(MieruBridgeOption{MieruOption: opt})
 	if err != nil {
 		t.Fatalf("NewMieru: %v", err)
 	}
@@ -153,7 +153,7 @@ func newTestMieruWithFakeClient(t *testing.T, targetResolver resolver.Resolver) 
 		t.Fatalf("client.Load: %v", err)
 	}
 	fakeClient := newFakeMieruLifecycleClient(cfg)
-	m.client = fakeClient
+	m.session.Client = fakeClient
 	return m, fakeClient
 }
 
@@ -331,7 +331,7 @@ func TestMieruFailedHandshakeClosesSession(t *testing.T) {
 		defer left.Close()
 		defer right.Close()
 		defer m.Close()
-		m.client = &failedHandshakeClient{fake, left}
+		m.session.Client = &failedHandshakeClient{fake, left}
 		meta := &C.Metadata{NetWork: network, DstIP: netip.MustParseAddr("192.0.2.1"), DstPort: 443}
 		var err error
 		if network == C.TCP {

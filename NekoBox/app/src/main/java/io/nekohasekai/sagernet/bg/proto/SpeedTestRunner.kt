@@ -128,7 +128,7 @@ class AndroidSpeedTestSession(
     private var pluginError: IOException? = null
 
     override fun buildConfig() {
-        config = buildConfig(profile, true, standaloneMieru = mieruExecutable.canExecute())
+        config = buildConfig(profile, true)
     }
 
     override suspend fun loadConfig() = Unit

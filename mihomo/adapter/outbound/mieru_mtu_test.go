@@ -12,10 +12,15 @@ func TestMieruClientProfileMTU(t *testing.T) {
 		{"UDP", 0, 0},
 		{"TCP", 1350, 0},
 	} {
-		cfg, err := buildMieruClientConfig(MieruOption{
+		m, err := NewMieruBridge(MieruBridgeOption{MieruOption: MieruOption{
 			Name: "test", Server: "127.0.0.1", Port: 1080,
-			Transport: tc.transport, UserName: "test", Password: "test", MTU: tc.mtu,
+			Transport: tc.transport, UserName: "test", Password: "test"}, MTU: tc.mtu,
 		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.Close()
+		cfg, err := m.client.Load()
 		if err != nil {
 			t.Fatal(err)
 		}

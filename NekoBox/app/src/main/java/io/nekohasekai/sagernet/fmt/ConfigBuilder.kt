@@ -25,8 +25,6 @@ import io.nekohasekai.sagernet.fmt.juicity.buildSingBoxOutboundJuicityBean
 import io.nekohasekai.sagernet.fmt.masque.MASQUEBean
 import io.nekohasekai.sagernet.fmt.masque.buildSingBoxOutboundMasqueBean
 import io.nekohasekai.sagernet.fmt.mieru.MieruBean
-import io.nekohasekai.sagernet.fmt.mieru.supportsStandaloneClient
-import io.nekohasekai.sagernet.fmt.mieru.processConfig
 import io.nekohasekai.sagernet.fmt.mieru.buildSingBoxOutboundMieruBean
 import io.nekohasekai.sagernet.fmt.v2ray.StandardV2RayBean
 import io.nekohasekai.sagernet.fmt.v2ray.buildSingBoxOutboundStandardV2RayBean
@@ -76,13 +74,11 @@ class ConfigBuildResult(
     val selectorCandidateTags: Set<String>? = null,
     val rootCustomProfileId: Long = 0L,
 ) {
-    data class IndexEntity(var chain: LinkedHashMap<Int, ProxyEntity>) {
-        val mieruConfigs = mutableMapOf<Int, String>()
-    }
+    data class IndexEntity(var chain: LinkedHashMap<Int, ProxyEntity>)
 }
 
 fun buildConfig(
-    proxy: ProxyEntity, forTest: Boolean = false, forExport: Boolean = false, standaloneMieru: Boolean = false
+    proxy: ProxyEntity, forTest: Boolean = false, forExport: Boolean = false
 ): ConfigBuildResult {
 
     if (proxy.type == TYPE_CONFIG) {
@@ -175,7 +171,6 @@ fun buildConfig(
     val needSniff = DataStore.trafficSniffing > 0
     val needSniffOverride = DataStore.trafficSniffing == 2
     val externalIndexMap = ArrayList<IndexEntity>()
-    var extraMieruProcesses = 0
     val ipv6Mode = if (forTest) IPv6Mode.ENABLE else DataStore.ipv6Mode
 
     fun genDomainStrategy(noAsIs: Boolean): String {
@@ -347,7 +342,6 @@ fun buildConfig(
             lateinit var pastInboundTag: String
             var pastEntity: ProxyEntity? = null
             val externalChainMap = LinkedHashMap<Int, ProxyEntity>()
-            val externalIndex = IndexEntity(externalChainMap)
             val stagedOutbounds = ArrayList<SingBoxOption>()
             val stagedEndpoints = ArrayList<SingBoxOption>()
             val stagedInbounds = ArrayList<Inbound>()
@@ -451,24 +445,13 @@ fun buildConfig(
                         }
                     }
 
-                    // Bound the number of child processes for large selector groups.
-                    // Reserve a slot for the selected profile even when it is listed last.
-                    val standalone = standaloneMieru && !forExport && bean is MieruBean &&
-                        profileList.size == 1 && bean.supportsStandaloneClient() &&
-                        proxy.requireBean().customConfigJson.isNullOrBlank() &&
-                        (proxyEntity.id == proxy.id || extraMieruProcesses < 3)
-                    val external = standalone || proxyEntity.needExternal()
-                    if (external) {
+                    if (proxyEntity.needExternal()) { // externel outbound
                         val localPort = mkPort()
                         externalChainMap[localPort] = proxyEntity
                         currentOutbound = Outbound_SocksOptions().apply {
                             type = "socks"
                             server = LOCALHOST
                             server_port = localPort
-                            if (standalone) {
-                                username = "local"
-                                password = java.util.UUID.randomUUID().toString()
-                            }
                         }
                     } else {
                         // internal outbound
@@ -551,7 +534,7 @@ fun buildConfig(
 
                         // Use the same group resolver for native, bridged, and test dialers.
                         // A pinned export address no longer needs the resolver or its private URL.
-                        if (groupNodeDnsList.isNotEmpty() && !external &&
+                        if (groupNodeDnsList.isNotEmpty() && !proxyEntity.needExternal() &&
                             !isNonDialerCustom && !hasExplicitCustomDomainResolver && (!forExport || entryIsDomain)
                         ) {
                             val boundTag = try {
@@ -585,7 +568,7 @@ fun buildConfig(
                     // For external proxy software, their traffic must goes to v2ray-core to use protected fd.
                     bean.finalAddress = bean.serverAddress
                     bean.finalPort = bean.serverPort!!
-                    val externalGroupResolverTag = if (external && groupNodeDnsList.isNotEmpty() && (!forExport || entryIsDomain)) {
+                    val externalGroupResolverTag = if (proxyEntity.needExternal() && groupNodeDnsList.isNotEmpty() && (!forExport || entryIsDomain)) {
                         try {
                             // Bind external plugin's entry domain into the group DNS plan so both
                             // mapped direct outbounds and unmapped TUN lookups use the group resolver.
@@ -601,10 +584,10 @@ fun buildConfig(
                     } else {
                         null
                     }
-                    if (bean.canMapping() && external) {
+                    if (bean.canMapping() && proxyEntity.needExternal()) {
                         // With ss protect, don't use mapping
                         var needExternal = true
-                        if (!standalone && index == profileList.lastIndex) {
+                        if (index == profileList.lastIndex) {
                             val pluginId = when (bean) {
                                 is HysteriaBean -> if (bean.protocolVersion == 1) "hysteria-plugin" else "hysteria2-plugin"
                                 else -> ""
@@ -619,11 +602,6 @@ fun buildConfig(
                             val mappingPort = mkPort()
                             bean.finalAddress = LOCALHOST
                             bean.finalPort = mappingPort
-                            if (standalone) {
-                                val socks = currentOutbound as Outbound_SocksOptions
-                                externalIndex.mieruConfigs[socks.server_port] = (bean as MieruBean)
-                                    .processConfig(socks.server_port, mappingPort, socks.password)
-                            }
 
                             stagedInbounds.add(Inbound_DirectOptions().apply {
                                 type = "direct"
@@ -694,8 +672,7 @@ fun buildConfig(
                 if (endpoints == null) endpoints = mutableListOf()
                 endpoints.addAll(stagedEndpoints)
             }
-            if (entity.id != proxy.id) extraMieruProcesses += externalIndex.mieruConfigs.size
-            externalIndexMap.add(externalIndex)
+            externalIndexMap.add(IndexEntity(externalChainMap))
             trafficMap[chainTagOut] = chainTrafficSet.toList()
             return chainTagOut
         }
