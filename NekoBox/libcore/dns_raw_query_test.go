@@ -218,6 +218,46 @@ func TestExecuteAndroidRawDNSQuerySingleOwnershipAndBounds(t *testing.T) {
 		}
 	})
 
+	for _, cancelInResult := range []bool{false, true} {
+		name := "cancel during poll"
+		if cancelInResult {
+			name = "cancel during result"
+		}
+		t.Run(name, func(t *testing.T) {
+			fds := newMockFDTable()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			got, err := executeAndroidRawDNSQuery(ctx, 42, payload, androidRawDNSOps{
+				send: func(uint64, []byte) (int, error) {
+					return fds.alloc(), nil
+				},
+				poll: func(int, int) (int, error) {
+					if !cancelInResult {
+						cancel()
+					}
+					return 1, nil
+				},
+				result: func(fd int, resp []byte) (int, int) {
+					fds.release(fd, "result")
+					cancel()
+					copy(resp, wantResp)
+					return 0, len(wantResp)
+				},
+				cancel: func(fd int) { fds.release(fd, "cancel") },
+			})
+			if got != nil || !errors.Is(err, context.Canceled) {
+				t.Fatalf("got=(%x, %v), want nil and Canceled", got, err)
+			}
+			fds.assertClean(t)
+			if cancelInResult && (fds.resultCalls != 1 || fds.cancelCalls != 0) {
+				t.Fatalf("did not transfer ownership to result exactly once")
+			}
+			if !cancelInResult && (fds.resultCalls != 0 || fds.cancelCalls != 1) {
+				t.Fatalf("did not cancel without transferring ownership")
+			}
+		})
+	}
+
 	t.Run("concurrent recycled fd storm under -race", func(t *testing.T) {
 		fds := newMockFDTable()
 		var seq atomic.Int64

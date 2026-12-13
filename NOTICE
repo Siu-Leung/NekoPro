@@ -21,7 +21,7 @@ In accordance with Section 7 of the GNU General Public License v3.0 and the addi
 - **License**: `GPL-3.0-or-later` ([`NekoBox/LICENSE`](NekoBox/LICENSE), [`NekoBox/libcore/LICENSE`](NekoBox/libcore/LICENSE))
 
 ### 2. SagerNet / `sing-box` and SagerNet Go Libraries
-- **Source**: <https://github.com/SagerNet/sing-box> (vendored from upstream `v1.14.6` with local Android/DNS/ClashAPI/adapter patches tracked in [`docs/VENDORED_PATCHES.md`](docs/VENDORED_PATCHES.md))
+- **Source**: <https://github.com/SagerNet/sing-box> (vendored from upstream `v1.14.8` with local Android/DNS/ClashAPI/adapter patches tracked in [`docs/VENDORED_PATCHES.md`](docs/VENDORED_PATCHES.md))
 - **Directory**: [`sing-box/`](sing-box/)
 - **Copyright**: Copyright (C) 2022 by nekohasekai (`<contact-sagernet@sekai.icu>`)
 - **License**: `GPL-3.0-or-later` with Section 7 non-association/naming notice ([`sing-box/LICENSE`](sing-box/LICENSE)); subpackage [`sing-box/common/ja3/LICENSE`](sing-box/common/ja3/LICENSE) (`BSD-3-Clause`)

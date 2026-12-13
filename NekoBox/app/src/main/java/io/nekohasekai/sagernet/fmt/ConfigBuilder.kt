@@ -17,6 +17,7 @@ import io.nekohasekai.sagernet.fmt.shadowsocks.buildSingBoxOutboundShadowsocksBe
 import io.nekohasekai.sagernet.fmt.socks.SOCKSBean
 import io.nekohasekai.sagernet.fmt.socks.buildSingBoxOutboundSocksBean
 import io.nekohasekai.sagernet.fmt.ssh.SSHBean
+import io.nekohasekai.sagernet.fmt.ssh.MissingSshHostKeyException
 import io.nekohasekai.sagernet.fmt.ssh.buildSingBoxOutboundSSHBean
 import io.nekohasekai.sagernet.fmt.tuic.TuicBean
 import io.nekohasekai.sagernet.fmt.tuic.buildSingBoxOutboundTuicBean
@@ -1174,7 +1175,7 @@ internal fun buildRuleTargetOrNull(build: () -> String, onFailure: (Throwable) -
     runCatching(build).onFailure { err ->
         // A fixed rule is not an optional selector candidate. Never drop this
         // rule and route its traffic through the default just because of this check.
-        if (err is UnsupportedAndroidEndpoint) throw err
+        if (err is UnsupportedAndroidEndpoint || err is MissingSshHostKeyException) throw err
         onFailure(err)
     }.getOrNull()
 

@@ -83,15 +83,7 @@ internal object ServiceStateObserver : SagerConnection.Callback, OnPreferenceDat
     suspend fun awaitState(): BaseService.State = resolveCurrentState()
         .takeUnless { it == BaseService.State.Idle } ?: error("Cannot confirm background service state")
 
-    suspend fun awaitReadyForRequest(): Boolean {
-        val state = awaitState()
-        if (state == BaseService.State.Stopped) return false
-        if (state.connected) return true
-        return withTimeoutOrNull(5000L) {
-            while (!awaitState().connected) delay(100)
-            true
-        } ?: error("Proxy service is not ready")
-    }
+    suspend fun awaitReadyForRequest(): Boolean = awaitRequestServiceReady(::awaitState) { delay(it) }
 
     // Never accept an unbound or dead binder as evidence that teardown completed.
     suspend fun stopAndAwait(): Boolean {
@@ -116,4 +108,26 @@ internal suspend fun retryServiceBinding(
         bind()
         if (isReady()) return
     }
+}
+
+/**
+ * Only an initially confirmed stopped service permits the caller to consider a
+ * direct request. A service that stops while we wait must not change that policy.
+ */
+internal suspend fun awaitRequestServiceReady(
+    readState: suspend () -> BaseService.State,
+    pause: suspend (Long) -> Unit,
+): Boolean {
+    val initial = readState()
+    if (initial == BaseService.State.Stopped) return false
+    if (initial.connected) return true
+    return withTimeoutOrNull(5_000L) {
+        var state = initial
+        while (!state.connected) {
+            pause(100L)
+            state = readState()
+            check(state != BaseService.State.Stopped) { "Proxy service stopped before the request" }
+        }
+        true
+    } ?: error("Proxy service is not ready")
 }
