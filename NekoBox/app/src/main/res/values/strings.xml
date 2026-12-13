@@ -755,4 +755,5 @@
     <string name="profile_missing_summary">#%1$d (Missing)</string>
     <string name="ssh_host_key_required">SSH password authentication requires the server host public key.</string>
     <string name="profile_edit_conflict">This profile changed or was deleted. Reopen it before saving.</string>
+    <string name="service_previous_session_stopping">The previous session is still stopping. Wait a moment and try connecting again.</string>
 </resources>

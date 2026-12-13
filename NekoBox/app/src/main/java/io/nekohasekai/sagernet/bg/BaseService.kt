@@ -33,6 +33,7 @@ class BaseService {
 
     companion object {
         private const val EXTRA_REASON = "reload_reason"
+        private val serviceTeardown = ServiceTeardownBarrier()
         private const val EXTRA_PROFILE_ID = "reload_profile_id"
 
         fun putReloadReason(intent: Intent, reason: ReloadReason): Intent = intent.apply {
@@ -406,15 +407,21 @@ class BaseService {
             data.close()
             data.binder.close()
             val serviceInterface = this
+            // Android calls onDestroy and onStartCommand on the same :bg main thread.
+            // Publish the cleanup before returning so another service cannot read old
+            // traffic totals while this session is still settling on IO.
+            val cleanup = serviceTeardown.track()
             runOnIoDispatcher {
-                runCatching { proxyToClose?.close() }.onFailure { Logs.w(it) }
-                runCatching { serviceInterface.onDestroyPlatformAsyncCleanup() }.onFailure { Logs.w(it) }
-                runCatching {
-                    wakeLockToRelease?.apply {
-                        if (isHeld) release()
-                    }
-                }.onFailure { Logs.w(it) }
-                runCatching { DefaultNetworkListener.stop(serviceInterface) }.onFailure { Logs.w(it) }
+                cleanup.finish {
+                    runCatching { proxyToClose?.close() }.onFailure { Logs.w(it) }
+                    runCatching { serviceInterface.onDestroyPlatformAsyncCleanup() }.onFailure { Logs.w(it) }
+                    runCatching {
+                        wakeLockToRelease?.apply {
+                            if (isHeld) release()
+                        }
+                    }.onFailure { Logs.w(it) }
+                    runCatching { DefaultNetworkListener.stop(serviceInterface) }.onFailure { Logs.w(it) }
+                }
             }
         }
 
@@ -611,6 +618,7 @@ class BaseService {
             val startGeneration = ++data.generation
             val connectingJob = data.serviceScope.launch(start = CoroutineStart.LAZY) {
                 try {
+                    check(serviceTeardown.awaitIdle()) { getString(R.string.service_previous_session_stopping) }
                     val profile = withContext(Dispatchers.IO) {
                         BootReceiver.enabled = DataStore.persistAcrossReboot
                         SagerDatabase.proxyDao.getById(DataStore.selectedProxy)
