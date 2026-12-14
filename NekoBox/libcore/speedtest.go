@@ -40,14 +40,14 @@ const (
 	SpeedTestStageCancelled = "cancelled"
 	SpeedTestStageError     = "error"
 
-	DefaultSpeedTestTimeoutMs       = int32(10000)
-	DefaultSpeedTestConnections     = 8
-	DefaultSpeedTestServerListURL   = "https://www.speedtest.net/api/js/servers"
-	FallbackSpeedTestServerListURL  = "https://www.speedtest.net/speedtest-servers-static.php"
-	DefaultSimpleDownloadURL        = "https://speed.cloudflare.com/__down?bytes=200000000"
-	DefaultCloudflareUploadURL      = "https://speed.cloudflare.com/__up"
-	DefaultCloudflareLatencyURL     = "https://speed.cloudflare.com/__down?bytes=0"
-	speedTestBrowserUserAgent       = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	DefaultSpeedTestTimeoutMs        = int32(10000)
+	DefaultSpeedTestConnections      = 8
+	DefaultSpeedTestServerListURL    = "https://www.speedtest.net/api/js/servers"
+	FallbackSpeedTestServerListURL   = "https://www.speedtest.net/speedtest-servers-static.php"
+	DefaultSimpleDownloadURL         = "https://speed.cloudflare.com/__down?bytes=200000000"
+	DefaultCloudflareUploadURL       = "https://speed.cloudflare.com/__up"
+	DefaultCloudflareLatencyURL      = "https://speed.cloudflare.com/__down?bytes=0"
+	speedTestBrowserUserAgent        = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 	speedTestDownloadImageSize       = 1000
 	speedTestUploadPayloadBytes      = int64(999490)
 	speedTestUploadInitialChunkBytes = int64(64 << 10)
@@ -1279,7 +1279,8 @@ func runSimpleDownload(
 	started := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, 0, err
+		downloadErr := downloadCtx.Err()
+		return 0, 0, simpleDownloadResultError(ctx.Err(), downloadErr, err, 0)
 	}
 	defer resp.Body.Close()
 	if err := requireSuccessfulStatus(resp); err != nil {
@@ -1292,28 +1293,24 @@ func runSimpleDownload(
 		_, copyErr := io.Copy(io.Discard, &countingReader{reader: resp.Body, total: &transferred})
 		done <- copyErr
 	}()
+	finish := func(copyErr error) (int64, int64, error) {
+		downloadErr := downloadCtx.Err()
+		callerErr := ctx.Err()
+		total := transferred.Load()
+		rate := calculateSpeedTestRate(total, time.Since(started))
+		progress(speedTestProgress{
+			stage:                 SpeedTestStageDownload,
+			downloadBitsPerSecond: rate,
+			downloadBytes:         total,
+		})
+		return rate, total, simpleDownloadResultError(callerErr, downloadErr, copyErr, total)
+	}
 	ticker := time.NewTicker(speedTestSampleInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case copyErr := <-done:
-			total := transferred.Load()
-			rate := calculateSpeedTestRate(total, time.Since(started))
-			progress(speedTestProgress{
-				stage:                 SpeedTestStageDownload,
-				downloadBitsPerSecond: rate,
-				downloadBytes:         total,
-			})
-			if copyErr != nil {
-				if ctx.Err() == nil && total > 0 && (errors.Is(copyErr, context.DeadlineExceeded) || errors.Is(copyErr, context.Canceled) || errors.Is(downloadCtx.Err(), context.DeadlineExceeded)) {
-					return rate, total, nil
-				}
-				return rate, total, copyErr
-			}
-			if total == 0 {
-				return rate, total, errors.New("simple download transferred no data")
-			}
-			return rate, total, nil
+			return finish(copyErr)
 		case <-ticker.C:
 			total := transferred.Load()
 			progress(speedTestProgress{
@@ -1323,26 +1320,30 @@ func runSimpleDownload(
 			})
 		case <-downloadCtx.Done():
 			_ = resp.Body.Close()
-			copyErr := <-done
-			total := transferred.Load()
-			rate := calculateSpeedTestRate(total, time.Since(started))
-			progress(speedTestProgress{
-				stage:                 SpeedTestStageDownload,
-				downloadBitsPerSecond: rate,
-				downloadBytes:         total,
-			})
-			if err := ctx.Err(); err != nil {
-				return rate, total, err
-			}
-			if total > 0 && errors.Is(downloadCtx.Err(), context.DeadlineExceeded) {
-				return rate, total, nil
-			}
-			if copyErr != nil && !errors.Is(copyErr, context.DeadlineExceeded) && !errors.Is(copyErr, context.Canceled) {
-				return rate, total, copyErr
-			}
-			return rate, total, downloadCtx.Err()
+			return finish(<-done)
 		}
 	}
+}
+
+// Cancellation-driven closure can surface a transport error such as
+// net.ErrClosed. Use the context outcome regardless of which select arm won.
+func simpleDownloadResultError(callerErr, downloadErr, transferErr error, total int64) error {
+	if callerErr != nil {
+		return callerErr
+	}
+	if downloadErr != nil {
+		if total > 0 && errors.Is(downloadErr, context.DeadlineExceeded) {
+			return nil
+		}
+		return downloadErr
+	}
+	if transferErr != nil {
+		return transferErr
+	}
+	if total == 0 {
+		return errors.New("simple download transferred no data")
+	}
+	return nil
 }
 
 // Sample the same server through the same test outbound during a transfer. A

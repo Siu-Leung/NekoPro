@@ -250,6 +250,31 @@ func TestSimpleDownloadTimeoutAndCancellation(t *testing.T) {
 	})
 }
 
+func TestSimpleDownloadResultErrorDistinguishesContextFromTransport(t *testing.T) {
+	closed := errors.New("transport closed")
+	tests := []struct {
+		name                                string
+		callerErr, downloadErr, transferErr error
+		bytes                               int64
+		want                                error
+	}{
+		{"timeout with closed transport", nil, context.DeadlineExceeded, closed, 0, context.DeadlineExceeded},
+		{"partial timeout is a sample", nil, context.DeadlineExceeded, closed, 10, nil},
+		{"caller cancellation with a partial sample", context.Canceled, context.Canceled, closed, 10, context.Canceled},
+		{"caller timeout is not a partial sample", context.DeadlineExceeded, context.DeadlineExceeded, closed, 10, context.DeadlineExceeded},
+		{"unrelated transport error is retained", nil, nil, closed, 10, closed},
+		{"complete", nil, nil, nil, 10, nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := simpleDownloadResultError(tc.callerErr, tc.downloadErr, tc.transferErr, tc.bytes)
+			if !errors.Is(got, tc.want) {
+				t.Fatalf("want %v, got %v", tc.want, got)
+			}
+		})
+	}
+}
+
 func TestTransferPhaseStopsAtConfiguredTimeout(t *testing.T) {
 	started := time.Now()
 	rate, transferred, err := runTransferPhase(
