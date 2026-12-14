@@ -171,7 +171,7 @@ class SubscriptionConfigFileStore internal constructor(
             val userAgent = props?.getProperty("userAgent").orEmpty()
             val updatedAtMs = props?.getProperty("updatedAtMs")?.toLongOrNull()?.takeIf { it > 0L }
                 ?: file.lastModified()
-            val revision = props?.getProperty("revision")?.toLongOrNull()?.takeIf { it >= 0L } ?: 0L
+            val revision = props?.getProperty("revision")?.toLongOrNull()?.takeIf { it > 0L } ?: 1L
             StoredSubscriptionConfig(
                 groupId = groupId,
                 content = content,

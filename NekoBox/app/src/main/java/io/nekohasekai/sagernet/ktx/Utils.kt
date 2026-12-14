@@ -262,8 +262,10 @@ fun Fragment.needRestart() {
 fun triggerFullRestart(ctx: Context) {
     val appCtx = ctx.applicationContext ?: ctx
     runOnDefaultDispatcher {
-        SagerNet.stopService()
-        delay(500)
+        if (!io.nekohasekai.sagernet.bg.ServiceStateObserver.stopAndAwait()) {
+            Logs.w("Restart cancelled: service shutdown not confirmed")
+            return@runOnDefaultDispatcher
+        }
         SagerConnection.restartingApp = true
         val connection = SagerConnection(SagerConnection.CONNECTION_ID_RESTART_BG)
         connection.connect(appCtx, RestartCallback {

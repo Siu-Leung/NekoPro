@@ -732,14 +732,14 @@ data class ProxyEntity(
         @Query("SELECT * FROM proxy_entities WHERE id = :proxyId")
         fun getById(proxyId: Long): ProxyEntity?
 
-        @Query("SELECT id FROM proxy_entities WHERE id IN (:proxyIds)")
-        fun getExistingIds(proxyIds: List<Long>): List<Long>
+        @Query("SELECT id FROM proxy_entities WHERE groupId = :groupId AND id IN (:proxyIds)")
+        fun getExistingIds(groupId: Long, proxyIds: List<Long>): List<Long>
 
         @Query("DELETE FROM proxy_entities WHERE id IN (:proxyId)")
         fun deleteById(proxyId: Long): Int
 
-        @Query("DELETE FROM proxy_entities WHERE id IN (:proxyIds)")
-        fun deleteByIds(proxyIds: List<Long>): Int
+        @Query("DELETE FROM proxy_entities WHERE groupId = :groupId AND id IN (:proxyIds)")
+        fun deleteByIds(groupId: Long, proxyIds: List<Long>): Int
 
         @Query("DELETE FROM proxy_entities WHERE groupId = :groupId")
         fun deleteByGroup(groupId: Long)
@@ -775,6 +775,23 @@ data class ProxyEntity(
 
     fun hasFailedSpeedTest(): Boolean =
         io.nekohasekai.sagernet.SpeedTestOutcome.isFailedSpeedTest(speedTestMode)
+
+    fun invalidateTestResults() {
+        status = 0
+        ping = 0
+        error = null
+        speedTestMode = ""
+        speedTestDownloadBitsPerSecond = 0L
+        speedTestUploadBitsPerSecond = 0L
+        entryIp = ""
+        entryProvider = ""
+        exitIp = ""
+        exitProvider = ""
+        ipInfoUpdatedAt = 0L
+    }
+
+    fun endpointDigest(): ByteArray = java.security.MessageDigest.getInstance("SHA-256")
+        .digest(endpointFingerprint().toByteArray())
 
     fun endpointFingerprint(): String =
         moe.matsuri.nb4a.Protocols.Deduplication(requireBean(), displayType()).hash()

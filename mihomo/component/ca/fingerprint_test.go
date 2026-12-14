@@ -463,3 +463,14 @@ QnMFlEPVjjxOAToZpR9GTnfQXeWBIiGH/pR9hNiTrdZoQ0iy2+tzJOeRf1SktoA+
 naM8THLCV8Sg1Mw4J87VBp6iSNnpn86CcDaTmjvfliHjWbcM2pE38P1ZWrOZyGls
 QyYBNWNgVYkDOnXYukrZVP/u3oDYLdE41V4tC5h9Pmzb/CaIxw==
 -----END CERTIFICATE-----`
+
+func TestMultipleFingerprintsAcceptRotationAndRejectMalformedList(t *testing.T) {
+	first := CalculateFingerprint([]byte("previous"))
+	current := CalculateFingerprint(leafCert.Raw)
+	verify, err := NewFingerprintVerifier(first+","+current, certTime)
+	require.NoError(t, err)
+	require.NoError(t, verify([]*x509.Certificate{leafCert}, ""))
+	require.Error(t, verify([]*x509.Certificate{{Raw: []byte("unrelated")}}, ""))
+	_, err = NewFingerprintVerifier(current+",bad", certTime)
+	require.Error(t, err)
+}

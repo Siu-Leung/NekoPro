@@ -15,7 +15,6 @@ import io.nekohasekai.sagernet.ktx.app
 import io.nekohasekai.sagernet.ktx.runOnDefaultDispatcher
 import io.nekohasekai.sagernet.utils.PackageCache
 import libcore.BoxPlatformInterface
-import libcore.Libcore
 import libcore.NB4AInterface
 import libcore.TunClientAddresses
 import java.net.InetSocketAddress
@@ -60,12 +59,9 @@ class NativeInterface : BoxPlatformInterface, NB4AInterface {
             return "android"
         }
 
-        val packageNames = PackageCache.uidMap[uid]
-        if (!packageNames.isNullOrEmpty()) for (packageName in packageNames) {
-            return packageName
-        }
-
-        error("unknown uid $uid")
+        val names = PackageCache.uidMap[uid]
+        if (!names.isNullOrEmpty()) return names.joinToString("\n")
+        return app.packageManager.getPackagesForUid(uid)?.joinToString("\n").orEmpty()
     }
 
     override fun uidByPackageName(packageName: String): Int {
@@ -96,11 +92,6 @@ class NativeInterface : BoxPlatformInterface, NB4AInterface {
             return
         }
         val service = DataStore.baseService ?: return
-        if (service.data.state == io.nekohasekai.sagernet.bg.BaseService.State.Connected) {
-            runOnDefaultDispatcher {
-                runCatching { Libcore.resetAllConnections(true) }.onFailure { Logs.w(it) }
-            }
-        }
         service.apply {
             runOnDefaultDispatcher {
                 var targetProxyRef: io.nekohasekai.sagernet.bg.proto.ProxyInstance? = null

@@ -190,6 +190,7 @@ internal class SubscriptionCommitCoordinator {
         store: SubscriptionConfigFileStore,
         groupId: Long,
         editedText: String,
+        expectedVersion: Pair<Long, Long>? = null,
         commitRoomAndDisk: suspend (commitDisk: () -> Unit) -> R,
     ): R {
         suspend fun executeUnlocked(): R {
@@ -201,6 +202,12 @@ internal class SubscriptionCommitCoordinator {
                     if (groupId > 0L) {
                         withContext(Dispatchers.IO) {
                             crossProcessLockRef.set(store.acquireCrossProcessLock(groupId, lockOwner))
+                        }
+                    }
+                    if (expectedVersion != null) {
+                        val live = store.snapshotToken(groupId)
+                        check(expectedVersion == (live.revision to live.updatedAtMs)) {
+                            "Subscription changed while editing; reopen the editor before applying this draft"
                         }
                     }
                     val backup = if (groupId > 0L) {

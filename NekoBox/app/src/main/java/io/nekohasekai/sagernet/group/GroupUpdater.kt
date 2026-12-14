@@ -189,7 +189,7 @@ abstract class GroupUpdater {
                     GroupManager.postReload(proxyGroup.id)
 
                     val subscription = proxyGroup.subscription!!
-                    val connected = DataStore.serviceState.connected
+                    val connected = io.nekohasekai.sagernet.bg.ServiceStateObserver.awaitReadyForRequest()
                     val userInterface = GroupManager.userInterface
 
                     if (!byUser && subscription.updateWhenConnectedOnly == true && !connected) {

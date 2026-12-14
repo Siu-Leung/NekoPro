@@ -57,6 +57,7 @@ abstract class StandardV2RaySettingsActivity : ProfileSettingsActivity<StandardV
     private val security = pbm.add(PreferenceBinding(Type.Text, "security"))
     private val sni = pbm.add(PreferenceBinding(Type.Text, "sni"))
     private val alpn = pbm.add(PreferenceBinding(Type.Text, "alpn"))
+    private val pinnedPeer = pbm.add(PreferenceBinding(Type.Text, "pinnedPeerCertificateSha256"))
     private val certificates = pbm.add(PreferenceBinding(Type.Text, "certificates"))
     private val allowInsecure = pbm.add(PreferenceBinding(Type.Bool, "allowInsecure"))
     private val utlsFingerprint = pbm.add(PreferenceBinding(Type.Text, "utlsFingerprint"))
@@ -116,6 +117,7 @@ abstract class StandardV2RaySettingsActivity : ProfileSettingsActivity<StandardV
             sni = ""
             alpn = ""
             certificates = ""
+            pinnedPeerCertificateSha256 = ""
             utlsFingerprint = ""
             realityPubKey = ""
             realityShortId = ""

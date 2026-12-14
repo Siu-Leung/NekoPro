@@ -1029,7 +1029,7 @@ fun buildSingBoxOutboundStandardV2RayBean(
                             val rawFp = bean.utlsFingerprint?.trim().orEmpty()
                             val validatedPins = parseCertSha256PinListStrict(bean.pinnedPeerCertificateSha256)
                             val pinnedHex = if (validatedPins.isNotEmpty()) {
-                                firstCertSha256PinAsHexOrNull(bean.pinnedPeerCertificateSha256)
+                                validatedPins.joinToString(",") { requireNotNull(firstCertSha256PinAsHexOrNull(it)) }
                             } else {
                                 rawFp.takeIf(::isCertSha256Fingerprint)
                             }

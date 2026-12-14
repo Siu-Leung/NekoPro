@@ -17,6 +17,7 @@ import io.nekohasekai.sagernet.fmt.shadowsocks.buildSingBoxOutboundShadowsocksBe
 import io.nekohasekai.sagernet.fmt.socks.SOCKSBean
 import io.nekohasekai.sagernet.fmt.socks.buildSingBoxOutboundSocksBean
 import io.nekohasekai.sagernet.fmt.ssh.SSHBean
+import io.nekohasekai.sagernet.fmt.ssh.MissingSshHostKeyException
 import io.nekohasekai.sagernet.fmt.ssh.buildSingBoxOutboundSSHBean
 import io.nekohasekai.sagernet.fmt.tuic.TuicBean
 import io.nekohasekai.sagernet.fmt.tuic.buildSingBoxOutboundTuicBean
@@ -72,6 +73,7 @@ class ConfigBuildResult(
     val selectorGroupMetaDigest: String = "",
     val referencedProfileIds: Set<Long> = emptySet(),
     val selectorCandidateTags: Set<String>? = null,
+    val rootCustomProfileId: Long = 0L,
 ) {
     data class IndexEntity(var chain: LinkedHashMap<Int, ProxyEntity>)
 }
@@ -704,6 +706,7 @@ fun buildConfig(
                 tag = TAG_PROXY
                 default_ = tagMap[proxy.id]
                 outbounds = selectorOutbounds
+                interrupt_exist_connections = true
             })
         } else {
             buildChain(0, proxy)
@@ -1006,6 +1009,7 @@ fun buildConfig(
             tagMap,
             if (buildSelector) group.id else -1L,
             profileConfigDigests = profileConfigDigests,
+            rootCustomProfileId = if (proxy.requireBean().customConfigJson.isNullOrBlank()) 0L else proxy.id,
             tagToProfileId = tagMap.entries.associate { (id, tag) -> tag to id },
             selectorGroupMetaDigest = if (buildSelector) computeGroupMetaDigest(group) else "",
             referencedProfileIds = referencedProfileIds.toSet(),
@@ -1106,7 +1110,7 @@ internal data class ParsedPortFilter(
     val valid: Boolean,
 )
 
-internal fun parseRulePortFilter(raw: String): ParsedPortFilter {
+internal fun parseRulePortFilter(raw: String, strict: Boolean = false): ParsedPortFilter {
     if (raw.isBlank()) {
         return ParsedPortFilter(ports = null, portRanges = null, valid = true)
     }
@@ -1115,6 +1119,7 @@ internal fun parseRulePortFilter(raw: String): ParsedPortFilter {
     for (entry in raw.listByLineOrComma()) {
         val token = entry.trim()
         if (token.isEmpty()) continue
+        val accepted = ports.size + ranges.size
         val sep = when {
             ':' in token -> ':'
             '-' in token -> '-'
@@ -1145,6 +1150,9 @@ internal fun parseRulePortFilter(raw: String): ParsedPortFilter {
                 ports.add(p)
             }
         }
+        if (strict && ports.size + ranges.size == accepted) {
+            return ParsedPortFilter(ports = null, portRanges = null, valid = false)
+        }
     }
     if (ports.isEmpty() && ranges.isEmpty()) {
         return ParsedPortFilter(ports = null, portRanges = null, valid = false)
@@ -1171,7 +1179,7 @@ internal fun buildRuleTargetOrNull(build: () -> String, onFailure: (Throwable) -
     runCatching(build).onFailure { err ->
         // A fixed rule is not an optional selector candidate. Never drop this
         // rule and route its traffic through the default just because of this check.
-        if (err is UnsupportedAndroidEndpoint) throw err
+        if (err is UnsupportedAndroidEndpoint || err is MissingSshHostKeyException) throw err
         onFailure(err)
     }.getOrNull()
 

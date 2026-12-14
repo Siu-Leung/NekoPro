@@ -3,10 +3,12 @@ package outbound
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"sync"
 	"testing"
+	"time"
 
 	mieruclient "github.com/enfein/mieru/v3/apis/client"
 	"github.com/metacubex/mihomo/component/resolver"
@@ -128,7 +130,7 @@ func (r *blockingUDPResolver) Invalid() bool    { return true }
 func (r *blockingUDPResolver) ClearCache()      {}
 func (r *blockingUDPResolver) ResetConnection() {}
 
-func newTestMieruWithFakeClient(t *testing.T, targetResolver resolver.Resolver) (*Mieru, *fakeMieruLifecycleClient) {
+func newTestMieruWithFakeClient(t *testing.T, targetResolver resolver.Resolver) (*MieruBridge, *fakeMieruLifecycleClient) {
 	t.Helper()
 	opt := MieruOption{
 		BasicOption: BasicOption{
@@ -142,7 +144,7 @@ func newTestMieruWithFakeClient(t *testing.T, targetResolver resolver.Resolver) 
 		UserName:  "alice",
 		Password:  "secret",
 	}
-	m, err := NewMieru(opt)
+	m, err := NewMieruBridge(MieruBridgeOption{MieruOption: opt})
 	if err != nil {
 		t.Fatalf("NewMieru: %v", err)
 	}
@@ -151,7 +153,7 @@ func newTestMieruWithFakeClient(t *testing.T, targetResolver resolver.Resolver) 
 		t.Fatalf("client.Load: %v", err)
 	}
 	fakeClient := newFakeMieruLifecycleClient(cfg)
-	m.client = fakeClient
+	m.session.Client = fakeClient
 	return m, fakeClient
 }
 
@@ -311,4 +313,135 @@ func TestMieruClosePreventsSubsequentAndConcurrentDialsUnderRace(t *testing.T) {
 			t.Fatalf("post-Close ensureClientIsRunning = %v, want net.ErrClosed", err)
 		}
 	})
+}
+
+type failedHandshakeClient struct {
+	*fakeMieruLifecycleClient
+	conn net.Conn
+}
+
+func (f *failedHandshakeClient) DialContext(context.Context, net.Addr) (net.Conn, error) {
+	return f.conn, context.DeadlineExceeded
+}
+
+func TestMieruFailedHandshakeClosesSession(t *testing.T) {
+	for _, network := range []C.NetWork{C.TCP, C.UDP} {
+		m, fake := newTestMieruWithFakeClient(t, &blockingUDPResolver{})
+		left, right := net.Pipe()
+		defer left.Close()
+		defer right.Close()
+		defer m.Close()
+		m.session.Client = &failedHandshakeClient{fake, left}
+		meta := &C.Metadata{NetWork: network, DstIP: netip.MustParseAddr("192.0.2.1"), DstPort: 443}
+		var err error
+		if network == C.TCP {
+			_, err = m.DialContext(context.Background(), meta)
+		} else {
+			_, err = m.ListenPacketContext(context.Background(), meta)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("%v handshake: %v", network, err)
+		}
+		if err := left.SetDeadline(time.Time{}); !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("%v session still open: %v", network, err)
+		}
+	}
+}
+
+func TestMieruCancellationReturnsBeforeLateHandshake(t *testing.T) {
+	m, fake := newTestMieruWithFakeClient(t, &blockingUDPResolver{})
+	started, release := make(chan struct{}), make(chan struct{})
+	fake.dialHook = func() { close(started); <-release }
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.DialContext(ctx, &C.Metadata{NetWork: C.TCP, DstIP: netip.MustParseAddr("192.0.2.1"), DstPort: 443})
+		done <- err
+	}()
+	<-started
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("dial returned %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Error("cancelled request still blocked behind SOCKS response")
+	}
+	close(release)
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMieruReadFirstStartsHandshakeAndRestoresDeadline(t *testing.T) {
+	left, right := net.Pipe()
+	defer left.Close()
+	defer right.Close()
+	conn := &mieruEarlyConn{Conn: left, request: []byte{1}}
+	go func() {
+		var b [1]byte
+		if _, err := right.Read(b[:]); err == nil && b[0] == 1 {
+			_, _ = right.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 80})
+		}
+	}()
+	_ = conn.SetDeadline(time.Now().Add(40 * time.Millisecond))
+	done := make(chan error, 1)
+	go func() { _, err := conn.Read(make([]byte, 1)); done <- err }()
+	select {
+	case err := <-done:
+		if e, ok := err.(net.Error); !ok || !e.Timeout() {
+			t.Fatalf("read: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("read-first handshake lost deadline")
+	}
+}
+
+func TestMieruCancelPartialReply(t *testing.T) {
+	left, right := net.Pipe()
+	defer right.Close()
+	defer left.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- exchangeMieruReply(ctx, left, []byte{1}) }()
+	_ = right.SetDeadline(time.Now().Add(time.Second))
+	if _, err := right.Read(make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := right.Write([]byte{5}); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("session read survived cancellation")
+	}
+}
+
+func TestMieruEarlyDeadlineChangedDuringReply(t *testing.T) {
+	left, right := net.Pipe()
+	defer right.Close()
+	defer left.Close()
+	conn := &mieruEarlyConn{Conn: left, request: []byte{1}}
+	done := make(chan error, 1)
+	go func() { _, err := conn.Write(nil); done <- err }()
+	_ = right.SetDeadline(time.Now().Add(time.Second))
+	if _, err := right.Read(make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(time.Millisecond * 15))
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("deadline update did not interrupt handshake")
+	}
 }

@@ -161,12 +161,12 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 		}
 		proxy, err = outbound.NewSsh(*sshOption)
 	case "mieru":
-		mieruOption := &outbound.MieruOption{BasicOption: basicOption}
+		mieruOption := &outbound.MieruBridgeOption{MieruOption: outbound.MieruOption{BasicOption: basicOption}}
 		err = decoder.Decode(mapping, mieruOption)
 		if err != nil {
 			break
 		}
-		proxy, err = outbound.NewMieru(*mieruOption)
+		proxy, err = outbound.NewMieruBridge(*mieruOption)
 	case "anytls":
 		anytlsOption := &outbound.AnyTLSOption{BasicOption: basicOption}
 		err = decoder.Decode(mapping, anytlsOption)

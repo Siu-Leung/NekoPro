@@ -56,6 +56,11 @@ else:
 }
 
 "${adb_cmd[@]}" install -g "$old_apk"
+version_code_from_package() {
+  sed -n 's/^[[:space:]]*versionCode=\([0-9][0-9]*\)\([[:space:]].*\)\{0,1\}$/\1/p' | sed -n '1p'
+}
+old_code=$("${adb_cmd[@]}" shell dumpsys package "$pkg" | version_code_from_package)
+[[ "$old_code" =~ ^[0-9]+$ ]]
 # Let the baseline complete startup and initialize its profile store before sending
 # the synthetic import. The upgrade gate is about persisted data on an installed app.
 # Wait for the main FAB (present in both v1.2.2 and newer builds; "Add Profile" is
@@ -72,6 +77,11 @@ wait_for_view text "$marker" >/dev/null
 "${adb_cmd[@]}" shell am force-stop "$pkg"
 "${adb_cmd[@]}" install -r -g "$new_apk"
 package_info=$("${adb_cmd[@]}" shell dumpsys package "$pkg")
+new_code=$(version_code_from_package <<< "$package_info")
+if [[ ! "$new_code" =~ ^[0-9]+$ ]] || (( new_code <= old_code )); then
+  printf 'Expected a higher versionCode after upgrade: before=%s after=%s\n' "$old_code" "$new_code" >&2
+  exit 1
+fi
 if ! grep -Fxq "versionName=$expected_version" <<< "$(sed -n 's/^ *\(versionName=.*\)$/\1/p' <<< "$package_info")"; then
   echo "Installed version is not ${expected_version}." >&2
   exit 1

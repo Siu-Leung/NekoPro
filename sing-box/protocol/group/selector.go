@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -40,6 +41,7 @@ type Selector struct {
 	outbounds                    map[string]adapter.Outbound
 	selected                     common.TypedValue[adapter.Outbound]
 	history                      *urltest.HistoryStorage
+	selectionMu                  sync.Mutex
 	interruptGroup               *interrupt.Group
 	interruptExternalConnections bool
 }
@@ -127,7 +129,21 @@ func (s *Selector) Selected(network string) adapter.Outbound {
 }
 
 func (s *Selector) AttachConnection(closer io.Closer) func() {
+	s.selectionMu.Lock()
+	defer s.selectionMu.Unlock()
 	return s.interruptGroup.Add(closer, true)
+}
+
+// AttachSelectedConnection checks the hop resolved by the router under the
+// same lock used to publish a new selection. A late registration must not
+// leave an old outbound attached to the new connection group.
+func (s *Selector) AttachSelectedConnection(next adapter.Outbound, closer io.Closer) (func(), bool) {
+	s.selectionMu.Lock()
+	defer s.selectionMu.Unlock()
+	if s.interruptExternalConnections && s.selected.Load() != next {
+		return nil, false
+	}
+	return s.interruptGroup.Add(closer, true), true
 }
 
 func (s *Selector) References() ([]string, []string) {
@@ -143,9 +159,17 @@ func (s *Selector) SelectOutbound(tag string) bool {
 	if !loaded {
 		return false
 	}
+	s.selectionMu.Lock()
 	if s.selected.Swap(detour) == detour {
+		s.selectionMu.Unlock()
 		return true
 	}
+	// Publish the new connection group with the selected outbound. Cache I/O
+	// and closing the previous group must never interrupt newly attached flows.
+	old := s.interruptGroup
+	s.interruptGroup = interrupt.NewGroup()
+	s.selectionMu.Unlock()
+	old.Interrupt(s.interruptExternalConnections)
 	if s.Tag() != "" {
 		cacheFile := service.FromContext[adapter.CacheFile](s.ctx)
 		if cacheFile != nil {
@@ -155,7 +179,6 @@ func (s *Selector) SelectOutbound(tag string) bool {
 			}
 		}
 	}
-	s.interruptGroup.Interrupt(s.interruptExternalConnections)
 	if s.history != nil {
 		s.history.NotifyUpdated()
 	}
@@ -165,20 +188,54 @@ func (s *Selector) SelectOutbound(tag string) bool {
 	return true
 }
 
+type cancelDial func()
+
+func (c cancelDial) Close() error { c(); return nil }
+
+// Attach the pending handshake before releasing the selection lock.
+func (s *Selector) beginDial(ctx context.Context) (adapter.Outbound, *interrupt.Group, context.Context, func()) {
+	s.selectionMu.Lock()
+	defer s.selectionMu.Unlock()
+	group := s.interruptGroup
+	dialCtx, cancel := context.WithCancel(ctx)
+	remove := group.Add(cancelDial(cancel), interrupt.IsExternalConnectionFromContext(ctx))
+	return s.selected.Load(), group, dialCtx, func() { remove(); cancel() }
+}
+
 func (s *Selector) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	conn, err := s.selected.Load().DialContext(ctx, network, destination)
+	selected, group, dialCtx, finish := s.beginDial(ctx)
+	defer finish()
+	conn, err := selected.DialContext(dialCtx, network, destination)
 	if err != nil {
 		return nil, err
 	}
-	return s.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+	external := interrupt.IsExternalConnectionFromContext(ctx)
+	s.selectionMu.Lock()
+	if group != s.interruptGroup && (!external || s.interruptExternalConnections) {
+		s.selectionMu.Unlock()
+		_ = conn.Close()
+		return nil, net.ErrClosed
+	}
+	defer s.selectionMu.Unlock()
+	return group.NewConn(conn, external), nil
 }
 
 func (s *Selector) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	conn, err := s.selected.Load().ListenPacket(ctx, destination)
+	selected, group, dialCtx, finish := s.beginDial(ctx)
+	defer finish()
+	conn, err := selected.ListenPacket(dialCtx, destination)
 	if err != nil {
 		return nil, err
 	}
-	return s.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+	external := interrupt.IsExternalConnectionFromContext(ctx)
+	s.selectionMu.Lock()
+	if group != s.interruptGroup && (!external || s.interruptExternalConnections) {
+		s.selectionMu.Unlock()
+		_ = conn.Close()
+		return nil, net.ErrClosed
+	}
+	defer s.selectionMu.Unlock()
+	return group.NewPacketConn(conn, external), nil
 }
 
 func RealTag(detour adapter.Outbound, network string) string {

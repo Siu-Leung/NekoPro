@@ -64,7 +64,8 @@ internal class SelectorTrafficTracker(
     var clearGeneration: Long = 0L
         private set
     private val groupClearGenerations = HashMap<Long, Long>()
-    private val baseSecondaryTags = HashMap<Long, List<String>>()
+    private val tagsByProfile = HashMap<Long, MutableSet<String>>()
+    private var memberTagsById: Map<Long, String> = emptyMap()
     private var nextSettlementSeq: Long = 0L
     private val latestSettlementSeq = HashMap<Long, Long>()
     private val persistedSettlementSeq = HashMap<Long, Long>()
@@ -136,6 +137,7 @@ internal class SelectorTrafficTracker(
         activeProfileId: Long,
         queryStats: (tag: String, direction: String) -> Long,
         selectorCandidateTags: Set<String>? = null,
+        profileTags: Map<Long, String> = emptyMap(),
     ) {
         if (trafficUpdater != null) return
         val startRealtime = clockMs()
@@ -143,7 +145,8 @@ internal class SelectorTrafficTracker(
         itemBypass.lastUpdate = startRealtime
         idMap.clear()
         tagMap.clear()
-        baseSecondaryTags.clear()
+        tagsByProfile.clear()
+        memberTagsById = profileTags
         sessionTagTx.clear()
         sessionTagRx.clear()
         pendingMainTx = 0L
@@ -158,12 +161,12 @@ internal class SelectorTrafficTracker(
             // Only mark inactive selector-group members as ignored; keep routing-rule extraProxies active.
             val isSelectorOnlyTag = isSelector && (selectorCandidateTags == null || tag in selectorCandidateTags)
             for (ent in ents) {
+                tagsByProfile.getOrPut(ent.id) { linkedSetOf() }.add(tag)
                 val existing = idMap[ent.id]
                 if (existing != null) {
                     if (tag.isNotEmpty() && tag != existing.tag && tag !in existing.secondaryTags) {
                         val updatedSecondary = existing.secondaryTags + tag
                         existing.secondaryTags = updatedSecondary
-                        baseSecondaryTags[ent.id] = updatedSecondary
                     }
                     if (!isSelectorOnlyTag) {
                         existing.ignore = false
@@ -196,25 +199,26 @@ internal class SelectorTrafficTracker(
         )
     }
 
+    // TrafficUpdater drains each tag once per batch. Give every hop the same
+    // selector delta, while the global counters still consume each tag once.
     private fun activateInitialSelection(id: Long) {
-        val initialData = idMap[id] ?: return
-        selectorNowFakeTag = initialData.tag
+        val active = memberTagsById[id] ?: tagsByProfile[id]?.firstOrNull() ?: return
+        val previous = selectorNowFakeTag
+        selectorNowFakeTag = active
         selectorNowId = id
-        val extras = baseSecondaryTags[id].orEmpty()
-        initialData.apply {
-            tag = TAG_PROXY
-            secondaryTags = buildList {
-                if (selectorNowFakeTag.isNotEmpty() && selectorNowFakeTag != TAG_PROXY) {
-                    add(selectorNowFakeTag)
-                }
-                for (extra in extras) {
-                    if (extra.isNotEmpty() && extra != TAG_PROXY && extra !in this) {
-                        add(extra)
-                    }
-                }
-            }
-            lastUpdate = clockMs()
-            ignore = false
+        val now = clockMs()
+        for ((profileId, tags) in tagsByProfile) {
+            val item = idMap.getValue(profileId)
+            val selected = active in tags
+            // Legacy callers without an explicit candidate set mark fixed routes themselves.
+            if (selectorMemberTags == null && !selected && previous !in tags) continue
+            val counted = tags.filter { it == active || selectorMemberTags?.contains(it) != true }
+            item.ignore = !selected && (selectorMemberTags == null || counted.isEmpty())
+            item.tag = if (selected) TAG_PROXY else counted.firstOrNull() ?: tags.first()
+            item.secondaryTags = counted.filter { it != item.tag }
+            item.txRate = 0L
+            item.rxRate = 0L
+            item.lastUpdate = now
         }
     }
 
@@ -223,75 +227,28 @@ internal class SelectorTrafficTracker(
         trafficMap: Map<String, List<ProxyEntity>>?,
         collectPersistence: Boolean,
     ): List<SettledProfileTraffic> {
-        if (selectorNowId == id) return emptyList()
-        val newData = idMap[id] ?: return emptyList()
-        val oldId = selectorNowId
-        val oldFakeTag = selectorNowFakeTag
-        val oldData = idMap[oldId]
-
-        Logs.d("select traffic count $TAG_PROXY to $id, old id is $oldId")
-
-        val settled = ArrayList<SettledProfileTraffic>(1)
-        if (oldData != null) {
-            // Drain TAG_PROXY + oldData.secondaryTags FIRST so pre-switch bytes go strictly to oldData.
-            drainUpdater()
-            val memberTags = selectorMemberTags
-            val restoredSecondary = baseSecondaryTags[oldId].orEmpty()
-            val shouldIgnoreOld = memberTags == null || (
-                oldFakeTag in memberTags && restoredSecondary.all { it in memberTags }
-            )
-            oldData.apply {
-                tag = oldFakeTag
-                secondaryTags = restoredSecondary
-                ignore = shouldIgnoreOld
-                txRate = 0L
-                rxRate = 0L
-            }
-            if (collectPersistence) {
-                val matchedEntities = trafficMap?.get(oldFakeTag)
-                    ?.filter { it.id == oldId }
-                    .orEmpty()
-                for (ent in matchedEntities) {
-                    ent.tx = oldData.tx
-                    ent.rx = oldData.rx
+        if (selectorNowId == id || id !in idMap) return emptyList()
+        drainUpdater()
+        val settled = mutableListOf<SettledProfileTraffic>()
+        if (collectPersistence) {
+            val oldMembers = trafficMap?.get(selectorNowFakeTag).orEmpty()
+            val ids = oldMembers.mapTo(linkedSetOf()) { it.id }
+            if (selectorNowId >= 0L) ids.add(selectorNowId)
+            for (oldId in ids) {
+                val data = idMap[oldId] ?: continue
+                val group = oldMembers.firstOrNull { it.id == oldId }?.groupId ?: 0L
+                oldMembers.filter { it.id == oldId }.forEach {
+                    it.tx = data.tx
+                    it.rx = data.rx
                 }
-                if (oldId >= 0L) {
-                    val entGroupId = matchedEntities.firstOrNull()?.groupId ?: 0L
-                    settled.add(
-                        SettledProfileTraffic(
-                            profileId = oldId,
-                            tx = oldData.tx,
-                            rx = oldData.rx,
-                            groupId = entGroupId,
-                            clearGeneration = clearGenerationForGroup(entGroupId),
-                            settlementSeq = allocateSettlementSeq(oldId),
-                        )
-                    )
-                }
+                settled.add(SettledProfileTraffic(
+                    profileId = oldId, tx = data.tx, rx = data.rx, groupId = group,
+                    clearGeneration = clearGenerationForGroup(group),
+                    settlementSeq = allocateSettlementSeq(oldId),
+                ))
             }
         }
-
-        selectorNowFakeTag = newData.tag
-        selectorNowId = id
-        val newExtras = baseSecondaryTags[id].orEmpty()
-        newData.apply {
-            tag = TAG_PROXY
-            // WHY: In sing-box 1.14, TCP/UDP `RoutedConnection` counts against the outer Selector
-            // tag (`proxy`), whereas L3 `RoutedFlow` counts against the resolved leaf outbound tag
-            // (`chain[last]`). Summing both non-overlapping counters guarantees exact speed in Selector mode.
-            secondaryTags = buildList {
-                if (selectorNowFakeTag.isNotEmpty() && selectorNowFakeTag != TAG_PROXY) {
-                    add(selectorNowFakeTag)
-                }
-                for (extra in newExtras) {
-                    if (extra.isNotEmpty() && extra != TAG_PROXY && extra !in this) {
-                        add(extra)
-                    }
-                }
-            }
-            lastUpdate = clockMs()
-            ignore = false
-        }
+        activateInitialSelection(id)
         return settled
     }
 
@@ -484,6 +441,7 @@ class TrafficLooper(
             activeProfileId = proxy.activeProfileId,
             queryStats = proxy.box::queryStats,
             selectorCandidateTags = candidateTags,
+            profileTags = proxy.config.profileTagMap,
         )
         return true
     }

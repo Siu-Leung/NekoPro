@@ -63,6 +63,11 @@
             app:title="@string/alpn"
             app:useSimpleSummaryProvider="true" />
         <EditTextPreference
+            app:icon="@drawable/ic_baseline_push_pin_24"
+            app:key="serverPinnedCertChainSha256"
+            app:title="@string/pinned_certchain_sha256"
+            app:useSimpleSummaryProvider="true" />
+        <EditTextPreference
             app:icon="@drawable/ic_baseline_vpn_key_24"
             app:key="serverCertificates"
             app:title="@string/certificates"

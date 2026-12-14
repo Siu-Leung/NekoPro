@@ -94,6 +94,15 @@ func executeAndroidRawDNSQuery(ctx context.Context, networkHandle int64, request
 		}
 	}
 
+	// The reply and cancellation can become ready during the same poll.
+	// Keep ownership here so the deferred cleanup releases the descriptor.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !time.Now().Before(deadline) {
+		return nil, context.DeadlineExceeded
+	}
+
 	bufSize := ops.bufSize
 	if bufSize <= 0 {
 		bufSize = defaultAndroidRawDNSBufferSize
@@ -103,6 +112,9 @@ func executeAndroidRawDNSQuery(ctx context.Context, networkHandle int64, request
 	// Transfer fd ownership BEFORE calling android_res_nresult, which always closes fd.
 	fdOwned = false
 	_, n := ops.result(fd, response)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if n < 0 {
 		return nil, unix.Errno(-n)
 	}

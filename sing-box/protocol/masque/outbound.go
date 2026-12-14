@@ -5,7 +5,7 @@ import (
 	"net"
 	"os"
 	"strings"
-	"sync"
+	"time"
 
 	"github.com/metacubex/mihomo/adapter/outbound"
 	C "github.com/metacubex/mihomo/constant"
@@ -28,13 +28,9 @@ func RegisterOutbound(registry *outboundAdapter.Registry) {
 
 type Outbound struct {
 	outboundAdapter.Adapter
-	ctx       context.Context
-	proxy     C.ProxyAdapter
-	logger    log.ContextLogger
-	hookMu    sync.Mutex
-	closed    bool
-	release   func()
-	closeOnce sync.Once
+	ctx    context.Context
+	pool   *mihomo_adapter.ProxyPool
+	logger log.ContextLogger
 }
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.MasqueOutboundOptions) (adapter.Outbound, error) {
@@ -117,7 +113,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	return &Outbound{
 		Adapter: outboundAdapter.NewAdapterWithDialerOptions(boxConstant.TypeMasque, tag, networks, options.DialerOptions),
 		ctx:     ctx,
-		proxy:   proxy,
+		pool:    mihomo_adapter.NewProxyPool(proxy, func() (C.ProxyAdapter, error) { return outbound.NewMasque(masqueOpt) }),
 		logger:  logger,
 	}, nil
 }
@@ -135,30 +131,26 @@ func buildMetadata(network C.NetWork, destination M.Socksaddr) *C.Metadata {
 	return meta
 }
 
-func (h *Outbound) isClosed() bool {
-	h.hookMu.Lock()
-	closed := h.closed
-	h.hookMu.Unlock()
-	return closed
-}
+var _ adapter.InterfaceUpdateListener = (*Outbound)(nil)
+
+func (h *Outbound) InterfaceUpdated(context.Context) { h.pool.Reset() }
 
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	if h.isClosed() {
-		return nil, net.ErrClosed
-	}
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.Outbound = h.Tag()
 	metadata.Destination = destination
 	switch N.NetworkName(network) {
 	case N.NetworkTCP:
 		h.logger.InfoContext(ctx, "masque outbound connection to ", destination)
-		conn, err := h.proxy.DialContext(ctx, buildMetadata(C.TCP, destination))
+		lease, err := h.pool.Acquire(ctx)
 		if err != nil {
 			return nil, err
 		}
-		if h.isClosed() {
-			_ = conn.Close()
-			return nil, net.ErrClosed
+		defer lease.Release()
+		conn, err := lease.Proxy().DialContext(lease.Context, buildMetadata(C.TCP, destination))
+		err = lease.Finish(conn, err, false)
+		if err != nil {
+			return nil, err
 		}
 		return conn, nil
 	case N.NetworkUDP:
@@ -173,23 +165,20 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 }
 
 func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	if h.isClosed() {
-		return nil, net.ErrClosed
-	}
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.Outbound = h.Tag()
 	metadata.Destination = destination
 	h.logger.InfoContext(ctx, "masque outbound packet connection to ", destination)
 	meta := buildMetadata(C.UDP, destination)
-	pc, err := h.proxy.ListenPacketContext(ctx, meta)
+	lease, err := h.pool.Acquire(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if h.isClosed() {
-		if pc != nil {
-			_ = pc.Close()
-		}
-		return nil, net.ErrClosed
+	defer lease.Release()
+	pc, err := lease.Proxy().ListenPacketContext(lease.Context, meta)
+	err = lease.Finish(pc, err, false)
+	if err != nil {
+		return nil, err
 	}
 	// mihomo resolved a domain destination into meta.DstIP and the returned
 	// connection only accepts IP addresses; translate between them.
@@ -199,32 +188,11 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 var _ adapter.Lifecycle = (*Outbound)(nil)
 
 func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
-	if stage != adapter.StartStateInitialize {
-		return nil
+	if stage == adapter.StartStateInitialize {
+		h.pool.Start(h.ctx)
+		scope.Add(h.Close)
 	}
-	h.hookMu.Lock()
-	if !h.closed && h.release == nil {
-		h.release = mihomo_adapter.InstallProtectHook(h.ctx)
-	}
-	h.hookMu.Unlock()
-	scope.Add(h.Close)
 	return nil
 }
 
-func (h *Outbound) Close() error {
-	var closeErr error
-	h.closeOnce.Do(func() {
-		h.hookMu.Lock()
-		h.closed = true
-		release := h.release
-		h.release = nil
-		h.hookMu.Unlock()
-		if h.proxy != nil {
-			closeErr = h.proxy.Close()
-		}
-		if release != nil {
-			release()
-		}
-	})
-	return closeErr
-}
+func (h *Outbound) Close() error { return h.pool.Close(1500 * time.Millisecond) }

@@ -179,6 +179,7 @@ class V154ProtocolAndConfigRegressionTest {
             serverPort = 22
             username = "root"
             authType = SSHBean.AUTH_TYPE_PASSWORD
+            publicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
             password = "real-password"
             privateKey = "STALE-PRIVATE-KEY"
             privateKeyPassphrase = "STALE-PASSPHRASE"

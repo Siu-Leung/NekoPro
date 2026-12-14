@@ -143,3 +143,26 @@ func TestAndroidTunUIDRules(t *testing.T) {
 		t.Fatal("addresses must follow their box lifetime")
 	}
 }
+
+type sharedUIDPlatform struct {
+	testUIDPlatform
+	names string
+}
+
+func (p *sharedUIDPlatform) PackageNameByUid(int32) (string, error) { return p.names, nil }
+
+func TestConnectionOwnerPackageList(t *testing.T) {
+	original, oldProc := intfBox, useProcfs
+	defer func() { intfBox, useProcfs = original, oldProc }()
+	p := &sharedUIDPlatform{}
+	p.uid = 12345
+	intfBox, useProcfs = p, false
+	w := newBoxPlatformInterfaceWrapper(false)
+	for names, want := range map[string][]string{"": nil, "one.example\ntwo.example": {"one.example", "two.example"}} {
+		p.names = names
+		result, err := w.FindConnectionOwner(&adapter.FindConnectionOwnerRequest{SourceAddress: "127.0.0.1", DestinationAddress: "127.0.0.1"})
+		if err != nil || !slices.Equal(result.AndroidPackageNames, want) {
+			t.Fatalf("owner=%v err=%v", result, err)
+		}
+	}
+}

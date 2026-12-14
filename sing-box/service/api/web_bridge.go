@@ -56,6 +56,14 @@ func (b *webBridge) ServeHTTP(writer http.ResponseWriter, request *http.Request)
 	contentType := request.Header.Get("Content-Type")
 	switch {
 	case isWebSocketGRPCRequest(request):
+		// Reuse the outer CORS middleware's configured origin matching, including wildcards.
+		if origin := request.Header.Get("Origin"); origin != "" {
+			allowed := writer.Header().Get("Access-Control-Allow-Origin")
+			if allowed != "*" && allowed != origin {
+				http.Error(writer, "Origin not allowed", http.StatusForbidden)
+				return
+			}
+		}
 		b.serveWebSocket(writer, request)
 	case request.Method == http.MethodPost && strings.HasPrefix(contentType, contentTypeGRPCWeb):
 		b.serveWeb(writer, request)

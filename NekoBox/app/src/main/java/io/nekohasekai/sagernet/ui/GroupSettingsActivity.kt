@@ -266,20 +266,28 @@ class GroupSettingsActivity(
         if (loadingDnsCandidates) return
         val link = DataStore.subscriptionLink
         if (link.isBlank()) return
-        val isConnected = DataStore.serviceState.connected
-        val confirm = !isConnected &&
-            (link.startsWith("http://", ignoreCase = true) || DataStore.subscriptionUpdateWhenConnectedOnly)
-        if (confirm) {
-            dnsCandidatesDialog = AlertDialog.Builder(this).setMessage(R.string.update_subscription_warning)
-                .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(R.string.group_dns_candidates_load) { _, _ ->
-                    if (link == DataStore.subscriptionLink) {
-                        fetchDnsCandidates(fragment, link, forceProxy = DataStore.serviceState.connected)
-                    }
-                }.show()
-        } else {
-            // Lock forceProxy when connected so a mid-loop VPN drop fails closed instead of leaking direct.
-            fetchDnsCandidates(fragment, link, forceProxy = isConnected)
+        lifecycleScope.launch {
+            val isConnected = io.nekohasekai.sagernet.bg.ServiceStateObserver.resolveCurrentState().connected
+            if (loadingDnsCandidates || link != DataStore.subscriptionLink || isDestroyed) return@launch
+            val confirm = !isConnected &&
+                (link.startsWith("http://", ignoreCase = true) || DataStore.subscriptionUpdateWhenConnectedOnly)
+            if (confirm) {
+                dnsCandidatesDialog = AlertDialog.Builder(this@GroupSettingsActivity).setMessage(R.string.update_subscription_warning)
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .setPositiveButton(R.string.group_dns_candidates_load) { _, _ ->
+                        if (link == DataStore.subscriptionLink) {
+                            lifecycleScope.launch {
+                                val state = io.nekohasekai.sagernet.bg.ServiceStateObserver.resolveCurrentState()
+                                if (link == DataStore.subscriptionLink && !loadingDnsCandidates) {
+                                    fetchDnsCandidates(fragment, link, forceProxy = state.connected)
+                                }
+                            }
+                        }
+                    }.show()
+            } else {
+                // Lock forceProxy when connected so a mid-loop VPN drop fails closed instead of leaking direct.
+                fetchDnsCandidates(fragment, link, forceProxy = isConnected)
+            }
         }
     }
 

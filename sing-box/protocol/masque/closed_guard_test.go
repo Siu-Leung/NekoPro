@@ -3,6 +3,7 @@ package masque
 import (
 	"context"
 	"errors"
+	"github.com/sagernet/sing-box/protocol/mihomo_adapter"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -67,7 +68,7 @@ func newTestOutbound(proxy C.ProxyAdapter) *Outbound {
 	return &Outbound{
 		Adapter: outboundAdapter.NewAdapterWithDialerOptions(boxConstant.TypeMasque, "test-masque", []string{N.NetworkTCP, N.NetworkUDP}, option.DialerOptions{}),
 		ctx:     context.Background(),
-		proxy:   proxy,
+		pool:    mihomo_adapter.NewProxyPool(proxy, nil),
 		logger:  log.NewNOPFactory().Logger(),
 	}
 }

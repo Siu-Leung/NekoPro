@@ -89,10 +89,30 @@ func TestPacketEncodingNoneVsUnspecifiedDefault(t *testing.T) {
 			t.Fatalf("NewOutbound(packet_encoding=%q) failed: %v", tc.packetEncoding, err)
 		}
 		out := outAdapter.(*Outbound)
-		if got := out.proxy.ProxyInfo().XUDP; got != tc.wantXUDP {
+		lease, err := out.pool.Acquire(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease.Release()
+		if got := lease.Proxy().ProxyInfo().XUDP; got != tc.wantXUDP {
 			_ = out.Close()
 			t.Fatalf("packet_encoding=%q: ProxyInfo().XUDP = %v, want %v", tc.packetEncoding, got, tc.wantXUDP)
 		}
+
+		old, err := out.pool.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.InterfaceUpdated(ctx)
+		fresh, err := out.pool.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if old.Proxy() == fresh.Proxy() || old.Finish(nil, nil, false) == nil || fresh.Finish(nil, nil, false) != nil {
+			t.Fatal("interface change did not isolate the old client")
+		}
+		old.Release()
+		fresh.Release()
 		_ = out.Close()
 	}
 }

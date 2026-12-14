@@ -11,7 +11,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"sync"
+	"time"
 
 	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/component/resolver"
@@ -38,13 +38,9 @@ func RegisterOutbound(registry *outboundAdapter.Registry) {
 type Outbound struct {
 	outboundAdapter.Adapter
 	ctx       context.Context
-	proxy     C.ProxyAdapter
-	uotClient *uot.Client
+	pool      *mihomo_adapter.ProxyPool
 	logger    log.ContextLogger
-	hookMu    sync.Mutex
-	closed    bool
-	release   func()
-	closeOnce sync.Once
+	uotClient *uot.Client
 }
 
 func isRecognizedBrowserFingerprint(fp string) bool {
@@ -63,6 +59,15 @@ func parseFingerprintStrict(fp, clientFP string) (certFingerprint string, browse
 	fp = strings.TrimSpace(fp)
 	if fp == "" {
 		return "", browserFingerprint, nil
+	}
+	if strings.Contains(fp, ",") {
+		for _, pin := range strings.Split(fp, ",") {
+			raw, err := hex.DecodeString(strings.ReplaceAll(strings.TrimSpace(pin), ":", ""))
+			if err != nil || len(raw) != 32 {
+				return "", "", fmt.Errorf("vless_xhttp: invalid certificate SHA-256 fingerprint list")
+			}
+		}
+		return fp, browserFingerprint, nil
 	}
 	clean := strings.ReplaceAll(fp, ":", "")
 	if len(clean) == 64 {
@@ -475,7 +480,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	out := &Outbound{
 		Adapter: outboundAdapter.NewAdapterWithDialerOptions(boxConstant.TypeVlessXHTTP, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.DialerOptions),
 		ctx:     ctx,
-		proxy:   proxy,
+		pool:    mihomo_adapter.NewProxyPool(proxy, func() (C.ProxyAdapter, error) { return outbound.NewVless(*vlessOption) }),
 		logger:  logger,
 	}
 
@@ -497,17 +502,11 @@ func (d vlessXHTTPDialer) ListenPacket(ctx context.Context, destination M.Socksa
 	return nil, os.ErrInvalid
 }
 
-func (h *Outbound) isClosed() bool {
-	h.hookMu.Lock()
-	closed := h.closed
-	h.hookMu.Unlock()
-	return closed
-}
+var _ adapter.InterfaceUpdateListener = (*Outbound)(nil)
+
+func (h *Outbound) InterfaceUpdated(context.Context) { h.pool.Reset() }
 
 func (h *Outbound) createProxy(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
-	if h.isClosed() {
-		return nil, net.ErrClosed
-	}
 	meta := &C.Metadata{
 		NetWork: C.TCP,
 		Host:    destination.AddrString(),
@@ -517,21 +516,20 @@ func (h *Outbound) createProxy(ctx context.Context, destination M.Socksaddr) (ne
 		meta.DstIP = destination.Addr
 		meta.Host = ""
 	}
-	conn, err := h.proxy.DialContext(ctx, meta)
+	lease, err := h.pool.Acquire(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if h.isClosed() {
-		_ = conn.Close()
-		return nil, net.ErrClosed
+	defer lease.Release()
+	conn, err := lease.Proxy().DialContext(lease.Context, meta)
+	err = lease.Finish(conn, err, false)
+	if err != nil {
+		return nil, err
 	}
 	return conn, nil
 }
 
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	if h.isClosed() {
-		return nil, net.ErrClosed
-	}
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.Outbound = h.Tag()
 	metadata.Destination = destination
@@ -551,9 +549,6 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 }
 
 func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	if h.isClosed() {
-		return nil, net.ErrClosed
-	}
 	meta := &C.Metadata{
 		NetWork: C.UDP,
 		Host:    destination.AddrString(),
@@ -563,12 +558,15 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 		meta.DstIP = destination.Addr
 		meta.Host = ""
 	}
-	pc, err := h.proxy.ListenPacketContext(ctx, meta)
-	if h.isClosed() {
-		if pc != nil {
-			_ = pc.Close()
-		}
-		return nil, net.ErrClosed
+	lease, err := h.pool.Acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer lease.Release()
+	pc, err := lease.Proxy().ListenPacketContext(lease.Context, meta)
+	err = lease.Finish(pc, err, false)
+	if err != nil && (errors.Is(err, net.ErrClosed) || lease.Context.Err() != nil) {
+		return nil, err
 	}
 	if err == nil && pc != nil {
 		// mihomo resolved a domain destination into meta.DstIP and the
@@ -580,20 +578,16 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	} else {
 		h.logger.DebugContext(ctx, "vless-xhttp native UDP returned nil, falling back to UoT")
 	}
-	if h.isClosed() {
-		return nil, net.ErrClosed
-	}
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.Outbound = h.Tag()
 	metadata.Destination = destination
 	h.logger.InfoContext(ctx, "vless-xhttp outbound UoT packet connection to ", destination)
-	uotPC, err := h.uotClient.ListenPacket(ctx, destination)
+	uotPC, err := h.uotClient.ListenPacket(lease.Context, destination)
 	if err != nil {
 		return nil, err
 	}
-	if h.isClosed() {
-		_ = uotPC.Close()
-		return nil, net.ErrClosed
+	if err = lease.Finish(uotPC, nil, false); err != nil {
+		return nil, err
 	}
 	return uotPC, nil
 }
@@ -601,32 +595,11 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 var _ adapter.Lifecycle = (*Outbound)(nil)
 
 func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
-	if stage != adapter.StartStateInitialize {
-		return nil
+	if stage == adapter.StartStateInitialize {
+		h.pool.Start(h.ctx)
+		scope.Add(h.Close)
 	}
-	h.hookMu.Lock()
-	if !h.closed && h.release == nil {
-		h.release = mihomo_adapter.InstallProtectHook(h.ctx)
-	}
-	h.hookMu.Unlock()
-	scope.Add(h.Close)
 	return nil
 }
 
-func (h *Outbound) Close() error {
-	var closeErr error
-	h.closeOnce.Do(func() {
-		h.hookMu.Lock()
-		h.closed = true
-		release := h.release
-		h.release = nil
-		h.hookMu.Unlock()
-		if h.proxy != nil {
-			closeErr = h.proxy.Close()
-		}
-		if release != nil {
-			release()
-		}
-	})
-	return closeErr
-}
+func (h *Outbound) Close() error { return h.pool.Close(1500 * time.Millisecond) }

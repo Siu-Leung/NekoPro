@@ -43,9 +43,11 @@ import kotlinx.coroutines.sync.withLock
 class ServiceNotification(
     private val service: BaseService.Interface, title: String,
     channel: String, visible: Boolean = false,
+    private val notificationId: Int = MAIN_ID,
 ) : BroadcastReceiver() {
     companion object {
-        const val notificationId = 1
+        const val MAIN_ID = 1
+        const val REJECTED_ID = 0x4e50
         val flags =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
 

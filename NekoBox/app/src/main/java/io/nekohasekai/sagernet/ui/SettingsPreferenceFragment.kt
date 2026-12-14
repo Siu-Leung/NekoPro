@@ -206,9 +206,18 @@ class SettingsPreferenceFragment : PreferenceFragmentCompat() {
             true
         }
 
-        serviceMode.setOnPreferenceChangeListener { _, _ ->
-            if (DataStore.serviceState.started) SagerNet.stopService()
-            true
+        serviceMode.setOnPreferenceChangeListener { pref, newValue ->
+            // Do not publish the new mode while the old service owns the ports.
+            pref.isEnabled = false
+            runOnDefaultDispatcher {
+                val stopped = io.nekohasekai.sagernet.bg.ServiceStateObserver.stopAndAwait()
+                onMainDispatcher {
+                    pref.isEnabled = true
+                    if (stopped) (pref as SimpleMenuPreference).value = newValue.toString()
+                    else if (isAdded) android.widget.Toast.makeText(requireContext(), R.string.backup_service_busy, android.widget.Toast.LENGTH_LONG).show()
+                }
+            }
+            false
         }
 
         val tunImplementation = findPreference<SimpleMenuPreference>(Key.TUN_IMPLEMENTATION)!!
@@ -232,6 +241,7 @@ class SettingsPreferenceFragment : PreferenceFragmentCompat() {
         mixedPort.onPreferenceChangeListener = reloadListener
         appendHttpProxy.onPreferenceChangeListener = reloadListener
         showDirectSpeed.onPreferenceChangeListener = reloadListener
+        findPreference<Preference>("showGroupInNotification")?.onPreferenceChangeListener = reloadListener
         trafficSniffing.onPreferenceChangeListener = reloadListener
         bypassLan.onPreferenceChangeListener = reloadListener
         bypassLanInCore.onPreferenceChangeListener = reloadListener

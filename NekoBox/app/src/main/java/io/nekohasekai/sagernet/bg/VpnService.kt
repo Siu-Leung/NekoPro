@@ -16,6 +16,7 @@ import io.nekohasekai.sagernet.fmt.hysteria.HysteriaBean
 import io.nekohasekai.sagernet.ktx.*
 import io.nekohasekai.sagernet.ui.VpnRequestActivity
 import io.nekohasekai.sagernet.utils.Subnet
+import java.util.concurrent.atomic.AtomicLong
 import android.net.VpnService as BaseVpnService
 
 class VpnService : BaseVpnService(),
@@ -35,13 +36,14 @@ class VpnService : BaseVpnService(),
     var conn: ParcelFileDescriptor? = null
 
     private var metered = false
+    private val protectServerOwner = AtomicLong()
 
     override var upstreamInterfaceName: String? = null
     override var lastConnectedInterfaceName: String? = null
 
     override suspend fun startProcesses() {
         DataStore.vpnService = this
-        libcore.Libcore.startProtectServer()
+        protectServerOwner.set(libcore.Libcore.startProtectServer())
         super.startProcesses() // launch proxy instance
     }
 
@@ -62,14 +64,21 @@ class VpnService : BaseVpnService(),
     }
 
     override fun onDestroyPlatformAsyncCleanup() {
-        runCatching { libcore.Libcore.stopProtectServer() }.onFailure { Logs.w(it) }
+        runCatching { releaseProtectServer() }.onFailure { Logs.w(it) }
     }
 
     @Suppress("EXPERIMENTAL_API_USAGE")
     override fun killProcesses() {
         onDestroyPlatformCleanup()
-        super.killProcesses()
-        libcore.Libcore.stopProtectServer()
+        try {
+            super.killProcesses()
+        } finally {
+            releaseProtectServer()
+        }
+    }
+
+    private fun releaseProtectServer() {
+        libcore.Libcore.stopProtectServer(protectServerOwner.getAndSet(0))
     }
 
     override fun onBind(intent: Intent) = when (intent.action) {
@@ -79,10 +88,14 @@ class VpnService : BaseVpnService(),
 
     override val data = BaseService.Data(this)
     override val tag = "SagerNetVpnService"
-    override fun createNotification(profileName: String) =
-        ServiceNotification(this, profileName, "service-vpn")
+    override fun createNotification(profileName: String, notificationId: Int) =
+        ServiceNotification(this, profileName, "service-vpn", notificationId = notificationId)
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val owner = DataStore.baseService
+        if (owner != null && owner !== this) {
+            return super<BaseService.Interface>.onStartCommand(intent, flags, startId)
+        }
         if (DataStore.serviceMode == Key.MODE_VPN) {
             if (prepare(this) != null) {
                 runCatching {
@@ -123,10 +136,11 @@ class VpnService : BaseVpnService(),
 //        val tunOptions = JSONObject(tunOptionsJson)
 
         // address & route & MTU ...... use NB4A GUI config
+        val tun = checkNotNull(data.proxy?.tunSettings) { "No VPN configuration for this session" }
         val builder = Builder().setConfigureIntent(SagerNet.configureIntent(this))
             .setSession(getString(R.string.app_name))
-            .setMtu(DataStore.mtu)
-        val ipv6Mode = DataStore.ipv6Mode
+            .setMtu(tun.mtu)
+        val ipv6Mode = tun.ipv6Mode
 
         // The GUI, not the inbound JSON, chooses the actual TUN client addresses.
         fun addClientAddress(host: String, prefixLength: Int) {

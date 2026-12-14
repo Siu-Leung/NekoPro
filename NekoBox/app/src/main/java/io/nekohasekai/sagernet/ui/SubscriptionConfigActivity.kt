@@ -67,6 +67,18 @@ class SubscriptionConfigActivity : ThemedActivity() {
     private var restoredUnsavedDraft: Boolean = false
     private var isSuppressingDirtyTracking: Boolean = false
     private var editorEditGeneration: Long = 0L
+    private var baseRevision = -1L
+    private var baseTimestamp = -1L
+    private var baseSource: ByteArray? = null
+
+    private fun sourceDigest(group: ProxyGroup): ByteArray =
+        java.security.MessageDigest.getInstance("SHA-256").digest(group.subscription?.link.orEmpty().toByteArray())
+
+    private fun rememberBase(group: ProxyGroup, stored: StoredSubscriptionConfig?) {
+        baseRevision = stored?.revision ?: 0L
+        baseTimestamp = stored?.updatedAtMs ?: 0L
+        baseSource = sourceDigest(group)
+    }
     private var isBusy: Boolean = false
     private var manualDnsSaved: Boolean = false
     private var savedManualDns: String = ""
@@ -126,6 +138,9 @@ class SubscriptionConfigActivity : ThemedActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        outState.putLong("draftRevision", baseRevision)
+        outState.putLong("draftTimestamp", baseTimestamp)
+        outState.putByteArray("draftSource", baseSource)
         outState.putLong(STATE_GROUP_ID, groupId)
         outState.putBoolean(STATE_HAS_UNSAVED_EDITS, hasUnsavedEdits)
         outState.putBoolean(STATE_MANUAL_DNS_SAVED, manualDnsSaved)
@@ -181,6 +196,9 @@ class SubscriptionConfigActivity : ThemedActivity() {
                     isSuppressingDirtyTracking = false
                 }
                 hasUnsavedEdits = true
+                baseRevision = savedInstanceState.getLong("draftRevision", -1L)
+                baseTimestamp = savedInstanceState.getLong("draftTimestamp", -1L)
+                baseSource = savedInstanceState.getByteArray("draftSource")
                 restoredUnsavedDraft = true
                 editorEditGeneration++
             }
@@ -284,6 +302,12 @@ class SubscriptionConfigActivity : ThemedActivity() {
                 finish()
                 return@launch
             }
+            // A rotation can save the draft while a non-cancellable commit is
+            // finishing. Only advance a known baseline over matching local data.
+            if (!restoredUnsavedDraft || baseRevision < 0L || baseTimestamp < 0L || baseSource == null ||
+                matchesCommittedDraft(cached, baseRevision, binding.editor.text.toString(),
+                    sourceDigest(group).contentEquals(baseSource))
+            ) rememberBase(group, cached)
             updateMetaBanner(group, cached)
             if (restoredUnsavedDraft || hasUnsavedEdits) {
                 return@launch
@@ -296,7 +320,7 @@ class SubscriptionConfigActivity : ThemedActivity() {
             } else {
                 val link = group.subscription?.link.orEmpty()
                 val updateWhenConnectedOnly = group.subscription?.updateWhenConnectedOnly == true
-                val connected = DataStore.serviceState.connected
+                val connected = io.nekohasekai.sagernet.bg.ServiceStateObserver.resolveCurrentState().connected
                 if (shouldAutoFetchSubscriptionConfig(link, updateWhenConnectedOnly, connected)) {
                     // Automatically download the raw configuration on first open if allowed.
                     fetchRemoteSubscriptionConfig(preferredUserAgents = null, isAutoLoad = true)
@@ -392,7 +416,7 @@ class SubscriptionConfigActivity : ThemedActivity() {
                     savedManualDns = savedState.first
                     hasAdoptedDns = savedState.second
                     publishActivityResultIfNeeded()
-                    if (DataStore.serviceState.connected) {
+                    if (io.nekohasekai.sagernet.bg.ServiceStateObserver.resolveCurrentState().connected) {
                         SagerNet.reloadService()
                     }
                     Toast.makeText(
@@ -424,9 +448,9 @@ class SubscriptionConfigActivity : ThemedActivity() {
                     return@launch
                 }
                 val customUa = group.subscription?.customUserAgent?.trim()?.takeIf { it.isNotEmpty() }
-                val forceProxy = DataStore.serviceState.connected
+                val forceProxy = io.nekohasekai.sagernet.bg.ServiceStateObserver.awaitReadyForRequest()
                 if (isAutoLoad) {
-                    val (body, stored) = withContext(Dispatchers.IO) {
+                    val (body, stored, seeded) = withContext(Dispatchers.IO) {
                         val preToken = SubscriptionConfigStore.snapshotToken(groupId)
                         val (fetchedBody, winningUa) = RawUpdater.fetchSubscriptionConfigText(
                             link = link,
@@ -434,16 +458,30 @@ class SubscriptionConfigActivity : ThemedActivity() {
                             forceProxy = forceProxy,
                             customUserAgent = if (preferredUserAgents == null) customUa else null,
                         )
-                        RawUpdater.commitCoordinator.seedInspectionCacheIfEmpty(
+                        val canSeed = withContext(Dispatchers.Main.immediate) {
+                            val clean = !isFinishing && !isDestroyed && canPopulateAutoLoadedConfig(
+                                hasUnsavedEdits, restoredUnsavedDraft, startEditGeneration, editorEditGeneration,
+                            )
+                            // Keep typing available during the download. Only lock
+                            // input across the cache write and baseline update.
+                            if (clean) setEditorInputEnabled(false)
+                            clean
+                        }
+                        val seeded = canSeed && RawUpdater.commitCoordinator.seedInspectionCacheIfEmpty(
                             store = SubscriptionConfigStore.fileStore,
                             groupId = groupId,
                             preInspectToken = preToken,
                             content = fetchedBody,
                             userAgent = winningUa,
                         )
-                        fetchedBody to SubscriptionConfigStore.read(groupId)
+                        Triple(fetchedBody, SubscriptionConfigStore.read(groupId), seeded)
                     }
                     if (!isFinishing && !isDestroyed) {
+                        // Advance only over our own first inspection write. Never
+                        // adopt a different revision written by a concurrent refresh.
+                        if (seeded && baseRevision == 0L && stored?.revision == 1L &&
+                            stored.content == body && sourceDigest(group).contentEquals(baseSource)
+                        ) rememberBase(group, stored)
                         updateMetaBanner(group, stored)
                         if (canPopulateAutoLoadedConfig(
                                 hasUnsavedEdits = hasUnsavedEdits,
@@ -453,6 +491,7 @@ class SubscriptionConfigActivity : ThemedActivity() {
                             )
                         ) {
                             deleteDraftFile()
+                            rememberBase(group, stored)
                             setEditorTextCleanly(stored?.content ?: body)
                             if (focusDnsOnLoad) {
                                 binding.editor.post { jumpToDnsSection(showToastWhenMissing = false) }
@@ -463,13 +502,16 @@ class SubscriptionConfigActivity : ThemedActivity() {
                     // Explicit user re-download: stage into editor draft without mutating
                     // SubscriptionConfigStore behind Room's back; disk + Room commit together on Save & Apply.
                     val (body, existingStored) = withContext(Dispatchers.IO) {
+                        // Keep the version preceding the download. A refresh during
+                        // the request must trigger a conflict when applying the draft.
+                        val beforeDownload = SubscriptionConfigStore.read(groupId)
                         val (fetchedBody, _) = RawUpdater.fetchSubscriptionConfigText(
                             link = link,
                             userAgents = preferredUserAgents ?: RawUpdater.DNS_CANDIDATE_USER_AGENTS,
                             forceProxy = forceProxy,
                             customUserAgent = if (preferredUserAgents == null) customUa else null,
                         )
-                        fetchedBody to SubscriptionConfigStore.read(groupId)
+                        fetchedBody to beforeDownload
                     }
                     if (!isFinishing && !isDestroyed && editorEditGeneration == startEditGeneration) {
                         withContext(Dispatchers.IO) {
@@ -478,6 +520,7 @@ class SubscriptionConfigActivity : ThemedActivity() {
                         if (!isFinishing && !isDestroyed && editorEditGeneration == startEditGeneration) {
                             isSuppressingDirtyTracking = true
                             try {
+                                rememberBase(group, existingStored)
                                 binding.editor.setTextContent(body)
                             } finally {
                                 isSuppressingDirtyTracking = false
@@ -502,6 +545,7 @@ class SubscriptionConfigActivity : ThemedActivity() {
             } finally {
                 isBusy = false
                 if (!isFinishing && !isDestroyed) {
+                    if (isAutoLoad) setEditorInputEnabled(true)
                     binding.configLoadingProgress.isVisible = false
                 }
             }
@@ -513,18 +557,20 @@ class SubscriptionConfigActivity : ThemedActivity() {
         updateWhenConnectedOnly: Boolean,
         preferredUserAgents: List<String>?,
     ) {
-        if (isFinishing || isDestroyed) return
-        val connected = DataStore.serviceState.connected
-        if (requiresSubscriptionFetchConfirmation(link, updateWhenConnectedOnly, connected)) {
-            MaterialAlertDialogBuilder(this@SubscriptionConfigActivity)
-                .setMessage(R.string.update_subscription_warning)
-                .setPositiveButton(android.R.string.ok) { _, _ ->
-                    fetchRemoteSubscriptionConfig(preferredUserAgents, isAutoLoad = false)
-                }
-                .setNegativeButton(android.R.string.cancel, null)
-                .show()
-        } else {
-            fetchRemoteSubscriptionConfig(preferredUserAgents, isAutoLoad = false)
+        lifecycleScope.launch {
+            if (isFinishing || isDestroyed) return@launch
+            val connected = io.nekohasekai.sagernet.bg.ServiceStateObserver.resolveCurrentState().connected
+            if (requiresSubscriptionFetchConfirmation(link, updateWhenConnectedOnly, connected)) {
+                MaterialAlertDialogBuilder(this@SubscriptionConfigActivity)
+                    .setMessage(R.string.update_subscription_warning)
+                    .setPositiveButton(android.R.string.ok) { _, _ ->
+                        fetchRemoteSubscriptionConfig(preferredUserAgents, isAutoLoad = false)
+                    }
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .show()
+            } else {
+                fetchRemoteSubscriptionConfig(preferredUserAgents, isAutoLoad = false)
+            }
         }
     }
 
@@ -589,24 +635,29 @@ class SubscriptionConfigActivity : ThemedActivity() {
         }
         isBusy = true
         val saveGeneration = editorEditGeneration
+        val expectedVersion = baseRevision to baseTimestamp
+        val expectedSource = baseSource
         setEditorInputEnabled(false)
         binding.configLoadingProgress.isVisible = true
         lifecycleScope.launch {
             var shouldFinish = false
             try {
-                val (committedCount, updatedHasAdoptedDns) = withContext(Dispatchers.IO) {
+                val (committedCount, updatedGroup, savedSnapshot) = withContext(Dispatchers.IO) {
                     val group = SagerDatabase.groupDao.getById(groupId)
                         ?: error("Subscription group no longer exists")
-                    val count = RawUpdater.applyEditedSubscriptionConfig(group, editedText, byUser = true)
+                    check(sourceDigest(group).contentEquals(expectedSource)) { "Subscription source changed; reopen the editor" }
+                    val count = RawUpdater.applyEditedSubscriptionConfig(
+                        group, editedText, byUser = true, expectedVersion = expectedVersion,
+                    )
                     val updatedGroup = SagerDatabase.groupDao.getById(groupId) ?: group
-                    count to !updatedGroup.subscription?.adoptedNodeDns.isNullOrBlank()
+                    Triple(count, updatedGroup, SubscriptionConfigStore.read(groupId))
                 }
                 adoptedDnsUpdated = true
-                hasAdoptedDns = updatedHasAdoptedDns
+                hasAdoptedDns = !updatedGroup.subscription?.adoptedNodeDns.isNullOrBlank()
+                if (matchesCommittedDraft(savedSnapshot, expectedVersion.first, editedText,
+                        sourceDigest(updatedGroup).contentEquals(expectedSource))
+                ) rememberBase(updatedGroup, savedSnapshot)
                 publishActivityResultIfNeeded()
-                if (DataStore.serviceState.connected) {
-                    SagerNet.reloadService()
-                }
                 val finalized = finalizeEditedConfigSave(
                     saveGeneration = saveGeneration,
                     currentEditGeneration = { editorEditGeneration },
@@ -769,3 +820,12 @@ internal fun shouldAutoFetchSubscriptionConfig(
     if (trimmed.isEmpty()) return false
     return !requiresSubscriptionFetchConfirmation(trimmed, updateWhenConnectedOnly, isConnected)
 }
+
+internal fun matchesCommittedDraft(
+    stored: StoredSubscriptionConfig?,
+    previousRevision: Long,
+    draft: String,
+    sameSource: Boolean,
+): Boolean = sameSource && previousRevision >= 0L && stored != null &&
+    stored.revision == previousRevision + 1L &&
+    stored.userAgent == SubscriptionConfigStore.LOCAL_EDIT_USER_AGENT && stored.content == draft

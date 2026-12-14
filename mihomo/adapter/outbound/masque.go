@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
@@ -447,7 +448,7 @@ func (w *Masque) startTunReaderOnce() {
 				}
 				icmp, err := session.ipConn.WritePacket(buf[:sizes[0]])
 				if err != nil {
-					if errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
+					if masqueSessionWriteFailed(err) {
 						log.Errorln("[Masque](%s) connection closed while writing to IP connection: %v", w.name, err)
 						w.activeSession.CompareAndSwap(session, nil)
 						session.cancel()
@@ -555,7 +556,7 @@ func (w *Masque) startLocked(ctx context.Context) error {
 		for runCtx.Err() == nil {
 			buf, err := ipConn.ReadPacket()
 			if err != nil {
-				if errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
+				if masqueSessionWriteFailed(err) {
 					log.Errorln("[Masque](%s) connection closed while reading from IP connection: %v", w.name, err)
 					return
 				}
@@ -706,4 +707,10 @@ func (w *Masque) ProxyInfo() C.ProxyInfo {
 // IsL3Protocol implements C.ProxyAdapter
 func (w *Masque) IsL3Protocol(metadata *C.Metadata) bool {
 	return true
+}
+
+func masqueSessionWriteFailed(err error) bool {
+	return errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.ENETDOWN) ||
+		errors.Is(err, syscall.EADDRNOTAVAIL) || errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.EPERM)
 }

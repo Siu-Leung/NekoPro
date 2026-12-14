@@ -36,7 +36,8 @@ class ConfigBean : InternalBean() {
         if (type == 1 && JavaUtil.isNotBlank(config)) {
             try {
                 val json = JavaUtil.gson.fromJson(config, JsonObject::class.java)
-                if (json?.has("type") == true) return json.get("type").asString + " (sing-box)"
+                json?.get("type")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }
+                    ?.asString?.takeIf { it.isNotBlank() }?.let { return "$it (sing-box)" }
             } catch (_: Exception) {}
         }
         return if (type == 0) "sing-box config" else "sing-box outbound"

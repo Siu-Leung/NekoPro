@@ -62,10 +62,7 @@ class TileService : BaseTileService(), SagerConnection.Callback {
         selectorUpdateJob?.cancel()
         val job = runOnIoDispatcher {
             val profile = SagerDatabase.proxyDao.getById(id) ?: return@runOnIoDispatcher
-            val title = io.nekohasekai.sagernet.ipinfo.AddressRedactor.beanTitle(
-                profile.requireBean(),
-                io.nekohasekai.sagernet.database.DataStore.hideNodeAddress,
-            )
+            val title = ServiceNotification.genTitle(profile)
             runOnMainDispatcher {
                 if (connection.service != null && currentServiceState == BaseService.State.Connected) {
                     updateTile(BaseService.State.Connected, title)
@@ -77,6 +74,7 @@ class TileService : BaseTileService(), SagerConnection.Callback {
 
     override fun onStartListening() {
         super.onStartListening()
+        if (connection.needsRebind) connection.disconnect(this)
         connection.connect(this, this)
     }
 
@@ -129,6 +127,12 @@ class TileService : BaseTileService(), SagerConnection.Callback {
     }
 
     private fun toggle() {
+        if (connection.needsRebind) {
+            tapPending = true
+            connection.disconnect(this)
+            connection.connect(this, this)
+            return
+        }
         val service = connection.service
         if (service == null) {
             tapPending = true

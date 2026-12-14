@@ -30,6 +30,7 @@ import io.nekohasekai.sagernet.database.ProfileManager
 import io.nekohasekai.sagernet.database.RuleEntity
 import io.nekohasekai.sagernet.database.SagerDatabase
 import io.nekohasekai.sagernet.database.preference.OnPreferenceDataStoreChangeListener
+import io.nekohasekai.sagernet.fmt.parseRulePortFilter
 import io.nekohasekai.sagernet.ktx.Logs
 import io.nekohasekai.sagernet.ktx.app
 import io.nekohasekai.sagernet.ktx.onMainDispatcher
@@ -355,19 +356,31 @@ class RouteSettingsActivity(
             }
 
             val editingId = DataStore.editingId
-            if (editingId == 0L) {
-                ProfileManager.createRule(RuleEntity().apply { serialize() })
-            } else {
-                val entity = SagerDatabase.rulesDao.getById(DataStore.editingId)
-                if (entity == null) {
-                    finished = true
-                    onMainDispatcher {
-                        finish()
-                    }
-                    return
-                }
-                ProfileManager.updateRule(entity.apply { serialize() })
+            val entity = if (editingId == 0L) RuleEntity() else SagerDatabase.rulesDao.getById(editingId)
+            if (entity == null) {
+                finished = true
+                onMainDispatcher { finish() }
+                return
             }
+            val previousPort = entity.port
+            val previousSourcePort = entity.sourcePort
+            entity.serialize()
+            // Do not rewrite or invalidate an untouched imported/legacy filter.
+            // Any new or changed token, however, must be valid before it is saved.
+            if ((entity.port != previousPort && !parseRulePortFilter(entity.port, strict = true).valid) ||
+                (entity.sourcePort != previousSourcePort && !parseRulePortFilter(entity.sourcePort, strict = true).valid)
+            ) {
+                onMainDispatcher {
+                    if (!isFinishing && !isDestroyed) {
+                        MaterialAlertDialogBuilder(this@RouteSettingsActivity)
+                            .setMessage(R.string.route_port_filter_invalid)
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show()
+                    }
+                }
+                return
+            }
+            if (editingId == 0L) ProfileManager.createRule(entity) else ProfileManager.updateRule(entity)
             finished = true
             onMainDispatcher {
                 setResult(RESULT_OK, Intent())

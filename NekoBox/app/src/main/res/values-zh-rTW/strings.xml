@@ -446,4 +446,6 @@
     <string name="reset_routes_message">您確定要將所有路由規則重設為預設值嗎？</string>
     <string name="vless_encryption">VLESS 加密</string>
     <string name="vless_encryption_cleared_for_transport">VLESS 加密僅支援 TCP 或 XHTTP 傳輸，已自動清除。</string>
+    <string name="service_previous_session_stopping">上一個連線仍在停止，請稍候再試。</string>
+    <string name="route_port_filter_invalid">請輸入有效的目的與來源連接埠（1–65535）或範圍，並用逗號或換行分隔。</string>
 </resources>

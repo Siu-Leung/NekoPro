@@ -112,6 +112,7 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
 
     protected var isSubscription by Delegates.notNull<Boolean>()
     private var editorSessionToken: String = ""
+    private var originalEndpoint: ByteArray? = null
     private val isSaving = AtomicBoolean(false)
     protected val initDone = CompletableDeferred<Unit>()
     @Volatile
@@ -128,6 +129,7 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
         outState.putBoolean(STATE_IS_SUBSCRIPTION, isSubscription)
         outState.putBoolean(STATE_DIRTY, DataStore.dirty)
         outState.putString(STATE_SESSION_TOKEN, editorSessionToken)
+        outState.putByteArray("originalEndpoint", originalEndpoint)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -170,6 +172,7 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
 
         if (cacheAlive) {
             editorSessionToken = savedToken
+            originalEndpoint = savedInstanceState?.getByteArray("originalEndpoint")
             DataStore.editingId = editingId
             val savedGroup = savedInstanceState!!.getLong(STATE_EDITING_GROUP, 0L)
             if (savedGroup > 0L) {
@@ -216,6 +219,7 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
                             return@runOnDefaultDispatcher
                         }
                         DataStore.editingGroup = loaded.groupId
+                        originalEndpoint = loaded.endpointDigest()
                         val loadedBean = loaded.requireBean() as T
                         loadedBean.init()
                         DataStore.serverCustom = loadedBean.customConfigJson.orEmpty()
@@ -273,42 +277,22 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
                 }
                 ProfileManager.createProfile(editingGroup, bean)
             } else {
-                // Always re-fetch the latest row from Room before saving so concurrent updates
-                // (latency, traffic stats, IP info, group/order changes) are never overwritten
-                // with a stale cached entity.
-                val entity = SagerDatabase.proxyDao.getById(editingId)
-                cachedProxyEntity = entity
-                cachedProxyEntityId = editingId
-                if (entity == null) {
-                    finished = true
-                    onMainDispatcher {
-                        finish()
-                    }
-                    return
-                }
-                if (entity.id == DataStore.selectedProxy) {
-                    SagerNet.stopService()
-                }
-                val previousServerAddress = entity.requireBean().serverAddress?.trim()
-                val previousServerPort = entity.requireBean().serverPort
-                entity.apply {
-                    (requireBean() as T).apply {
+                val edited = SagerDatabase.proxyDao.getById(editingId)
+                val expected = originalEndpoint
+                val saved = if (edited != null && expected != null && expected.contentEquals(edited.endpointDigest())) {
+                    (edited.requireBean() as T).apply {
                         serialize()
                         customConfigJson = DataStore.serverCustom
                         customOutboundJson = DataStore.serverCustomOutbound
                     }
-                    if (requireBean().serverAddress?.trim() != previousServerAddress ||
-                        requireBean().serverPort != previousServerPort
-                    ) {
-                        // Clear stale card IP metadata whenever the node's target server or port changes.
-                        entryIp = ""
-                        entryProvider = ""
-                        exitIp = ""
-                        exitProvider = ""
-                        ipInfoUpdatedAt = 0L
+                    ProfileManager.saveEditedProfile(edited, expected)
+                } else false
+                if (!saved) {
+                    onMainDispatcher {
+                        android.widget.Toast.makeText(this@ProfileSettingsActivity, R.string.profile_edit_conflict, android.widget.Toast.LENGTH_LONG).show()
                     }
+                    return
                 }
-                ProfileManager.updateProfile(entity)
             }
             finished = true
             onMainDispatcher {
@@ -513,8 +497,7 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
                                                 ?: return@runOnDefaultDispatcher
                                             val oldGroupId = latest.groupId
                                             val newGroupId = group.id
-                                            latest.groupId = newGroupId
-                                            ProfileManager.updateProfile(latest)
+                                            ProfileManager.moveProfile(latest.id, oldGroupId, newGroupId)
                                             GroupManager.postUpdate(oldGroupId) // reload
                                             GroupManager.postUpdate(newGroupId)
                                             DataStore.editingGroup = newGroupId // post switch animation

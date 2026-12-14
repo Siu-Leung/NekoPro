@@ -3,6 +3,8 @@ package libcore
 import (
 	"crypto/x509"
 	"log"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 
@@ -65,6 +67,28 @@ func UpdateRootCACerts(pem []byte) bool {
 	customCertMu.Lock()
 	defer customCertMu.Unlock()
 
+	return replaceRootsLocked(pem)
+}
+
+// Android keeps independent Go runtimes in the UI and VPN processes.
+// Compare contents so same-size atomic replacements are visible too.
+func syncRootCACertsFromDisk() {
+	if internalAssetsPath == "" {
+		return
+	}
+	customCertMu.Lock()
+	defer customCertMu.Unlock()
+	pem, err := os.ReadFile(filepath.Join(internalAssetsPath, "ca.pem"))
+	if err != nil && !os.IsNotExist(err) {
+		log.Println("cannot read internal ca.pem:", err)
+		pem = nil
+	}
+	if string(pem) != customCertPEM && !replaceRootsLocked(pem) {
+		replaceRootsLocked(nil)
+	}
+}
+
+func replaceRootsLocked(pem []byte) bool {
 	roots := cloneBaseSystemRoots()
 	if len(pem) == 0 {
 		customRootPool = nil

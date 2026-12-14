@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
           cache-dependency-path: |
             libneko/go.sum
             mihomo/go.sum
@@ -98,7 +98,7 @@ jobs:
   android-pr-check:
     name: Android PR check (unsigned)
     needs: go-tests
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || (github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -109,7 +109,7 @@ jobs:
           cache: gradle
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
           cache-dependency-path: NekoBox/libcore/go.sum
       - name: Install Android NDK
         run: |
@@ -144,11 +144,13 @@ jobs:
           test "${#apks[@]}" -eq 4
           python3 .github/scripts/check-apk-dex-api.py "$ANDROID_HOME/build-tools/35.0.1/dexdump" "${apks[@]}"
           python3 .github/scripts/check-apk-16kb.py "${apks[@]}"
+      - name: Scan packaged Go libraries for published advisories
+        run: bash .github/scripts/check-android-go-advisories.sh NekoBox/app/build/outputs/apk/oss/release unsigned
 
   android-build:
     name: Android build
     needs: go-tests
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -163,7 +165,7 @@ jobs:
           cache: gradle
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
           cache-dependency-path: NekoBox/libcore/go.sum
       - name: Install Android NDK
         run: |
@@ -247,6 +249,8 @@ jobs:
           mkdir -p checksums
           md5sum "${apks[@]}" > checksums/MD5SUMS.txt
           sha256sum "${apks[@]}" > checksums/SHA256SUMS.txt
+      - name: Scan packaged Go libraries for published advisories
+        run: bash .github/scripts/check-android-go-advisories.sh NekoBox/app/build/outputs/apk/oss/release signed
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: NekoPro-signed-apks
@@ -299,6 +303,39 @@ jobs:
           target: google_apis
           disable-linux-hw-accel: false
           script: bash .github/scripts/check-android-upgrade.sh "$RUNNER_TEMP/nekopro-v1.5.1-x86_64.apk"
+      - name: Prepare v1.5.7 upgrade baseline
+        run: |
+          curl --fail --location --retry 3 --max-time 90 -o "$RUNNER_TEMP/nekopro-v1.5.7-x86_64.apk" \
+            'https://github.com/Siu-Leung/NekoPro/releases/download/v1.5.7/NekoBox-Neko-Pro-1.5.7-x86_64.apk'
+          printf '%s  %s\n' '445e4d24233905759812521109a97dbcfad8b1b0318acef01062d64b93a8250d' "$RUNNER_TEMP/nekopro-v1.5.7-x86_64.apk" | sha256sum --check
+      - name: Verify signed upgrade from previous stable v1.5.7 preserves saved profile
+        uses: ReactiveCircus/android-emulator-runner@e89f39f1abbbd05b1113a29cf4db69e7540cae5a # v2.37.0
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          disable-linux-hw-accel: false
+          script: bash .github/scripts/check-android-upgrade.sh "$RUNNER_TEMP/nekopro-v1.5.7-x86_64.apk"
+      - name: Prepare v1.5.8-rc4 upgrade baseline
+        id: rc4_baseline
+        run: |
+          if ! grep -Fxq 'VERSION_NAME=Neko-Pro-1.5.8' NekoBox/nb4a.properties; then
+            echo 'enabled=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          curl --fail --location --retry 3 --max-time 90 -o "$RUNNER_TEMP/nekopro-v1.5.8-rc4-x86_64.apk" \
+            'https://github.com/Siu-Leung/NekoPro/releases/download/v1.5.8-rc4/NekoBox-Neko-Pro-1.5.8-rc4-x86_64.apk'
+          printf '%s  %s\n' '06ec8b2f13841d67b84dd57147a906654c44b253aca6f01530d998d0e97f0099' "$RUNNER_TEMP/nekopro-v1.5.8-rc4-x86_64.apk" | sha256sum --check
+          echo 'enabled=true' >> "$GITHUB_OUTPUT"
+      - name: Verify signed v1.5.8-rc4 to stable upgrade preserves saved profile
+        if: steps.rc4_baseline.outputs.enabled == 'true'
+        uses: ReactiveCircus/android-emulator-runner@e89f39f1abbbd05b1113a29cf4db69e7540cae5a # v2.37.0
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          disable-linux-hw-accel: false
+          script: bash .github/scripts/check-android-upgrade.sh "$RUNNER_TEMP/nekopro-v1.5.8-rc4-x86_64.apk"
       - name: Resolve release metadata
         id: release_meta
         env:

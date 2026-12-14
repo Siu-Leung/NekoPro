@@ -29,7 +29,6 @@ object SubscriptionUpdater {
 
     private const val WORK_NAME = "SubscriptionUpdater"
     private const val MIN_PERIODIC_INTERVAL_MINUTES = 15L
-    private const val MAX_INITIAL_DELAY_SECONDS = 60L
     private const val MAX_TRANSIENT_RETRIES = 3
     private const val NOTIFICATION_ID_SUBSCRIPTION_UPDATE = 2
 
@@ -65,7 +64,7 @@ object SubscriptionUpdater {
                 .coerceAtLeast(MIN_PERIODIC_INTERVAL_MINUTES) * 60L
             val lastUpdatedSeconds = (sub?.lastUpdated ?: 0).toLong()
             (lastUpdatedSeconds + intervalSeconds - nowSeconds).coerceAtLeast(0L)
-        }.coerceAtMost(MAX_INITIAL_DELAY_SECONDS)
+        }
 
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)

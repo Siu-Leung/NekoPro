@@ -27,11 +27,9 @@ import io.nekohasekai.sagernet.databinding.LayoutBackupBinding
 import io.nekohasekai.sagernet.databinding.LayoutImportBinding
 import io.nekohasekai.sagernet.databinding.LayoutProgressBinding
 import io.nekohasekai.sagernet.ktx.*
-import io.nekohasekai.sagernet.utils.atomicReplaceFile
-import kotlinx.coroutines.delay
+import io.nekohasekai.sagernet.utils.atomicWriteFile
 import moe.matsuri.nb4a.utils.Util
-import org.json.JSONArray
-import org.json.JSONObject
+import com.google.gson.stream.JsonWriter
 import java.io.BufferedReader
 import java.io.File
 import java.io.FilterInputStream
@@ -49,38 +47,22 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
         return "nekobox_backup_$timestamp.json"
     }
 
-    var content = ""
-
     private fun pendingExportFile(): File = File(app.cacheDir, "pending_backup_export.json")
-
-    private fun stagePendingExport(payload: String) {
-        content = payload
-        atomicReplaceFile(
-            target = pendingExportFile(),
-            bytes = payload.toByteArray(Charsets.UTF_8),
-            ownerOnly = true,
-        )
-    }
 
     private val exportSettings =
         registerForActivityResult(ActivityResultContracts.CreateDocument()) { data ->
             val stagedFile = pendingExportFile()
             if (data != null) {
                 val resolver = context?.contentResolver ?: run {
-                    content = ""
                     runCatching { stagedFile.delete() }
                     return@registerForActivityResult
                 }
                 runOnDefaultDispatcher {
                     try {
-                        val payload = content.takeIf { it.isNotBlank() }
-                            ?: stagedFile.takeIf { it.isFile }?.readText(Charsets.UTF_8).orEmpty()
-                        check(payload.isNotBlank()) { "Backup export payload was lost; please try again." }
+                        check(stagedFile.length() > 0L) { "Backup export payload was lost; please try again." }
                         val stream = resolver.openOutputStream(data)
                             ?: throw java.io.IOException("Failed to open output stream")
-                        stream.bufferedWriter(Charsets.UTF_8).use {
-                            it.write(payload)
-                        }
+                        stream.use { output -> stagedFile.inputStream().use { it.copyTo(output) } }
                         onMainDispatcher {
                             if (isAdded) {
                                 snackbar(getString(R.string.action_export_msg)).show()
@@ -94,12 +76,10 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
                             }
                         }
                     } finally {
-                        content = ""
                         runCatching { stagedFile.delete() }
                     }
                 }
             } else {
-                content = ""
                 runCatching { stagedFile.delete() }
             }
         }
@@ -116,7 +96,12 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
                 .setPositiveButton(R.string.yes) { _, _ ->
                     val appCtx = requireContext().applicationContext
                     runOnDefaultDispatcher {
+                        if (!io.nekohasekai.sagernet.bg.ServiceStateObserver.stopAndAwait()) {
+                            onMainDispatcher { if (isAdded) snackbar(getString(R.string.backup_service_busy)).show() }
+                            return@runOnDefaultDispatcher
+                        }
                         DataStore.configurationStore.reset()
+                        io.nekohasekai.sagernet.BootReceiver.enabled = false
                         triggerFullRestart(appCtx)
                     }
                 }
@@ -128,15 +113,15 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
             val backupRules = binding.backupRules.isChecked
             val backupSettings = binding.backupSettings.isChecked
             runOnDefaultDispatcher {
-                val payload = doBackup(backupConfigurations, backupRules, backupSettings)
-                stagePendingExport(payload)
+                if (!writeBackup(pendingExportFile(), backupConfigurations, backupRules, backupSettings)) {
+                    return@runOnDefaultDispatcher
+                }
                 onMainDispatcher {
                     if (isAdded) {
                         startFilesForResult(
                             exportSettings, backupFileName()
                         )
                     } else {
-                        content = ""
                         runCatching { pendingExportFile().delete() }
                     }
                 }
@@ -148,7 +133,6 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
             val backupRules = binding.backupRules.isChecked
             val backupSettings = binding.backupSettings.isChecked
             runOnDefaultDispatcher {
-                val sharePayload = doBackup(backupConfigurations, backupRules, backupSettings)
                 val shareDir = File(app.cacheDir, "share_backup").apply { mkdirs() }
                 shareDir.listFiles()?.forEach { it.delete() }
                 // Clean any legacy backup files left in root cacheDir from earlier versions.
@@ -156,11 +140,9 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
                     f.isFile && f.name.startsWith("nekobox_backup_") && f.name.endsWith(".json")
                 }?.forEach { it.delete() }
                 val cacheFile = File(shareDir, backupFileName())
-                atomicReplaceFile(
-                    target = cacheFile,
-                    bytes = sharePayload.toByteArray(Charsets.UTF_8),
-                    ownerOnly = true,
-                )
+                if (!writeBackup(cacheFile, backupConfigurations, backupRules, backupSettings)) {
+                    return@runOnDefaultDispatcher
+                }
                 onMainDispatcher {
                     if (!isAdded) {
                         runCatching { cacheFile.delete() }
@@ -197,7 +179,17 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
         }
     }
 
-    fun doBackup(profile: Boolean, rule: Boolean, setting: Boolean): String {
+    private suspend fun writeBackup(target: File, profile: Boolean, rule: Boolean, setting: Boolean): Boolean = try {
+        exportSnapshot(target, profile, rule, setting)
+        true
+    } catch (e: Exception) {
+        if (e is kotlinx.coroutines.CancellationException) throw e
+        Logs.w(e)
+        onMainDispatcher { if (isAdded) snackbar(e.readableMessage).show() }
+        false
+    }
+
+    private fun exportSnapshot(target: File, profile: Boolean, rule: Boolean, setting: Boolean) {
         // Keep numeric references and their owners in the same Room snapshot.
         // Do the expensive parcel encoding only after the transaction ends.
         var profiles: List<ProxyEntity> = emptyList()
@@ -212,26 +204,30 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
                 if (rule) rules = SagerDatabase.rulesDao.allRules()
             }
         }
-        val out = JSONObject().apply {
-            put("version", 1)
+        atomicWriteFile(target) { stream ->
+            val writer = JsonWriter(stream.bufferedWriter(Charsets.UTF_8))
+            fun section(name: String, rows: Iterable<Parcelable>) {
+                writer.name(name).beginArray()
+                for (row in rows) {
+                    val entry = row.toBase64Str()
+                    // Base64 is ASCII. Match the importer before publishing the file.
+                    require(entry.length <= MAX_BACKUP_ENTRY_BYTES) { "Backup entry too large in $name" }
+                    writer.value(entry)
+                    require(stream.channel.position() <= MAX_BACKUP_IMPORT_TOTAL_BYTES) { "Backup too large" }
+                }
+                writer.endArray()
+            }
+            writer.beginObject().name("version").value(1L)
             if (profile) {
-                put("profiles", JSONArray().apply { profiles.forEach { put(it.toBase64Str()) } })
-                put("groups", JSONArray().apply { groups.forEach { put(it.toBase64Str()) } })
+                section("profiles", profiles)
+                section("groups", groups)
             }
-            if (rule) {
-                put("rules", JSONArray().apply { rules.forEach { put(it.toBase64Str()) } })
-            }
-            if (setting) {
-                put("settings", JSONArray().apply {
-                    PublicDatabase.kvPairDao.all().forEach { pair ->
-                        if (!isExcludedBackupSettingKey(pair.key)) {
-                            put(pair.toBase64Str())
-                        }
-                    }
-                })
-            }
+            if (rule) section("rules", rules)
+            if (setting) section("settings", PublicDatabase.kvPairDao.all().filterNot { isExcludedBackupSettingKey(it.key) })
+            writer.endObject()
+            writer.flush()
+            require(stream.channel.position() <= MAX_BACKUP_IMPORT_TOTAL_BYTES) { "Backup too large" }
         }
-        return out.toString()
     }
 
     val importFile = registerForActivityResult(ActivityResultContracts.GetContent()) { file ->
@@ -311,7 +307,6 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
                     val importRules = parsed.rules != null && import.backupRules.isChecked
                     val importSettings = parsed.settings != null && import.backupSettings.isChecked
                     if (!importProfiles && !importRules && !importSettings) return@setPositiveButton
-                    SagerNet.stopService()
 
                     val binding = LayoutProgressBinding.inflate(layoutInflater)
                     binding.content.text = getString(R.string.backup_importing)
@@ -321,15 +316,7 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
                         .show()
                     runOnDefaultDispatcher {
                         runCatching {
-                            val stopDeadlineNs = System.nanoTime() + 3_000_000_000L
-                            while ((DataStore.serviceState.started ||
-                                DataStore.serviceState == io.nekohasekai.sagernet.bg.BaseService.State.Stopping) &&
-                                System.nanoTime() < stopDeadlineNs
-                            ) {
-                                delay(100L)
-                            }
-                            val state = DataStore.serviceState
-                            check(!state.started && state != io.nekohasekai.sagernet.bg.BaseService.State.Stopping) {
+                            check(io.nekohasekai.sagernet.bg.ServiceStateObserver.stopAndAwait()) {
                                 app.getString(R.string.backup_service_busy)
                             }
                             finishImport(
@@ -537,6 +524,7 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
             }.onFailure { Logs.w(it) }
         }
         if (profiles != null || settings != null) {
+            io.nekohasekai.sagernet.BootReceiver.enabled = DataStore.persistAcrossReboot && DataStore.selectedProxy > 0L
             runCatching {
                 io.nekohasekai.sagernet.bg.SubscriptionUpdater.reconfigureUpdater()
             }.onFailure { Logs.w(it) }

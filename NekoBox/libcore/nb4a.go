@@ -7,19 +7,16 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
-	_ "unsafe"
 
 	"log"
 
 	"github.com/matsuridayo/libneko/neko_common"
 	"github.com/matsuridayo/libneko/neko_log"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/nekoutils"
 	"github.com/sagernet/sing-box/option"
 	"golang.org/x/sys/unix"
 )
-
-//go:linkname resourcePaths github.com/sagernet/sing-box/constant.resourcePaths
-var resourcePaths []string
 
 const (
 	minLogBufSizeKb int32 = 50
@@ -74,7 +71,7 @@ func InitCore(process, cachePath, internalAssets, externalAssets string,
 	_ = os.Chdir(tmp)
 
 	// sing-box fs
-	resourcePaths = append(resourcePaths, externalAssets)
+	C.AddResourcePath(externalAssets)
 	externalAssetsPath = externalAssets
 	internalAssetsPath = internalAssets
 

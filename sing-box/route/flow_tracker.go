@@ -9,7 +9,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-tun"
-	"github.com/sagernet/sing/common"
+
 	"github.com/sagernet/sing/common/byteformats"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -111,20 +111,18 @@ func (t *multiFlowTracker) CloseFlow(reason tun.FlowCloseReason) {
 }
 
 type flowInterrupter struct {
-	groups   []adapter.OutboundGroup
+	chain    []adapter.Outbound
 	removers []func()
 	closed   bool
 }
 
 func newFlowInterrupter(chain []adapter.Outbound) *flowInterrupter {
-	groups := common.FilterIsInstance(chain, func(it adapter.Outbound) (adapter.OutboundGroup, bool) {
-		group, isGroup := it.(adapter.OutboundGroup)
-		return group, isGroup
-	})
-	if len(groups) == 0 {
-		return nil
+	for _, hop := range chain {
+		if _, ok := hop.(adapter.OutboundGroup); ok {
+			return &flowInterrupter{chain: chain}
+		}
 	}
-	return &flowInterrupter{groups: groups}
+	return nil
 }
 
 type flowCloser struct {
@@ -141,9 +139,13 @@ func (t *flowInterrupter) AttachFlow(handle tun.FlowHandle) {
 		return
 	}
 	closer := flowCloser{handle}
-	for _, group := range t.groups {
-		t.removers = append(t.removers, group.AttachConnection(closer))
+	removers, ok := attachInterrupts(t.chain, closer)
+	if !ok {
+		// AttachFlow may be called under the tracker lock.
+		go handle.CloseFlow()
+		return
 	}
+	t.removers = append(t.removers, removers...)
 }
 
 func (t *flowInterrupter) CountForward(n int) {

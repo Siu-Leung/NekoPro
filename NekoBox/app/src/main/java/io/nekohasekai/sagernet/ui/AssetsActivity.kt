@@ -260,10 +260,12 @@ class AssetsActivity : ThemedActivity() {
             val pathsToDelete = filesToDelete.map { it.absolutePath }
             val job = runOnDefaultDispatcher {
                 try {
+                    var removed = false
                     filesToDelete.forEach { assetFile ->
-                        assetFile.deleteRecursively()
+                        if (assetFile.deleteRecursively()) removed = true
                         File(assetFile.parentFile, "${assetFile.nameWithoutExtension}.version.txt").delete()
                     }
+                    if (removed && DataStore.serviceState.canStop) SagerNet.reloadService()
                 } finally {
                     pendingUndoDeletePaths.removeAll(pathsToDelete)
                 }
@@ -378,10 +380,11 @@ class AssetsActivity : ThemedActivity() {
         val repo = ruleProvider.repoByFileName[fileName]
             ?: error("Unsupported asset: $fileName")
 
+        val useProxy = io.nekohasekai.sagernet.bg.ServiceStateObserver.awaitReadyForRequest()
         val client = Libcore.newHttpClient().apply {
             modernTLS()
             keepAlive()
-            if (DataStore.serviceState.started) {
+            if (useProxy) {
                 forceSocks5(DataStore.mixedPort)
             }
         }

@@ -25,24 +25,21 @@ type Mieru struct {
 	option *MieruOption
 	client mieruclient.Client
 	mu     sync.Mutex
-	closed bool
 }
 
 type MieruOption struct {
 	BasicOption
-	Name           string                  `proxy:"name"`
-	Server         string                  `proxy:"server"`
-	Port           int                     `proxy:"port,omitempty"`
-	PortRange      string                  `proxy:"port-range,omitempty"`
-	Transport      string                  `proxy:"transport"`
-	MTU            int32                   `proxy:"mtu,omitempty"`
-	UDP            bool                    `proxy:"udp,omitempty"`
-	UserName       string                  `proxy:"username"`
-	Password       string                  `proxy:"password"`
-	Multiplexing   string                  `proxy:"multiplexing,omitempty"`
-	HandshakeMode  string                  `proxy:"handshake-mode,omitempty"`
-	TrafficPattern string                  `proxy:"traffic-pattern,omitempty"`
-	Resolver       mierucommon.DNSResolver `proxy:"-"`
+	Name           string `proxy:"name"`
+	Server         string `proxy:"server"`
+	Port           int    `proxy:"port,omitempty"`
+	PortRange      string `proxy:"port-range,omitempty"`
+	Transport      string `proxy:"transport"`
+	UDP            bool   `proxy:"udp,omitempty"`
+	UserName       string `proxy:"username"`
+	Password       string `proxy:"password"`
+	Multiplexing   string `proxy:"multiplexing,omitempty"`
+	HandshakeMode  string `proxy:"handshake-mode,omitempty"`
+	TrafficPattern string `proxy:"traffic-pattern,omitempty"`
 }
 
 type mieruPacketDialer struct {
@@ -74,12 +71,6 @@ func (dr mieruDNSResolver) LookupIP(ctx context.Context, network, host string) (
 	return []net.IP{ip.AsSlice()}, nil
 }
 
-func (m *Mieru) isClosed() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.closed
-}
-
 // DialContext implements C.ProxyAdapter
 func (m *Mieru) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
 	if err := m.ensureClientIsRunning(); err != nil {
@@ -90,18 +81,11 @@ func (m *Mieru) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 	if err != nil {
 		return nil, fmt.Errorf("dial to %s failed: %w", addr, err)
 	}
-	if m.isClosed() {
-		_ = c.Close()
-		return nil, net.ErrClosed
-	}
 	return NewConn(c, m), nil
 }
 
 // ListenPacketContext implements C.ProxyAdapter
 func (m *Mieru) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_ C.PacketConn, err error) {
-	if m.isClosed() {
-		return nil, net.ErrClosed
-	}
 	if err = m.ResolveUDP(ctx, metadata); err != nil {
 		return nil, err
 	}
@@ -111,10 +95,6 @@ func (m *Mieru) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 	c, err := m.client.DialContext(ctx, metadata.UDPAddr())
 	if err != nil {
 		return nil, fmt.Errorf("dial to %s failed: %w", metadata.UDPAddr(), err)
-	}
-	if m.isClosed() {
-		_ = c.Close()
-		return nil, net.ErrClosed
 	}
 	return NewPacketConn(N.NewThreadSafePacketConn(mierucommon.NewUDPAssociateWrapper(mierucommon.NewPacketOverStreamTunnel(c))), m), nil
 }
@@ -135,10 +115,6 @@ func (m *Mieru) ensureClientIsRunning() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if m.closed || m.client == nil {
-		return net.ErrClosed
-	}
-
 	if m.client.IsRunning() {
 		return nil
 	}
@@ -150,11 +126,7 @@ func (m *Mieru) ensureClientIsRunning() error {
 	}
 	config.Dialer = m.dialer
 	config.PacketDialer = mieruPacketDialer{Dialer: m.dialer}
-	if m.option.Resolver != nil {
-		config.Resolver = m.option.Resolver
-	} else {
-		config.Resolver = mieruDNSResolver{prefer: m.prefer}
-	}
+	config.Resolver = mieruDNSResolver{prefer: m.prefer}
 	if err := m.client.Store(config); err != nil {
 		return err
 	}
@@ -185,17 +157,16 @@ func NewMieru(option MieruOption) (*Mieru, error) {
 	}
 	outbound := &Mieru{
 		Base: NewBase(BaseOption{
-			Name:           option.Name,
-			Addr:           addr,
-			Type:           C.Mieru,
-			ProviderName:   option.ProviderName,
-			UDP:            option.UDP,
-			TFO:            option.TFO,
-			MPTCP:          option.MPTCP,
-			Interface:      option.Interface,
-			RoutingMark:    option.RoutingMark,
-			Prefer:         option.IPVersion,
-			TargetResolver: option.TargetResolver,
+			Name:         option.Name,
+			Addr:         addr,
+			Type:         C.Mieru,
+			ProviderName: option.ProviderName,
+			UDP:          option.UDP,
+			TFO:          option.TFO,
+			MPTCP:        option.MPTCP,
+			Interface:    option.Interface,
+			RoutingMark:  option.RoutingMark,
+			Prefer:       option.IPVersion,
 		}),
 		option: &option,
 		client: c,
@@ -208,10 +179,6 @@ func NewMieru(option MieruOption) (*Mieru, error) {
 func (m *Mieru) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.closed {
-		return nil
-	}
-	m.closed = true
 	if m.client != nil && m.client.IsRunning() {
 		return m.client.Stop()
 	}
@@ -316,9 +283,6 @@ func buildMieruClientConfig(option MieruOption) (*mieruclient.ClientConfig, erro
 	}
 	if handshakeMode, ok := mierupb.HandshakeMode_value[option.HandshakeMode]; ok {
 		config.Profile.HandshakeMode = (*mierupb.HandshakeMode)(&handshakeMode)
-	}
-	if option.Transport == "UDP" && option.MTU != 0 {
-		config.Profile.Mtu = proto.Int32(option.MTU)
 	}
 	if option.TrafficPattern != "" {
 		trafficPattern, _ := mierutp.Decode(option.TrafficPattern)

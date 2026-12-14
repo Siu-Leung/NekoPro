@@ -84,8 +84,14 @@ abstract class BoxInstance(
         config = buildConfig(profile)
     }
 
+    internal var tunSettings: AndroidTunSettings? = null
+        private set
+
     protected open suspend fun loadConfig() {
-        box = Libcore.newSingBoxInstance(config.config, LocalResolverImpl)
+        val tun = if (DataStore.serviceMode == io.nekohasekai.sagernet.Key.MODE_VPN)
+            AndroidTunSettings(DataStore.mtu, DataStore.ipv6Mode) else null
+        tunSettings = tun
+        box = Libcore.newSingBoxInstance(tun?.align(config.config) ?: config.config, LocalResolverImpl)
     }
 
     open suspend fun init() {
@@ -234,23 +240,19 @@ abstract class BoxInstance(
 
     @Suppress("EXPERIMENTAL_API_USAGE")
     override fun close() {
-        if (::box.isInitialized) {
-            box.close()
-        }
-
-        for (instance in externalInstances.values) {
-            runCatching {
-                instance.close()
+        var failure: Throwable? = null
+        fun cleanup(action: () -> Unit) {
+            try {
+                action()
+            } catch (error: Throwable) {
+                failure?.addSuppressed(error) ?: run { failure = error }
             }
         }
-
-        if (::processes.isInitialized) {
-            runBlocking {
-                processes.closeAndJoin()
-            }
-        }
-
-        deleteCacheFiles()
+        if (::box.isInitialized) cleanup { box.close() }
+        for (instance in externalInstances.values) cleanup { instance.close() }
+        if (::processes.isInitialized) cleanup { runBlocking { processes.closeAndJoin() } }
+        cleanup { deleteCacheFiles() }
+        failure?.let { throw it }
     }
 
 }

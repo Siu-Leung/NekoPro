@@ -472,7 +472,7 @@ object PrivateDnsDialogHelper {
             } finally {
                 onMainDispatcher {
                     if (saved) {
-                        if (DataStore.serviceState.connected) {
+                        if (io.nekohasekai.sagernet.bg.ServiceStateObserver.resolveCurrentState().connected) {
                             SagerNet.reloadService()
                         }
                         if (!activity.isFinishing && !activity.isDestroyed) {
@@ -506,7 +506,7 @@ object PrivateDnsDialogHelper {
                     return@launch
                 }
                 val needsNetworkFetch = !hasCache && link.isNotBlank() && !link.trim().startsWith("content://", ignoreCase = true)
-                val connected = DataStore.serviceState.connected
+                val connected = io.nekohasekai.sagernet.bg.ServiceStateObserver.resolveCurrentState().connected
                 if (needsNetworkFetch && requiresSubscriptionFetchConfirmation(link, updateWhenConnectedOnly, connected)) {
                     if (isAutoTrigger) {
                         // Never auto-fetch offline when updateWhenConnectedOnly is enabled or over plaintext http://.
@@ -523,7 +523,7 @@ object PrivateDnsDialogHelper {
                                 group = group,
                                 link = link,
                                 currentManual = currentManual,
-                                forceProxy = DataStore.serviceState.connected,
+                                forceProxy = connected || DataStore.serviceState.connected,
                                 onFinished = onFinished,
                                 onPicked = onPicked,
                             )

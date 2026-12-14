@@ -117,3 +117,43 @@ func TestSelectorConcurrentSelectAndSelectedTagRace(t *testing.T) {
 		t.Fatal("expected Selector_OnProxySelected callbacks during switches")
 	}
 }
+
+type onInterrupt func()
+
+func (f onInterrupt) Close() error { f(); return nil }
+
+func TestSelectorSwitchCannotInterruptNewGeneration(t *testing.T) {
+	a, b := newStubOutbound("a"), newStubOutbound("b")
+	ctx := service.ContextWithDefaultRegistry(context.Background())
+	service.MustRegister[adapter.OutboundManager](ctx, &stubOutboundManager{items: map[string]adapter.Outbound{"a": a, "b": b}})
+	o, err := NewSelector(ctx, nil, log.NewNOPFactory().Logger(), "proxy", option.SelectorOutboundOptions{Outbounds: []string{"a", "b"}, InterruptExistConnections: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := o.(*Selector)
+	if err = s.Start(adapter.StartStateStart, &adapter.Scope{}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, pending, finish := s.beginDial(ctx)
+	defer finish()
+	oldClosed, newClosed := false, false
+	s.AttachConnection(onInterrupt(func() {
+		oldClosed = true
+		s.AttachConnection(onInterrupt(func() { newClosed = true }))
+	}))
+	if !s.SelectOutbound("b") || !oldClosed || newClosed {
+		t.Fatal("switch did not isolate old and new connections")
+	}
+	if pending.Err() == nil {
+		t.Fatal("old handshake survived switch")
+	}
+	if _, ok := s.AttachSelectedConnection(a, onInterrupt(func() {})); ok {
+		t.Fatal("old routing decision registered in new generation")
+	}
+	if !s.SelectOutbound("b") || newClosed {
+		t.Fatal("same node was interrupted")
+	}
+	if !s.SelectOutbound("a") || !newClosed {
+		t.Fatal("new connection was not tracked")
+	}
+}

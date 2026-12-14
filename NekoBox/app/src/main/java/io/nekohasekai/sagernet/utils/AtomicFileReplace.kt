@@ -75,6 +75,15 @@ internal fun atomicReplaceFile(
     ownerOnly: Boolean = true,
     renamer: (File, File) -> Unit = ::posixAtomicRename,
 ) {
+    atomicWriteFile(target, ownerOnly, renamer) { it.write(bytes) }
+}
+
+internal fun atomicWriteFile(
+    target: File,
+    ownerOnly: Boolean = true,
+    renamer: (File, File) -> Unit = ::posixAtomicRename,
+    write: (FileOutputStream) -> Unit,
+) {
     val absTarget = target.absoluteFile
     val parent = requireNotNull(absTarget.parentFile) {
         "Target file must have a parent directory: $absTarget"
@@ -89,7 +98,7 @@ internal fun atomicReplaceFile(
             posixChmodOwnerOnly(tempFile, allowExecute = false)
         }
         FileOutputStream(tempFile).use { stream ->
-            stream.write(bytes)
+            write(stream)
             stream.flush()
             stream.fd.sync()
         }

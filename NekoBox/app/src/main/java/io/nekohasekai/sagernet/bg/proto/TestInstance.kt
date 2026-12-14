@@ -99,7 +99,7 @@ class TestInstance(profile: ProxyEntity, val link: String, private val timeout: 
                     if (synchronized(lifecycleLock) { isClosed }) {
                         throw CancellationException("TestInstance cancelled before urlTest")
                     }
-                    val result = Libcore.urlTest(box, link, timeout)
+                    val result = Libcore.urlTest(box, link, config.testBudget(profile.id, timeout))
                     if (continuation.isActive) continuation.resume(result)
                 } catch (e: Exception) {
                     if (continuation.isActive) continuation.resumeWithException(e)
