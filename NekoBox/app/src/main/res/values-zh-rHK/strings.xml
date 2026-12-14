@@ -125,4 +125,5 @@
     <string name="backup_service_busy">服務尚未停止，請等服務停止後再匯入。</string>
     <string name="group_save_failed">無法儲存分組，請檢查分組後再試。</string>
     <string name="service_previous_session_stopping">上一個連線仍在停止，請稍候再試。</string>
+    <string name="route_port_filter_invalid">請輸入有效的目標及來源連接埠（1–65535）或範圍，用逗號或換行分隔。</string>
 </resources>

@@ -1110,7 +1110,7 @@ internal data class ParsedPortFilter(
     val valid: Boolean,
 )
 
-internal fun parseRulePortFilter(raw: String): ParsedPortFilter {
+internal fun parseRulePortFilter(raw: String, strict: Boolean = false): ParsedPortFilter {
     if (raw.isBlank()) {
         return ParsedPortFilter(ports = null, portRanges = null, valid = true)
     }
@@ -1119,6 +1119,7 @@ internal fun parseRulePortFilter(raw: String): ParsedPortFilter {
     for (entry in raw.listByLineOrComma()) {
         val token = entry.trim()
         if (token.isEmpty()) continue
+        val accepted = ports.size + ranges.size
         val sep = when {
             ':' in token -> ':'
             '-' in token -> '-'
@@ -1148,6 +1149,9 @@ internal fun parseRulePortFilter(raw: String): ParsedPortFilter {
             if (p != null && p in 1..65535) {
                 ports.add(p)
             }
+        }
+        if (strict && ports.size + ranges.size == accepted) {
+            return ParsedPortFilter(ports = null, portRanges = null, valid = false)
         }
     }
     if (ports.isEmpty() && ranges.isEmpty()) {

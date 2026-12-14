@@ -681,4 +681,5 @@
     <string name="ssh_host_key_required">使用 SSH 密码登录时，请填写服务器主机公钥。</string>
     <string name="profile_edit_conflict">该节点已被修改或删除，请重新打开后再保存。</string>
     <string name="service_previous_session_stopping">上一会话仍在停止，请稍后重新连接。</string>
+    <string name="route_port_filter_invalid">请输入有效的目标端口和源端口（1–65535）或端口范围，用逗号或换行分隔。</string>
 </resources>

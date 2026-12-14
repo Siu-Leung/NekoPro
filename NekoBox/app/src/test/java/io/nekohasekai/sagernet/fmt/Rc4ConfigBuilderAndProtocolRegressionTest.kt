@@ -41,6 +41,19 @@ import org.junit.Test
 class Rc4ConfigBuilderAndProtocolRegressionTest {
 
     @Test
+    fun ruleEditorRejectsPartlyInvalidPortFiltersWithoutChangingLegacyRules() {
+        for (bad in listOf("80, abc", "443, 0-10", "65536, :443", "1:2:3, 53", "65535, 5000-1000")) {
+            assertTrue("Legacy runtime keeps reading the valid subset: $bad", parseRulePortFilter(bad).valid)
+            assertFalse("Editor must reject a mixed list: $bad", parseRulePortFilter(bad, strict = true).valid)
+        }
+        val valid = parseRulePortFilter("80, :443, 2000:, 5000-6000", strict = true)
+        assertTrue(valid.valid)
+        assertEquals(listOf(80), valid.ports)
+        assertEquals(listOf(":443", "2000:", "5000:6000"), valid.portRanges)
+        assertTrue(parseRulePortFilter("", strict = true).valid)
+    }
+
+    @Test
     fun configBuilderPortFilterValidationAndHijackDnsScoping() {
         val empty = parseRulePortFilter("   ")
         assertTrue(empty.valid)
