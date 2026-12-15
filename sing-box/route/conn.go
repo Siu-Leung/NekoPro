@@ -34,11 +34,17 @@ import (
 
 var _ adapter.ConnectionManager = (*ConnectionManager)(nil)
 
+type trackedSocket struct {
+	io.Closer
+	epoch int64
+}
+
 type ConnectionManager struct {
 	logger         logger.ContextLogger
 	urlTestHistory *urltest.HistoryStorage
 	access         sync.Mutex
-	connections    list.List[io.Closer]
+	connections    list.List[trackedSocket]
+	epoch          int64
 	closed         atomic.Bool
 }
 
@@ -68,11 +74,40 @@ func (m *ConnectionManager) Count() int {
 }
 
 func (m *ConnectionManager) CloseAll() {
+	m.closeConnections(0)
+}
+
+// BeginHandover freezes the tracked set in O(1). The boundary is registration,
+// not the start of a dial: we cannot infer a socket's physical network here.
+func (m *ConnectionManager) BeginHandover() int64 {
 	m.access.Lock()
+	defer m.access.Unlock()
+	m.epoch++
+	return m.epoch
+}
+
+// CloseBeforeHandover consumes only the newest boundary. A delayed reset must
+// not tear down sockets registered since the handover was observed.
+func (m *ConnectionManager) CloseBeforeHandover(epoch int64) bool {
+	return epoch > 0 && m.closeConnections(epoch)
+}
+
+func (m *ConnectionManager) closeConnections(epoch int64) bool {
+	m.access.Lock()
+	if epoch != 0 {
+		if m.epoch != epoch {
+			m.access.Unlock()
+			return false
+		}
+		m.epoch++ // Consume this boundary even when no connections were tracked.
+	}
 	var closers []io.Closer
 	for element := m.connections.Front(); element != nil; {
+		if epoch != 0 && element.Value.epoch >= epoch {
+			break // registrations are ordered under access
+		}
 		nextElement := element.Next()
-		closers = append(closers, element.Value)
+		closers = append(closers, element.Value.Closer)
 		m.connections.Remove(element)
 		element = nextElement
 	}
@@ -80,11 +115,12 @@ func (m *ConnectionManager) CloseAll() {
 	for _, closer := range closers {
 		common.Close(closer)
 	}
+	return true
 }
 
 func (m *ConnectionManager) TrackConn(conn net.Conn) net.Conn {
 	m.access.Lock()
-	element := m.connections.PushBack(conn)
+	element := m.connections.PushBack(trackedSocket{conn, m.epoch})
 	m.access.Unlock()
 	return &trackedConn{
 		Conn:    conn,
@@ -95,7 +131,7 @@ func (m *ConnectionManager) TrackConn(conn net.Conn) net.Conn {
 
 func (m *ConnectionManager) TrackPacketConn(conn net.PacketConn) net.PacketConn {
 	m.access.Lock()
-	element := m.connections.PushBack(conn)
+	element := m.connections.PushBack(trackedSocket{conn, m.epoch})
 	m.access.Unlock()
 	return &trackedPacketConn{
 		PacketConn: conn,
@@ -514,7 +550,7 @@ func (m *ConnectionManager) packetConnectionCopy(ctx context.Context, source N.P
 type trackedConn struct {
 	net.Conn
 	manager *ConnectionManager
-	element *list.Element[io.Closer]
+	element *list.Element[trackedSocket]
 }
 
 func (c *trackedConn) Close() error {
@@ -539,7 +575,7 @@ func (c *trackedConn) WriterReplaceable() bool {
 type trackedPacketConn struct {
 	net.PacketConn
 	manager *ConnectionManager
-	element *list.Element[io.Closer]
+	element *list.Element[trackedSocket]
 }
 
 func (c *trackedPacketConn) Close() error {

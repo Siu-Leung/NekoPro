@@ -102,6 +102,8 @@ func ResetAllConnections(system bool) {
 			return
 		}
 		defer release()
+		instance.networkResetAccess.Lock()
+		defer instance.networkResetAccess.Unlock()
 
 		resetCtx := instCtx
 		if resetCtx == nil {
@@ -120,9 +122,42 @@ func ResetAllConnections(system bool) {
 	}
 }
 
+// MarkNetworkChange does not acquire b.access: Start holds it across the
+// Android VPN builder callback. Box is immutable after construction; marking
+// only advances a counter under the connection manager's registration lock.
+func (b *BoxInstance) MarkNetworkChange() int64 {
+	if b == nil || b.Box == nil {
+		return 0
+	}
+	return b.Box.BeginNetworkHandover()
+}
+
+// RecoverNetworkChange is scoped to this BoxInstance, never the current global
+// instance. The explicit notification action still uses ResetAllConnections.
+func (b *BoxInstance) RecoverNetworkChange(epoch int64) bool {
+	rawBox, ctx, release, err := b.acquireActiveBox()
+	if err != nil {
+		return false
+	}
+	defer release()
+	b.networkResetAccess.Lock()
+	defer b.networkResetAccess.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil || !rawBox.FinishNetworkHandover(ctx, epoch) {
+		return false
+	}
+	if b.dnsRouter != nil {
+		b.dnsRouter.ClearCache()
+	}
+	return true
+}
+
 type BoxInstance struct {
-	access   sync.Mutex
-	inFlight sync.WaitGroup
+	networkResetAccess sync.Mutex
+	access             sync.Mutex
+	inFlight           sync.WaitGroup
 
 	*box.Box
 	ctx    context.Context

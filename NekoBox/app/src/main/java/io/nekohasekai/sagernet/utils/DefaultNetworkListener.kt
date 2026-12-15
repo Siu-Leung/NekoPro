@@ -20,8 +20,14 @@ import kotlinx.coroutines.launch
 import java.net.UnknownHostException
 
 object DefaultNetworkListener {
+    internal data class Snapshot(
+        val network: Network,
+        val link: LinkProperties? = null,
+        val validated: Boolean = false,
+    )
+
     private sealed class NetworkMessage {
-        class Start(val key: Any, val listener: (Network?) -> Unit) : NetworkMessage()
+        class Start(val key: Any, val listener: (Snapshot?) -> Unit) : NetworkMessage()
         class Get : NetworkMessage() {
             val response = CompletableDeferred<Network>()
         }
@@ -30,9 +36,14 @@ object DefaultNetworkListener {
             val ack = CompletableDeferred<Unit>()
         }
 
-        class Put(val network: Network) : NetworkMessage()
-        class Update(val network: Network) : NetworkMessage()
-        class Lost(val network: Network) : NetworkMessage()
+        class Put(val source: Callback, val network: Network) : NetworkMessage()
+        class Update(
+            val source: Callback,
+            val network: Network,
+            val link: LinkProperties? = null,
+            val validated: Boolean? = null,
+        ) : NetworkMessage()
+        class Lost(val source: Callback, val network: Network) : NetworkMessage()
     }
 
     private val channel = Channel<NetworkMessage>(Channel.UNLIMITED)
@@ -41,34 +52,42 @@ object DefaultNetworkListener {
 
     init {
         actorScope.launch {
-            val listeners = mutableMapOf<Any, (Network?) -> Unit>()
-            var network: Network? = null
+            val listeners = mutableMapOf<Any, (Snapshot?) -> Unit>()
+            var snapshot: Snapshot? = null
+            var callback: Callback? = null
+            fun publish(value: Snapshot?) {
+                snapshot = value
+                listeners.values.forEach { listener ->
+                    runCatching { listener(value) }.onFailure { Logs.w(it) }
+                }
+            }
             val pendingRequests = arrayListOf<NetworkMessage.Get>()
             for (message in channel) {
                 try {
                     when (message) {
                         is NetworkMessage.Start -> {
-                            if (listeners.isEmpty()) register()
+                            if (listeners.isEmpty()) callback = Callback().also { register(it) }
                             listeners[message.key] = message.listener
-                            if (network != null) message.listener(network)
+                            snapshot?.let(message.listener)
                         }
                         is NetworkMessage.Get -> {
                             if (listeners.isEmpty()) {
                                 message.response.completeExceptionally(
                                     IllegalStateException("Getting network without any listeners is not supported")
                                 )
-                            } else if (network == null) {
+                            } else if (snapshot == null) {
                                 pendingRequests += message
                             } else {
-                                message.response.complete(network)
+                                message.response.complete(checkNotNull(snapshot).network)
                             }
                         }
                         is NetworkMessage.Stop -> {
                             if (listeners.isNotEmpty() && // was not empty
                                 listeners.remove(message.key) != null && listeners.isEmpty()
                             ) {
-                                network = null
-                                unregister()
+                                snapshot = null
+                                callback?.let { unregister(it) }
+                                callback = null
                                 val err = UnknownHostException("DefaultNetworkListener stopped")
                                 pendingRequests.forEach { it.response.completeExceptionally(err) }
                                 pendingRequests.clear()
@@ -76,22 +95,35 @@ object DefaultNetworkListener {
                             message.ack.complete(Unit)
                         }
 
-                        is NetworkMessage.Put -> {
-                            network = message.network
+                        // A queued callback from a previous registration must
+                        // never repopulate a fresh service's network cache.
+                        is NetworkMessage.Put -> if (message.source === callback) {
                             pendingRequests.forEach { it.response.complete(message.network) }
                             pendingRequests.clear()
-                            listeners.values.forEach { listener ->
-                                runCatching { listener(network) }.onFailure { Logs.w(it) }
+                            if (snapshot?.network != message.network) {
+                                // Before O an initial LinkProperties callback is not
+                                // guaranteed. Only query on the worker, never the callback.
+                                val initial = if (Build.VERSION.SDK_INT < 26) {
+                                    runCatching { SagerNet.connectivity.getLinkProperties(message.network) }
+                                        .getOrNull()
+                                } else null
+                                publish(Snapshot(message.network, initial))
                             }
                         }
-                        is NetworkMessage.Update -> if (network == message.network) listeners.values.forEach { listener ->
-                            runCatching { listener(network) }.onFailure { Logs.w(it) }
-                        }
-                        is NetworkMessage.Lost -> if (network == message.network) {
-                            network = null
-                            listeners.values.forEach { listener ->
-                                runCatching { listener(null) }.onFailure { Logs.w(it) }
+                        is NetworkMessage.Update -> {
+                            val old = snapshot
+                            if (message.source === callback && old?.network == message.network) {
+                                val next = old.copy(
+                                    link = message.link ?: old.link,
+                                    validated = message.validated ?: old.validated,
+                                )
+                                if (next != old) publish(next)
                             }
+                        }
+                        is NetworkMessage.Lost -> if (
+                            message.source === callback && snapshot?.network == message.network
+                        ) {
+                            publish(null)
                         }
                     }
                 } catch (e: Throwable) {
@@ -102,6 +134,10 @@ object DefaultNetworkListener {
     }
 
     suspend fun start(key: Any, listener: (Network?) -> Unit) {
+        startWithLink(key) { listener(it?.network) }
+    }
+
+    internal suspend fun startWithLink(key: Any, listener: (Snapshot?) -> Unit) {
         channel.send(NetworkMessage.Start(key, listener))
     }
 
@@ -129,23 +165,25 @@ object DefaultNetworkListener {
     }
 
     // NB: this runs in ConnectivityThread on API < 26 and mainHandler on API 26+; never block here.
-    private object Callback : ConnectivityManager.NetworkCallback() {
+    private class Callback : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            channel.trySend(NetworkMessage.Put(network))
+            channel.trySend(NetworkMessage.Put(this, network))
         }
 
         override fun onCapabilitiesChanged(
             network: Network, networkCapabilities: NetworkCapabilities
-        ) { // it's a good idea to refresh capabilities
-            channel.trySend(NetworkMessage.Update(network))
+        ) {
+            val validated = Build.VERSION.SDK_INT >= 23 &&
+                networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            channel.trySend(NetworkMessage.Update(this, network, validated = validated))
         }
 
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-            channel.trySend(NetworkMessage.Update(network))
+            channel.trySend(NetworkMessage.Update(this, network, link = linkProperties))
         }
 
         override fun onLost(network: Network) {
-            channel.trySend(NetworkMessage.Lost(network))
+            channel.trySend(NetworkMessage.Lost(this, network))
         }
     }
 
@@ -171,26 +209,26 @@ object DefaultNetworkListener {
      *
      * Source: https://android.googlesource.com/platform/frameworks/base/+/2df4c7d/services/core/java/com/android/server/ConnectivityService.java#887
      */
-    private fun register() {
+    private fun register(callback: Callback) {
         try {
             fallback = false
             when (Build.VERSION.SDK_INT) {
                 in 31..Int.MAX_VALUE -> @TargetApi(31) {
                     SagerNet.connectivity.registerBestMatchingNetworkCallback(
-                        request, Callback, mainHandler
+                        request, callback, mainHandler
                     )
                 }
                 in 28 until 31 -> @TargetApi(28) {  // we want REQUEST here instead of LISTEN
-                    SagerNet.connectivity.requestNetwork(request, Callback, mainHandler)
+                    SagerNet.connectivity.requestNetwork(request, callback, mainHandler)
                 }
                 in 26 until 28 -> @TargetApi(26) {
-                    SagerNet.connectivity.registerDefaultNetworkCallback(Callback, mainHandler)
+                    SagerNet.connectivity.registerDefaultNetworkCallback(callback, mainHandler)
                 }
                 in 24 until 26 -> @TargetApi(24) {
-                    SagerNet.connectivity.registerDefaultNetworkCallback(Callback)
+                    SagerNet.connectivity.registerDefaultNetworkCallback(callback)
                 }
                 else -> {
-                    SagerNet.connectivity.requestNetwork(request, Callback)
+                    SagerNet.connectivity.requestNetwork(request, callback)
                     // known bug on API 23: https://stackoverflow.com/a/33509180/2245107
                 }
             }
@@ -200,13 +238,13 @@ object DefaultNetworkListener {
         }
     }
 
-    private fun unregister() {
+    private fun unregister(callback: Callback) {
         if (fallback) {
             fallback = false
             return
         }
         runCatching {
-            SagerNet.connectivity.unregisterNetworkCallback(Callback)
+            SagerNet.connectivity.unregisterNetworkCallback(callback)
         }.onFailure { Logs.w(it) }
     }
 }

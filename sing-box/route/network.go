@@ -474,7 +474,12 @@ func (r *NetworkManager) ResetNetwork(ctx context.Context) {
 	if r.connectionManager != nil {
 		r.connectionManager.CloseAll()
 	}
+	r.RefreshNetworkServices(ctx)
+}
 
+// RefreshNetworkServices also runs after Android closes a generation-scoped
+// set of sockets. Endpoint and protocol pools still need their usual reset.
+func (r *NetworkManager) RefreshNetworkServices(ctx context.Context) {
 	for _, endpoint := range r.endpoint.Endpoints() {
 		listener, isListener := endpoint.(adapter.InterfaceUpdateListener)
 		if isListener {

@@ -667,6 +667,21 @@ func (s *Box) Close() error {
 	return s.scope.Close()
 }
 
+// BeginNetworkHandover only touches the registration list; it is safe while
+// the platform is still establishing the VPN during Start.
+func (s *Box) BeginNetworkHandover() int64 {
+	return s.connection.BeginHandover()
+}
+
+func (s *Box) FinishNetworkHandover(ctx context.Context, epoch int64) bool {
+	if !s.connection.CloseBeforeHandover(epoch) {
+		return false
+	}
+	s.network.UpdateWIFIState(ctx)
+	s.network.RefreshNetworkServices(ctx)
+	return true
+}
+
 func (s *Box) Network() adapter.NetworkManager {
 	return s.network
 }

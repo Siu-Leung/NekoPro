@@ -111,11 +111,18 @@ class BaseService {
         var connectingJob: Job? = null
         private val serviceJob = SupervisorJob()
         val serviceScope = CoroutineScope(serviceJob + Dispatchers.Main.immediate)
-        var generation = 0L
+        @Volatile var generation = 0L
         @Volatile
         var pendingRestart = false
         @Volatile
-        internal var lastConnectedNetwork: NetworkIdentity? = null
+        internal var handover: NetworkHandover? = null
+
+        // Serialize withdrawal with a network callback that already passed its
+        // owner check. A destroyed service must never clear a successor's cache.
+        internal fun withdrawNetwork() = synchronized(this) {
+            handover = null
+            if (DataStore.baseService === service) SagerNet.underlyingNetwork = null
+        }
 
         internal fun currentSelectorSnapshot(): SelectorRuntimeSnapshot? {
             val currentProxy = proxy ?: return null
@@ -370,9 +377,6 @@ class BaseService {
             runBlocking {
                 DefaultNetworkListener.stop(this@Interface)
             }
-            upstreamInterfaceName = null
-            lastConnectedInterfaceName = null
-            data.lastConnectedNetwork = null
         }
 
         fun onDestroyPlatformCleanup() {}
@@ -380,6 +384,7 @@ class BaseService {
         fun onDestroyPlatformAsyncCleanup() {}
 
         fun onDestroyCleanup() {
+            data.withdrawNetwork()
             if (DataStore.baseService === this) {
                 DataStore.baseService = null
             }
@@ -399,9 +404,6 @@ class BaseService {
             data.proxy = null
             val wakeLockToRelease = wakeLock
             wakeLock = null
-            upstreamInterfaceName = null
-            lastConnectedInterfaceName = null
-            data.lastConnectedNetwork = null
             data.state = State.Stopped
             if (DataStore.baseService == null) DataStore.serviceState = State.Stopped
             data.close()
@@ -439,6 +441,7 @@ class BaseService {
 
             data.changeState(State.Stopping)
             data.generation++
+            data.withdrawNetwork()
 
             data.serviceScope.launch {
                 data.connectingJob?.cancelAndJoin() // ensure stop connecting first
@@ -446,7 +449,7 @@ class BaseService {
                 withContext(Dispatchers.IO) {
                     runCatching { killProcesses() }.onFailure { Logs.w(it) }
                 }
-                DataStore.vpnService = null
+                if (DataStore.vpnService === this@Interface) DataStore.vpnService = null
                 val data = data
                 if (data.closeReceiverRegistered) {
                     unregisterReceiver(data.receiver)
@@ -480,52 +483,54 @@ class BaseService {
             }.onFailure { Logs.w(it) }
         }
 
-        // networks
-        var upstreamInterfaceName: String?
-        var lastConnectedInterfaceName: String?
-
         suspend fun preInit() {
-            upstreamInterfaceName = null
-            lastConnectedInterfaceName = null
-            data.lastConnectedNetwork = null
-            DefaultNetworkListener.start(this) { network ->
-                val link = network?.let { SagerNet.connectivity.getLinkProperties(it) }
-                if (network == null || link == null) {
-                    SagerNet.underlyingNetwork = null
-                    upstreamInterfaceName = null
-                    DataStore.vpnService?.updateUnderlyingNetwork()
-                } else {
+            val session = data.generation
+            val proxy = checkNotNull(data.proxy)
+            data.withdrawNetwork()
+            val handover = NetworkHandover { epoch ->
+                data.serviceScope.launch(Dispatchers.IO) {
+                    if (DataStore.baseService !== this@Interface || data.generation != session ||
+                        data.state != State.Connected || data.proxy !== proxy ||
+                        !DataStore.networkChangeResetConnections
+                    ) return@launch
+                    runCatching {
+                        val applied = proxy.box.recoverNetworkChange(epoch)
+                        Logs.d("Network recovery: epoch=$epoch applied=$applied")
+                    }.onFailure { Logs.w(it) }
+                }
+            }
+            data.handover = handover
+            DefaultNetworkListener.startWithLink(this) { snapshot ->
+                val network = snapshot?.network
+                val link = snapshot?.link
+                val identity = network?.let {
+                    NetworkIdentity(
+                        if (Build.VERSION.SDK_INT >= 23) it.networkHandle else it.hashCode().toLong(),
+                        link?.interfaceName.orEmpty(),
+                        link?.linkAddresses.orEmpty().mapNotNull { address ->
+                            address.address?.hostAddress
+                        }.toSet(),
+                    )
+                }
+                // Validation can lag behind a route change and private networks
+                // may never validate. Gate only recovery, never VPN establishment.
+                val routed = link?.routes?.any { it.isDefaultRoute } == true
+                // Pre-O lacks a guaranteed initial link snapshot. Preserve its
+                // address-based fallback when route details are unavailable.
+                val legacyLink = Build.VERSION.SDK_INT < 26 && link?.routes.isNullOrEmpty()
+                synchronized(data) {
+                    if (DataStore.baseService !== this || data.generation != session ||
+                        data.handover !== handover || !data.state.started
+                    ) return@startWithLink
+                    handover.observe(identity, routed || legacyLink)
                     SagerNet.underlyingNetwork = network
-                    DataStore.vpnService?.updateUnderlyingNetwork()
-                    val newName = link.interfaceName.orEmpty()
-                    upstreamInterfaceName = newName.takeIf { it.isNotEmpty() }
-                    val handle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        network.networkHandle
-                    } else {
-                        network.hashCode().toLong()
-                    }
-                    val addresses = link.linkAddresses.mapNotNull { it.address?.hostAddress }.toSet()
-                    val currentIdentity = if (newName.isNotEmpty()) {
-                        NetworkIdentity(handle, newName, addresses)
-                    } else {
-                        null
-                    }
-                    val previousIdentity = data.lastConnectedNetwork
-                    val previousConnected = lastConnectedInterfaceName
-                    if (newName.isNotEmpty()) {
-                        lastConnectedInterfaceName = newName
-                        data.lastConnectedNetwork = currentIdentity
-                    }
-                    if (shouldResetConnectionsForNetworkTransition(previousIdentity, currentIdentity) ||
-                        shouldResetConnectionsForInterfaceTransition(previousConnected, newName)
-                    ) {
-                        Logs.d("Network changed: $previousConnected -> $newName")
-                        if (DataStore.networkChangeResetConnections && data.state == State.Connected) {
-                            data.serviceScope.launch(Dispatchers.IO) {
-                                runCatching { Libcore.resetAllConnections(true) }.onFailure { Logs.w(it) }
-                            }
-                        }
-                    }
+                }
+                if (this is VpnService) updateUnderlyingNetwork()
+                handover.onPublished()
+                if (snapshot == null) {
+                    Logs.d("Network lost")
+                } else {
+                    Logs.d("Network available: link=${link != null} route=$routed validated=${snapshot.validated}")
                 }
             }
         }
@@ -641,6 +646,7 @@ class BaseService {
                     Executable.killAll()    // clean up old processes
                     preInit()
                     proxy.init()
+                    data.handover?.attachCore(proxy.box::markNetworkChange)
                     DataStore.currentProfile = profile.id
 
                     proxy.processes = GuardedProcessPool {
@@ -655,6 +661,7 @@ class BaseService {
                         throw CancellationException("stale service start")
                     }
                     data.changeState(State.Connected)
+                    data.handover?.onConnected()
 
                     lateInit()
                 } catch (_: CancellationException) { // if the job was cancelled, it is canceller's responsibility to call stopRunner

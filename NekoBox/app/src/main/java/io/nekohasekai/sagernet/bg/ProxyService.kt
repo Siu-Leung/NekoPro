@@ -13,8 +13,6 @@ class ProxyService : Service(), BaseService.Interface {
         ServiceNotification(this, profileName, "service-proxy", true, notificationId)
 
     override var wakeLock: PowerManager.WakeLock? = null
-    override var upstreamInterfaceName: String? = null
-    override var lastConnectedInterfaceName: String? = null
 
     @SuppressLint("WakelockTimeout")
     override fun acquireWakeLock() {

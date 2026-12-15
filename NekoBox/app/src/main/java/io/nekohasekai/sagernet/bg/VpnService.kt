@@ -17,6 +17,9 @@ import io.nekohasekai.sagernet.ktx.*
 import io.nekohasekai.sagernet.ui.VpnRequestActivity
 import io.nekohasekai.sagernet.utils.Subnet
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import android.net.VpnService as BaseVpnService
 
 class VpnService : BaseVpnService(),
@@ -33,13 +36,12 @@ class VpnService : BaseVpnService(),
 
     }
 
-    var conn: ParcelFileDescriptor? = null
+    @Volatile var conn: ParcelFileDescriptor? = null
+    private val underlyingLock = Any()
+    private var underlyingAttempt = 0L
 
     private var metered = false
     private val protectServerOwner = AtomicLong()
-
-    override var upstreamInterfaceName: String? = null
-    override var lastConnectedInterfaceName: String? = null
 
     override suspend fun startProcesses() {
         DataStore.vpnService = this
@@ -173,8 +175,6 @@ class VpnService : BaseVpnService(),
             builder.addRoute(routeSpec.address, routeSpec.prefixLength)
         }
 
-        updateUnderlyingNetwork(builder)
-
         // app route
         val packageName = packageName
         val proxyApps = DataStore.proxyApps
@@ -251,20 +251,45 @@ class VpnService : BaseVpnService(),
 
         metered = DataStore.meteredNetwork
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(metered)
-        conn = builder.establish() ?: throw NullConnectionException()
-
-        return conn!!.detachFd()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+            builder.setUnderlyingNetworks(SagerNet.underlyingNetwork?.let { arrayOf(it) })
+        }
+        val established = builder.establish() ?: throw NullConnectionException()
+        conn = established
+        // Runtime changes during establish cannot update an unestablished
+        // VPN. Re-read after publishing the new descriptor, serialized with
+        // callback writes so an older declaration cannot win.
+        updateUnderlyingNetwork()
+        return established.detachFd()
     }
 
-    fun updateUnderlyingNetwork(builder: Builder? = null) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
-            val nets = SagerNet.underlyingNetwork?.let { arrayOf(it) }
-            if (builder != null) {
-                builder.setUnderlyingNetworks(nets)
-            } else {
-                setUnderlyingNetworks(nets)
+    fun updateUnderlyingNetwork() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP_MR1) return
+        val descriptor = conn ?: return
+        val attempt = synchronized(underlyingLock) {
+            if (DataStore.vpnService !== this || !data.state.started || conn !== descriptor) return
+            underlyingAttempt++
+            if (applyUnderlyingNetwork()) return
+            underlyingAttempt
+        }
+        // A service becoming active can race the framework's VPN registration.
+        // Retry only once, and never for a replacement VPN or newer callback.
+        Logs.w("VPN underlying network update not applied; retrying once")
+        data.serviceScope.launch(Dispatchers.IO) {
+            delay(250L)
+            synchronized(underlyingLock) {
+                if (DataStore.vpnService !== this@VpnService || !data.state.started ||
+                    conn !== descriptor || underlyingAttempt != attempt
+                ) return@launch
+                if (!applyUnderlyingNetwork()) Logs.w("VPN underlying network retry not applied")
             }
         }
+    }
+
+    private fun applyUnderlyingNetwork(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP_MR1) return true
+        val nets = SagerNet.underlyingNetwork?.let { arrayOf(it) }
+        return runCatching { setUnderlyingNetworks(nets) }.getOrDefault(false)
     }
 
     override fun onRevoke() = stopRunner()
