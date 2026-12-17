@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -26,6 +27,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	mDNS "github.com/miekg/dns"
 	"github.com/sagernet/quic-go"
 	"github.com/sagernet/quic-go/http3"
 	"github.com/sagernet/sing-box/adapter"
@@ -423,11 +425,130 @@ func validateSocks5RedirectTarget(addr string) error {
 	return nil
 }
 
+var socks5RedirectDNSServers = []string{"1.1.1.1:53", "8.8.8.8:53"}
+
+func queryDNSMessageOverConn(conn net.Conn, domain string, qtype uint16) ([]netip.Addr, error) {
+	msg := new(mDNS.Msg)
+	msg.SetQuestion(mDNS.Fqdn(domain), qtype)
+	msg.RecursionDesired = true
+	raw, err := msg.Pack()
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > 65535 {
+		return nil, errors.New("DNS query too large")
+	}
+	var frame bytes.Buffer
+	frame.Grow(2 + len(raw))
+	_ = binary.Write(&frame, binary.BigEndian, uint16(len(raw)))
+	frame.Write(raw)
+	if _, err := conn.Write(frame.Bytes()); err != nil {
+		return nil, err
+	}
+	var respLen uint16
+	if err := binary.Read(conn, binary.BigEndian, &respLen); err != nil {
+		return nil, err
+	}
+	if respLen == 0 {
+		return nil, errors.New("empty DNS response")
+	}
+	respRaw := make([]byte, respLen)
+	if _, err := io.ReadFull(conn, respRaw); err != nil {
+		return nil, err
+	}
+	var resp mDNS.Msg
+	if err := resp.Unpack(respRaw); err != nil {
+		return nil, err
+	}
+	if resp.Rcode != mDNS.RcodeSuccess && resp.Rcode != mDNS.RcodeNameError {
+		return nil, fmt.Errorf("DNS rcode %d", resp.Rcode)
+	}
+	var addrs []netip.Addr
+	for _, rr := range resp.Answer {
+		switch r := rr.(type) {
+		case *mDNS.A:
+			if ip, ok := netip.AddrFromSlice(r.A); ok {
+				addrs = append(addrs, ip.Unmap())
+			}
+		case *mDNS.AAAA:
+			if ip, ok := netip.AddrFromSlice(r.AAAA); ok {
+				addrs = append(addrs, ip.Unmap())
+			}
+		}
+	}
+	return addrs, nil
+}
+
+func queryDNSOverSocks5(ctx context.Context, dialer *net.Dialer, socksAddr string, host string) ([]netip.Addr, error) {
+	servers := socks5RedirectDNSServers
+	if len(servers) == 0 {
+		return nil, fmt.Errorf("%w: no proxy DNS server configured", errUnsafeRedirect)
+	}
+	var lastErr error
+	for i, dnsServer := range servers {
+		conn, dialErr := dialSocks5Target(ctx, dialer, socksAddr, dnsServer)
+		if dialErr != nil {
+			// If the first attempt cannot even reach/handshake with the local SOCKS5
+			// listener, return errFailConnectSocks5 immediately so TrySocks5 can fall
+			// back to guarded direct resolution and ForceSocks5 fails fast.
+			if i == 0 {
+				return nil, fmt.Errorf("%w: %v", errFailConnectSocks5, dialErr)
+			}
+			lastErr = dialErr
+			continue
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+			deadline = ctxDeadline
+		}
+		_ = conn.SetDeadline(deadline)
+		addrs4, err4 := queryDNSMessageOverConn(conn, host, mDNS.TypeA)
+		_ = conn.Close()
+		var addrs []netip.Addr
+		addrs = append(addrs, addrs4...)
+		if err4 == nil {
+			// Also check AAAA so IPv6-only or dual-stack rebinding to ::1/fc00:: is caught.
+			if conn6, dial6Err := dialSocks5Target(ctx, dialer, socksAddr, dnsServer); dial6Err == nil {
+				_ = conn6.SetDeadline(deadline)
+				if addrs6, err6 := queryDNSMessageOverConn(conn6, host, mDNS.TypeAAAA); err6 == nil {
+					addrs = append(addrs, addrs6...)
+				}
+				_ = conn6.Close()
+			}
+			if len(addrs) > 0 {
+				return addrs, nil
+			}
+			lastErr = fmt.Errorf("no DNS records for %q", host)
+			continue
+		}
+		lastErr = err4
+	}
+	if lastErr == nil {
+		lastErr = errors.New("DNS lookup failed")
+	}
+	return nil, fmt.Errorf("%w: failed to validate redirected host %q via proxy DNS: %v", errUnsafeRedirect, host, lastErr)
+}
+
+func validateResolvedRedirectIPs(host string, port string, addrs []netip.Addr) ([]string, error) {
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("%w: redirected host %q resolved to no addresses", errUnsafeRedirect, host)
+	}
+	targets := make([]string, 0, len(addrs))
+	for _, ip := range addrs {
+		unmapped := ip.Unmap()
+		if isForbiddenRedirectAddr(unmapped) {
+			return nil, fmt.Errorf("%w: redirected host %q resolved to non-public IP %s", errUnsafeRedirect, host, unmapped)
+		}
+		targets = append(targets, net.JoinHostPort(unmapped.String(), port))
+	}
+	return targets, nil
+}
+
 // resolveSocks5RedirectTarget validates cross-origin redirected targets before dialing
-// through local SOCKS5. When the active main BoxInstance is running and host is a domain,
-// it resolves via the box's remote DNS router (never OS DNS) so a domain pointing at
-// loopback/LAN/cloud-metadata cannot bypass literal IP checks.
-func resolveSocks5RedirectTarget(ctx context.Context, addr string) ([]string, error) {
+// through local SOCKS5. In :bg it resolves via the active BoxInstance remote DNS router;
+// in the UI process (where mainInstance is nil) it resolves via DNS-over-TCP tunneled
+// through the local SOCKS5 proxy so there is zero OS DNS leak and zero fail-open bypass.
+func resolveSocks5RedirectTarget(ctx context.Context, dialer *net.Dialer, socksAddr string, addr string) ([]string, error) {
 	if err := validateSocks5RedirectTarget(addr); err != nil {
 		return nil, err
 	}
@@ -439,53 +560,46 @@ func resolveSocks5RedirectTarget(ctx context.Context, addr string) ([]string, er
 	if _, parseErr := netip.ParseAddr(cleanHost); parseErr == nil {
 		return []string{addr}, nil
 	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
 	mainInstanceAccess.RLock()
 	b := mainInstance
 	mainInstanceAccess.RUnlock()
-	if b == nil {
-		return []string{addr}, nil
-	}
-	_, instCtx, release, err := b.acquireActiveBox()
-	if err != nil {
-		return []string{addr}, nil
-	}
-	defer release()
-	if b.dnsRouter == nil || b.dnsTransportManager == nil {
-		return []string{addr}, nil
-	}
-	lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if instCtx != nil {
-		stop := context.AfterFunc(instCtx, cancel)
-		defer stop()
-	}
-	var queryOpts adapter.DNSQueryOptions
-	if tr, loaded := b.dnsTransportManager.Transport("dns-remote"); loaded && tr != nil && tr.Type() != C.DNSTypeFakeIP {
-		queryOpts.Transport = tr
-	} else if def := b.dnsTransportManager.Default(); def != nil &&
-		def.Type() != C.DNSTypeFakeIP &&
-		def.Type() != C.DNSTypeLocal &&
-		def.Tag() != "dns-local" &&
-		def.Tag() != "dns-direct" {
-		queryOpts.Transport = def
-	} else {
-		return []string{addr}, nil
-	}
-	addrs, lookupErr := b.dnsRouter.Lookup(lookupCtx, cleanHost, queryOpts)
-	if lookupErr != nil || len(addrs) == 0 {
-		// Fall back to domain dial when remote DNS lookup fails transiently (e.g. proxy-only domain),
-		// unless a non-public IP was observed.
-		return []string{addr}, nil
-	}
-	targets := make([]string, 0, len(addrs))
-	for _, ip := range addrs {
-		unmapped := ip.Unmap()
-		if isForbiddenRedirectAddr(unmapped) {
-			return nil, fmt.Errorf("%w: redirected host %q resolved to non-public IP %s", errUnsafeRedirect, host, unmapped)
+	if b != nil {
+		if _, instCtx, release, acquireErr := b.acquireActiveBox(); acquireErr == nil {
+			defer release()
+			if b.dnsRouter != nil && b.dnsTransportManager != nil {
+				if instCtx != nil {
+					stop := context.AfterFunc(instCtx, cancel)
+					defer stop()
+				}
+				var queryOpts adapter.DNSQueryOptions
+				if tr, loaded := b.dnsTransportManager.Transport("dns-remote"); loaded && tr != nil && tr.Type() != C.DNSTypeFakeIP {
+					queryOpts.Transport = tr
+				} else if def := b.dnsTransportManager.Default(); def != nil &&
+					def.Type() != C.DNSTypeFakeIP &&
+					def.Type() != C.DNSTypeLocal &&
+					def.Tag() != "dns-local" &&
+					def.Tag() != "dns-direct" {
+					queryOpts.Transport = def
+				}
+				if queryOpts.Transport != nil {
+					addrs, lookupErr := b.dnsRouter.Lookup(lookupCtx, cleanHost, queryOpts)
+					if lookupErr != nil || len(addrs) == 0 {
+						return nil, fmt.Errorf("%w: failed to validate redirected host %q via box remote DNS: %v", errUnsafeRedirect, host, lookupErr)
+					}
+					return validateResolvedRedirectIPs(host, port, addrs)
+				}
+			}
 		}
-		targets = append(targets, net.JoinHostPort(unmapped.String(), port))
 	}
-	return targets, nil
+
+	addrs, err := queryDNSOverSocks5(lookupCtx, dialer, socksAddr, cleanHost)
+	if err != nil {
+		return nil, err
+	}
+	return validateResolvedRedirectIPs(host, port, addrs)
 }
 
 func dialSocks5Targets(ctx context.Context, dialer *net.Dialer, socksAddr string, targets []string) (net.Conn, error) {
@@ -513,17 +627,28 @@ func (c *httpClient) TrySocks5(port int32) {
 		tryH3 := c.tryH3Direct
 		c.mu.Unlock()
 		targets := []string{addr}
+		socksUnavailable := false
 		if requiresPublicDialAddr(ctx) {
-			resolvedTargets, err := resolveSocks5RedirectTarget(ctx, addr)
+			resolvedTargets, err := resolveSocks5RedirectTarget(ctx, dialer, socksAddr, addr)
 			if err != nil {
-				return nil, err
+				if errors.Is(err, errFailConnectSocks5) {
+					if tryH3 {
+						return nil, errFailConnectSocks5
+					}
+					socksUnavailable = true
+				} else {
+					return nil, err
+				}
+			} else {
+				targets = resolvedTargets
 			}
-			targets = resolvedTargets
 		}
-		if socksConn, err := dialSocks5Targets(ctx, dialer, socksAddr, targets); err == nil {
-			return socksConn, nil
-		} else if tryH3 {
-			return nil, errFailConnectSocks5
+		if !socksUnavailable {
+			if socksConn, err := dialSocks5Targets(ctx, dialer, socksAddr, targets); err == nil {
+				return socksConn, nil
+			} else if tryH3 {
+				return nil, errFailConnectSocks5
+			}
 		}
 		// Direct fallback still enforces OS DNS resolution + public IP validation.
 		return dialDirectGuarded(ctx, dialer, network, addr)
@@ -548,7 +673,7 @@ func (c *httpClient) ForceSocks5(port int32) {
 	dialFn := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		targets := []string{addr}
 		if requiresPublicDialAddr(ctx) {
-			resolvedTargets, err := resolveSocks5RedirectTarget(ctx, addr)
+			resolvedTargets, err := resolveSocks5RedirectTarget(ctx, dialer, socksAddr, addr)
 			if err != nil {
 				return nil, err
 			}

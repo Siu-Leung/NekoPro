@@ -36,6 +36,28 @@ class ConfigEditActivity : ThemedActivity() {
         private const val STATE_KEY = "state_config_edit_key"
         private const val STATE_USE_CONFIG_STORE = "state_config_edit_use_config_store"
         private const val STATE_DRAFT_ID = "state_config_edit_draft_id"
+
+        const val EXTRA_RESULT_KEY = "result_config_key"
+        const val EXTRA_RESULT_VALUE = "result_config_value"
+        const val EXTRA_RESULT_DRAFT_PATH = "result_config_draft_path"
+        private const val INLINE_RESULT_MAX_BYTES = 128 * 1024
+
+        fun readResultConfig(data: android.content.Intent?): Pair<String, String>? {
+            if (data == null) return null
+            val key = data.getStringExtra(EXTRA_RESULT_KEY)?.takeIf { it.isNotEmpty() } ?: return null
+            val draftPath = data.getStringExtra(EXTRA_RESULT_DRAFT_PATH)
+            val value = if (!draftPath.isNullOrEmpty()) {
+                val file = java.io.File(draftPath)
+                try {
+                    if (file.isFile) file.readText(Charsets.UTF_8) else return null
+                } finally {
+                    runCatching { file.delete() }
+                }
+            } else {
+                data.getStringExtra(EXTRA_RESULT_VALUE) ?: return null
+            }
+            return key to value
+        }
     }
 
     private val configFormatter = GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create()
@@ -249,6 +271,23 @@ class ConfigEditActivity : ThemedActivity() {
         } else {
             DataStore.profileCacheStore.putString(key, formatted)
             DataStore.dirty = true
+            val resultIntent = android.content.Intent().putExtra(EXTRA_RESULT_KEY, key)
+            val bytes = formatted.toByteArray(Charsets.UTF_8)
+            if (bytes.size <= INLINE_RESULT_MAX_BYTES) {
+                resultIntent.putExtra(EXTRA_RESULT_VALUE, formatted)
+            } else {
+                val resultFile = java.io.File(
+                    java.io.File(cacheDir, "config_edit_drafts"),
+                    "result_${java.util.UUID.randomUUID()}.json",
+                )
+                runCatching {
+                    atomicReplaceFile(target = resultFile, bytes = bytes, ownerOnly = true)
+                    resultIntent.putExtra(EXTRA_RESULT_DRAFT_PATH, resultFile.absolutePath)
+                }.onFailure {
+                    resultIntent.putExtra(EXTRA_RESULT_VALUE, formatted)
+                }
+            }
+            setResult(RESULT_OK, resultIntent)
         }
         dirty = false
         deleteDraftFile()

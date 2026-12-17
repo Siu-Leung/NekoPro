@@ -2,9 +2,11 @@ package mihomo_adapter
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	C "github.com/metacubex/mihomo/constant"
@@ -13,13 +15,14 @@ import (
 // ProxyPool holds one multiplexing client per network generation. A reset
 // detaches the old client before shutdown, so slow cleanup can't block new dials.
 type ProxyPool struct {
-	mu       sync.Mutex
-	current  *generation
-	create   func() (C.ProxyAdapter, error)
-	retiring sync.WaitGroup
-	draining map[*generation]struct{}
-	closed   bool
-	release  func()
+	mu              sync.Mutex
+	current         *generation
+	create          func() (C.ProxyAdapter, error)
+	retiring        sync.WaitGroup
+	draining        map[*generation]struct{}
+	closed          bool
+	release         func()
+	disableKeepIdle atomic.Bool
 }
 
 type generation struct {
@@ -54,6 +57,24 @@ func (p *ProxyPool) Reset() {
 	p.flushDrainingLocked()
 	if p.current != nil && p.current.used {
 		p.retireLocked(false)
+	}
+}
+
+func (p *ProxyPool) SetKeepIdleConnections(keep bool) {
+	p.disableKeepIdle.Store(!keep)
+	if !keep {
+		p.CloseIdle()
+	}
+}
+
+// CloseIdle retires the current used generation gracefully so unreferenced
+// multiplexing outbounds do not hold background sessions or dead sockets while
+// still letting any in-flight tracked streams finish cleanly.
+func (p *ProxyPool) CloseIdle() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.current != nil && p.current.used {
+		p.retireLocked(true)
 	}
 }
 
@@ -176,6 +197,8 @@ func (l *Lease) FinishStream(conn io.Closer, err error, transportFailure bool) (
 		g.streams--
 		if _, ok := p.draining[g]; ok && g.streams == 0 {
 			p.closeAsyncLocked(g)
+		} else if p.current == g && g.streams == 0 && p.disableKeepIdle.Load() {
+			p.retireLocked(false)
 		}
 	}), nil
 }
@@ -211,6 +234,9 @@ func (l *Lease) finish(conn io.Closer, err error, transportFailure, track bool) 
 	if p.current != l.generation {
 		err = net.ErrClosed
 	} else if ctxErr := l.Context.Err(); ctxErr != nil {
+		if transportFailure && errors.Is(ctxErr, context.DeadlineExceeded) {
+			p.recordHandshakeLocked(true)
+		}
 		err = ctxErr
 	} else if transportFailure {
 		p.recordHandshakeLocked(true)

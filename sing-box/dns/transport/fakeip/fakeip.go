@@ -79,7 +79,8 @@ func (t *Transport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg,
 	if err != nil {
 		return nil, err
 	}
-	return dns.FixedResponse(message.Id, question, []netip.Addr{address}, C.DefaultDNSTTL), nil
+	const fakeIPDNSTTL uint32 = 5
+	return dns.FixedResponse(message.Id, question, []netip.Addr{address}, fakeIPDNSTTL), nil
 }
 
 func (t *Transport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {

@@ -105,9 +105,14 @@ class SagerNet : Application(),
         }
 
         if (isBgProcess) {
+            val currentPidDir = "pid-${android.os.Process.myPid()}"
             runOnDefaultDispatcher {
                 runCatching {
-                    java.io.File(cacheDir, "tmpcfg").listFiles()?.forEach { it.deleteRecursively() }
+                    java.io.File(cacheDir, "tmpcfg").listFiles()?.forEach { entry ->
+                        if (entry.name != currentPidDir) {
+                            entry.deleteRecursively()
+                        }
+                    }
                 }
             }
         }

@@ -29,6 +29,7 @@ type Client struct {
 	tlsConfig  tls.Config
 	quicConfig *quic.Config
 	connAccess sync.Mutex
+	closed     bool
 	conn       common.TypedValue[*clientConnection]
 	rawConn    net.Conn
 	closeIdle  atomic.Bool
@@ -93,33 +94,59 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 	}, nil
 }
 
-func (c *Client) offer() (*clientConnection, error) {
+func (c *Client) offer(ctx context.Context) (*clientConnection, error) {
+	c.connAccess.Lock()
+	if c.closed {
+		c.connAccess.Unlock()
+		return nil, net.ErrClosed
+	}
 	conn := c.conn.Load()
 	if conn != nil && conn.active() {
+		c.connAccess.Unlock()
 		return conn, nil
 	}
-	c.connAccess.Lock()
-	defer c.connAccess.Unlock()
-	conn = c.conn.Load()
-	if conn != nil && conn.active() {
-		return conn, nil
+	c.connAccess.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	conn, err := c.offerNew()
+	dialCtx, cancelDial := context.WithCancel(ctx)
+	stopParent := context.AfterFunc(c.ctx, cancelDial)
+	newConn, rawConn, err := c.offerNew(dialCtx)
+	stopParent()
+	cancelDial()
 	if err != nil {
 		return nil, err
 	}
-	return conn, nil
+
+	c.connAccess.Lock()
+	if c.closed {
+		c.connAccess.Unlock()
+		newConn.CloseWithError(0, "")
+		_ = rawConn.Close()
+		return nil, net.ErrClosed
+	}
+	if existing := c.conn.Load(); existing != nil && existing.active() {
+		c.connAccess.Unlock()
+		newConn.CloseWithError(0, "")
+		_ = rawConn.Close()
+		return existing, nil
+	}
+	c.conn.Store(newConn)
+	c.rawConn = rawConn
+	c.connAccess.Unlock()
+	return newConn, nil
 }
 
-func (c *Client) offerNew() (*clientConnection, error) {
-	udpConn, err := c.dialer.DialContext(c.ctx, "udp", c.serverAddr)
+func (c *Client) offerNew(ctx context.Context) (*clientConnection, net.Conn, error) {
+	udpConn, err := c.dialer.DialContext(ctx, "udp", c.serverAddr)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	quicConn, err := qtls.Dial(c.ctx, udpConn, c.tlsConfig, c.quicConfig)
+	quicConn, err := qtls.Dial(ctx, udpConn, c.tlsConfig, c.quicConfig)
 	if err != nil {
 		udpConn.Close()
-		return nil, err
+		return nil, nil, err
 	}
 	// quic-go does not take ownership of the conn passed to Dial:
 	// when the connection ends it only stops reading.
@@ -127,22 +154,19 @@ func (c *Client) offerNew() (*clientConnection, error) {
 		<-quicConn.Context().Done()
 		udpConn.Close()
 	}()
-	conn := &clientConnection{Conn: quicConn, closeIdle: &c.closeIdle}
-	c.conn.Store(conn)
-	c.rawConn = udpConn
-	return conn, nil
+	return &clientConnection{Conn: quicConn, closeIdle: &c.closeIdle}, udpConn, nil
 }
 
 func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 	for {
-		conn, err := c.offer()
+		conn, err := c.offer(ctx)
 		if err != nil {
 			return nil, err
 		}
 		if !conn.acquireStream() {
 			continue
 		}
-		stream, err := conn.OpenStream()
+		stream, err := conn.OpenStreamSync(ctx)
 		if err != nil {
 			conn.releaseStream(false)
 			return nil, err
@@ -178,14 +202,16 @@ func (c *Client) CloseIdleConnections() {
 
 func (c *Client) Close() error {
 	c.connAccess.Lock()
-	defer c.connAccess.Unlock()
+	c.closed = true
 	conn := c.conn.Swap(nil)
+	rawConn := c.rawConn
+	c.rawConn = nil
+	c.connAccess.Unlock()
 	if conn != nil {
 		conn.CloseWithError(0, "")
 	}
-	if c.rawConn != nil {
-		c.rawConn.Close()
+	if rawConn != nil {
+		rawConn.Close()
 	}
-	c.rawConn = nil
 	return nil
 }

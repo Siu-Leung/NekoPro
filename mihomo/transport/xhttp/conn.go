@@ -3,6 +3,7 @@ package xhttp
 import (
 	"errors"
 	"io"
+	"os"
 	"sync"
 	"time"
 
@@ -15,7 +16,8 @@ type Conn struct {
 	onClose func()
 	httputils.NetAddr
 
-	// deadlines
+	// deadlines (kept for structural compatibility; non-destructive deadline handling
+	// is delegated via NeedAdditionalReadDeadline).
 	deadlineMu sync.Mutex
 	deadline   *time.Timer
 	closed     bool
@@ -57,30 +59,10 @@ func (c *Conn) Close() error {
 	return c.closeErr
 }
 
-func (c *Conn) SetReadDeadline(t time.Time) error  { return c.SetDeadline(t) }
-func (c *Conn) SetWriteDeadline(t time.Time) error { return c.SetDeadline(t) }
+func (c *Conn) SetReadDeadline(t time.Time) error  { return os.ErrInvalid }
+func (c *Conn) SetWriteDeadline(t time.Time) error { return os.ErrInvalid }
+func (c *Conn) SetDeadline(t time.Time) error      { return os.ErrInvalid }
 
-func (c *Conn) SetDeadline(t time.Time) error {
-	c.deadlineMu.Lock()
-	defer c.deadlineMu.Unlock()
-
-	if c.closed {
-		return nil
-	}
-	if t.IsZero() {
-		if c.deadline != nil {
-			c.deadline.Stop()
-			c.deadline = nil
-		}
-		return nil
-	}
-	d := time.Until(t)
-	if c.deadline != nil {
-		c.deadline.Reset(d)
-		return nil
-	}
-	c.deadline = time.AfterFunc(d, func() {
-		_ = c.Close()
-	})
-	return nil
+func (c *Conn) NeedAdditionalReadDeadline() bool {
+	return true
 }

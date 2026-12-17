@@ -54,13 +54,18 @@ object GroupManager {
     }
 
     suspend fun clearGroup(groupId: Long) {
+        val preDeleteDeps = ProfileManager.collectActiveServiceGraphDependencies()
         val existingIds = SagerDatabase.proxyDao.getByGroup(groupId).map { it.id }.toSet()
         val selected = DataStore.selectedProxy
         if (selected != 0L && selected in existingIds) {
             DataStore.selectedProxy = 0L
         }
         SagerDatabase.proxyDao.deleteAll(groupId)
-        ProfileManager.cleanupDanglingProfileReferences(existingIds, affectedGroupIds = setOf(groupId))
+        ProfileManager.cleanupDanglingProfileReferences(
+            deletedIds = existingIds,
+            affectedGroupIds = setOf(groupId),
+            preDeleteDeps = preDeleteDeps,
+        )
         iterator { groupUpdated(groupId) }
     }
 
@@ -130,6 +135,7 @@ object GroupManager {
     }
 
     suspend fun deleteGroup(groupId: Long) {
+        val preDeleteDeps = ProfileManager.collectActiveServiceGraphDependencies()
         val deletedProxyIds = SagerDatabase.proxyDao.getByGroup(groupId).map { it.id }.toSet()
         val selected = DataStore.selectedProxy
         if (selected != 0L && selected in deletedProxyIds) {
@@ -139,13 +145,18 @@ object GroupManager {
             SagerDatabase.groupDao.deleteById(groupId)
             SagerDatabase.proxyDao.deleteByGroup(groupId)
         }
-        ProfileManager.cleanupDanglingProfileReferences(deletedProxyIds, affectedGroupIds = setOf(groupId))
+        ProfileManager.cleanupDanglingProfileReferences(
+            deletedIds = deletedProxyIds,
+            affectedGroupIds = setOf(groupId),
+            preDeleteDeps = preDeleteDeps,
+        )
         io.nekohasekai.sagernet.group.SubscriptionConfigStore.delete(groupId)
         iterator { groupRemoved(groupId) }
         SubscriptionUpdater.reconfigureUpdater()
     }
 
     suspend fun deleteGroup(group: List<ProxyGroup>) {
+        val preDeleteDeps = ProfileManager.collectActiveServiceGraphDependencies()
         val deletedGroupIds = group.map { it.id }.toHashSet()
         val deletedProxyIds = deletedGroupIds.flatMap { gid ->
             SagerDatabase.proxyDao.getByGroup(gid).map { it.id }
@@ -158,7 +169,11 @@ object GroupManager {
             SagerDatabase.groupDao.deleteGroup(group)
             SagerDatabase.proxyDao.deleteByGroup(group.map { it.id }.toLongArray())
         }
-        ProfileManager.cleanupDanglingProfileReferences(deletedProxyIds, affectedGroupIds = deletedGroupIds)
+        ProfileManager.cleanupDanglingProfileReferences(
+            deletedIds = deletedProxyIds,
+            affectedGroupIds = deletedGroupIds,
+            preDeleteDeps = preDeleteDeps,
+        )
         for (proxyGroup in group) {
             io.nekohasekai.sagernet.group.SubscriptionConfigStore.delete(proxyGroup.id)
             iterator { groupRemoved(proxyGroup.id) }

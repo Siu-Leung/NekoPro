@@ -30,6 +30,17 @@ class EditConfigPreference : Preference {
 
     var configKey = Key.SERVER_CONFIG
     var useConfigStore = false
+    var onLaunchEditor: ((Intent) -> Unit)? = null
+
+    override fun onClick() {
+        val launcher = onLaunchEditor
+        val targetIntent = intent
+        if (launcher != null && targetIntent != null) {
+            launcher(targetIntent)
+            return
+        }
+        super.onClick()
+    }
 
     fun useConfigStore(key: String) {
         try {

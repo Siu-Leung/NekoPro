@@ -21,11 +21,10 @@ import (
 
 func (s *Server) setupMetaAPI(r chi.Router) {
 	if s.logDebug {
-		r := chi.NewRouter()
 		r.Put("/gc", func(w http.ResponseWriter, r *http.Request) {
 			debug.FreeOSMemory()
 		})
-		r.Mount("/", middleware.Profiler())
+		r.Mount("/debug", middleware.Profiler())
 	}
 	r.Get("/memory", memory(s.ctx))
 	r.Mount("/group", groupRouter(s))

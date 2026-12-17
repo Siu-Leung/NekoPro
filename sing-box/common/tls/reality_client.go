@@ -211,19 +211,31 @@ func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn
 	}
 
 	if !verifier.verified {
-		go realityClientFallback(e.ctx, e.HandshakeTimeout(), uConn, e.uClient.ServerName(), e.uClient.id)
+		select {
+		case singRealityFallbackSem <- struct{}{}:
+			go func() {
+				defer func() { <-singRealityFallbackSem }()
+				realityClientFallback(e.ctx, e.HandshakeTimeout(), uConn, e.uClient.ServerName(), e.uClient.id)
+			}()
+		default:
+			_ = uConn.Close()
+		}
 		return nil, errRealityVerificationFailed
 	}
 
 	return &realityClientConnWrapper{uConn}, nil
 }
 
+const maxRealityFallbackBodyBytes = 1 << 20
+
+var singRealityFallbackSem = make(chan struct{}, 8)
+
 func realityClientFallback(ctx context.Context, timeout time.Duration, uConn net.Conn, serverName string, fingerprint utls.ClientHelloID) {
-	if timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
+	if timeout <= 0 {
+		timeout = 10 * time.Second
 	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	defer uConn.Close()
 	stop := context.AfterFunc(ctx, func() {
 		uConn.Close()
@@ -234,6 +246,7 @@ func realityClientFallback(ctx context.Context, timeout time.Duration, uConn net
 			return uConn, nil
 		},
 	}
+	defer transport.CloseIdleConnections()
 	serverAddress := M.ParseSocksaddrHostPort(serverName, 0)
 	host := serverAddress.AddrString()
 	if serverAddress.IsIPv6() {
@@ -249,7 +262,7 @@ func realityClientFallback(ctx context.Context, timeout time.Duration, uConn net
 	if err != nil {
 		return
 	}
-	_, _ = io.Copy(io.Discard, response.Body)
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxRealityFallbackBodyBytes))
 	response.Body.Close()
 }
 

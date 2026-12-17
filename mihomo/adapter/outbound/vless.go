@@ -284,7 +284,7 @@ func (v *Vless) streamConnContext(ctx context.Context, c net.Conn, metadata *C.M
 		defer done(&err)
 	}
 	if v.encryption != nil {
-		c, err = v.encryption.Handshake(c)
+		c, err = v.encryption.HandshakeContext(ctx, c)
 		if err != nil {
 			return
 		}

@@ -491,4 +491,8 @@
 <string name="ws_path">Путь к WebSocket</string>
 <string name="xtls_flow">Flow (подпротокол VLESS)</string>
 <string name="yes">Да</string>
+<string name="direct_dns_system_fallback">Резервный системный DNS для прямого DNS</string>
+<string name="direct_dns_system_fallback_sum">Разрешить откат зашифрованного прямого DNS на локальный DNS оператора при недоступности (повышает стабильность в мобильной сети, но использует открытый DNS при откате).</string>
+<string name="group_missing_chain_proxy">⚠ Отсутствует входной/выходной прокси — перенастройте группу</string>
+<string name="dangling_chain_proxy_warning">Внимание: удалённый профиль всё ещё используется как входной/выходной прокси в группах: %1$s</string>
 </resources>

@@ -118,11 +118,41 @@ func (s *Store) Start() error {
 		storage = NewMemoryStorage()
 	}
 	metadata := storage.FakeIPMetadata()
-	if metadata != nil && metadata.Inet4Range == s.inet4.addressRange && metadata.Inet6Range == s.inet6.addressRange {
-		s.inet4.current = metadata.Inet4Current
-		s.inet6.current = metadata.Inet6Current
-		s.inet4.reservedEnd = s.inet4.current
-		s.inet6.reservedEnd = s.inet6.current
+	if metadata != nil {
+		v4Match := metadata.Inet4Range == s.inet4.addressRange
+		v6Match := metadata.Inet6Range == s.inet6.addressRange
+		v4RangeChanged := metadata.Inet4Range.IsValid() && s.inet4.addressRange.IsValid() && !v4Match
+		v6RangeChanged := metadata.Inet6Range.IsValid() && s.inet6.addressRange.IsValid() && !v6Match
+		switch {
+		case v4Match && v6Match:
+			s.inet4.current = metadata.Inet4Current
+			s.inet6.current = metadata.Inet6Current
+			s.inet4.reservedEnd = s.inet4.current
+			s.inet6.reservedEnd = s.inet6.current
+		case v4RangeChanged || v6RangeChanged || (!v4Match && !v6Match):
+			s.inet4.resetCurrent()
+			s.inet6.resetCurrent()
+			_ = storage.FakeIPReset()
+		default:
+			if v4Match {
+				s.inet4.current = metadata.Inet4Current
+				s.inet4.reservedEnd = s.inet4.current
+			} else {
+				s.inet4.resetCurrent()
+			}
+			if v6Match {
+				s.inet6.current = metadata.Inet6Current
+				s.inet6.reservedEnd = s.inet6.current
+			} else {
+				s.inet6.resetCurrent()
+			}
+			_ = storage.FakeIPSaveMetadata(&adapter.FakeIPMetadata{
+				Inet4Range:   s.inet4.addressRange,
+				Inet6Range:   s.inet6.addressRange,
+				Inet4Current: s.inet4.current,
+				Inet6Current: s.inet6.current,
+			})
+		}
 	} else {
 		s.inet4.resetCurrent()
 		s.inet6.resetCurrent()

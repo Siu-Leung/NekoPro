@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/sagernet/sing-box/common/tls"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -14,6 +15,12 @@ import (
 	N "github.com/sagernet/sing/common/network"
 
 	"golang.org/x/net/http2"
+)
+
+const (
+	dohHTTP2ReadIdleTimeout = 15 * time.Second
+	dohHTTP2PingTimeout     = 5 * time.Second
+	dohHTTPIdleConnTimeout  = 45 * time.Second
 )
 
 var errFallback = E.New("fallback to HTTP/1.1")
@@ -33,6 +40,8 @@ func NewHTTPSTransportWrapper(dialer N.Dialer, serverAddr M.Socksaddr, fallback 
 		connections: make(map[*httpsTrackedConn]struct{}),
 	}
 	wrapper.http2Transport = &http2.Transport{
+		ReadIdleTimeout: dohHTTP2ReadIdleTimeout,
+		PingTimeout:     dohHTTP2PingTimeout,
 		DialTLSContext: func(ctx context.Context, _, _ string, _ *tls.STDConfig) (net.Conn, error) {
 			resultConn, err := dialer.DialContext(ctx, N.NetworkTCP, serverAddr)
 			if err != nil {
@@ -50,6 +59,7 @@ func NewHTTPSTransportWrapper(dialer N.Dialer, serverAddr M.Socksaddr, fallback 
 		},
 	}
 	wrapper.httpTransport = &http.Transport{
+		IdleConnTimeout: dohHTTPIdleConnTimeout,
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
 			resultConn, err := dialer.DialContext(ctx, N.NetworkTCP, serverAddr)
 			if err != nil {

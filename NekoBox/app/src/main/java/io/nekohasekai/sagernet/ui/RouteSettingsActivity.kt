@@ -120,6 +120,24 @@ class RouteSettingsActivity(
         return DataStore.dirty || (DataStore.editingId == 0L && hasRuleContent())
     }
 
+    val editConfigLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { (resultCode, data) ->
+        if (resultCode != Activity.RESULT_OK) return@registerForActivityResult
+        val parsed = io.nekohasekai.sagernet.ui.profile.ConfigEditActivity.readResultConfig(data)
+            ?: return@registerForActivityResult
+        runOnDefaultDispatcher {
+            initDone.await()
+            DataStore.profileCacheStore.putString(parsed.first, parsed.second)
+            DataStore.dirty = true
+            onMainDispatcher {
+                if (!isFinishing && !isDestroyed && ::editConfigPreference.isInitialized) {
+                    editConfigPreference.notifyChanged()
+                }
+            }
+        }
+    }
+
     fun PreferenceFragmentCompat.createPreferences(
         savedInstanceState: Bundle?,
         rootKey: String?,
@@ -127,6 +145,7 @@ class RouteSettingsActivity(
         addPreferencesFromResource(R.xml.route_preferences)
 
         editConfigPreference = findPreference(Key.SERVER_CONFIG)!!
+        editConfigPreference.onLaunchEditor = { editConfigLauncher.launch(it) }
     }
 
     override fun onResume() {

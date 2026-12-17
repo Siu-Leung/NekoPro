@@ -63,6 +63,9 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
 		}
 
 		hello := uConn.HandshakeState.Hello
+		if len(hello.SessionId) < 32 || len(hello.Raw) < 39+32 || len(hello.Random) < 32 {
+			return nil, errors.New("REALITY: invalid ClientHello layout")
+		}
 		rawSessionID := hello.Raw[39 : 39+32] // the location of session ID
 		for i := range rawSessionID {         // https://github.com/golang/go/issues/5373
 			rawSessionID[i] = 0
@@ -123,7 +126,15 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
 		log.Debugln("REALITY Authentication: %v, AEAD: %T", verifier.verified, aeadCipher)
 
 		if !verifier.verified {
-			go realityClientFallback(uConn, uConfig.ServerName, fingerprint)
+			select {
+			case realityFallbackSem <- struct{}{}:
+				go func() {
+					defer func() { <-realityFallbackSem }()
+					realityClientFallback(uConn, uConfig.ServerName, fingerprint)
+				}()
+			default:
+				_ = uConn.Close()
+			}
 			return nil, errors.New("REALITY authentication failed")
 		}
 
@@ -132,6 +143,8 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
 }
 
 const realityFallbackTimeout = 10 * time.Second
+
+var realityFallbackSem = make(chan struct{}, 8)
 
 func realityClientFallback(uConn net.Conn, serverName string, fingerprint utls.ClientHelloID) {
 	realityClientFallbackWithTimeout(uConn, serverName, fingerprint, realityFallbackTimeout)
@@ -181,9 +194,13 @@ func realityClientFallbackWithTimeout(uConn net.Conn, serverName string, fingerp
 	if err != nil {
 		return
 	}
-	//_, _ = io.Copy(io.Discard, response.Body)
-	time.Sleep(time.Duration(5+randv2.IntN(10)) * time.Second)
-	response.Body.Close()
+	defer response.Body.Close()
+	timer := time.NewTimer(time.Duration(5+randv2.IntN(10)) * time.Second)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+	}
 }
 
 type realityVerifier struct {

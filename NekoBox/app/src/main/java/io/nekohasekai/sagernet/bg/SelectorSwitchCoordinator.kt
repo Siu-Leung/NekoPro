@@ -52,8 +52,8 @@ internal class SelectorSwitchCoordinator(
         readSnapshot: () -> SelectorRuntimeSnapshot?,
         loadTargetAndGroup: suspend (profileId: Long, groupId: Long) -> Pair<ProxyEntity?, ProxyGroup?>,
         loadProfile: suspend (profileId: Long) -> ProxyEntity?,
-        selectCoreOutbound: (tag: String) -> Boolean,
-        querySelectedCoreTag: () -> String,
+        selectCoreOutbound: suspend (tag: String) -> Boolean,
+        querySelectedCoreTag: suspend () -> String,
         generateTitle: suspend (ProxyEntity) -> String,
         commitSelection: suspend (liveProfileId: Long, title: String) -> Unit,
         computeTargetDigest: suspend (ProxyEntity, ProxyGroup?) -> String? = { entity, _ ->
@@ -125,7 +125,7 @@ internal class SelectorSwitchCoordinator(
     suspend fun reconcileCoreCallback(
         callbackTag: String,
         readSnapshot: () -> SelectorRuntimeSnapshot?,
-        querySelectedCoreTag: () -> String,
+        querySelectedCoreTag: suspend () -> String,
         loadProfile: suspend (profileId: Long) -> ProxyEntity?,
         loadGroup: suspend (groupId: Long) -> ProxyGroup?,
         computeTargetDigest: suspend (ProxyEntity, ProxyGroup?) -> String? = { entity, _ ->

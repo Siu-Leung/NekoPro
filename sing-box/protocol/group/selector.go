@@ -170,6 +170,7 @@ func (s *Selector) SelectOutbound(tag string) bool {
 	s.interruptGroup = interrupt.NewGroup()
 	s.selectionMu.Unlock()
 	old.Interrupt(s.interruptExternalConnections)
+	resetDetourDNSTransports(s.ctx, s.outbound, s.Tag())
 	if s.Tag() != "" {
 		cacheFile := service.FromContext[adapter.CacheFile](s.ctx)
 		if cacheFile != nil {
@@ -186,6 +187,71 @@ func (s *Selector) SelectOutbound(tag string) bool {
 		onSelected(s.Tag(), tag)
 	}
 	return true
+}
+
+func dnsTransportUsesOutbound(tr adapter.DNSTransport, targetTag string, outboundManager adapter.OutboundManager) bool {
+	if targetTag == "" {
+		return false
+	}
+	referrer, ok := tr.(adapter.Referrer)
+	if !ok {
+		return false
+	}
+	outboundTags, _ := referrer.References()
+	if len(outboundTags) == 0 {
+		return false
+	}
+	visited := make(map[string]struct{}, len(outboundTags))
+	queue := append([]string(nil), outboundTags...)
+	for len(queue) > 0 {
+		tag := queue[0]
+		queue = queue[1:]
+		if tag == "" {
+			continue
+		}
+		if tag == targetTag {
+			return true
+		}
+		if _, seen := visited[tag]; seen {
+			continue
+		}
+		visited[tag] = struct{}{}
+		if outboundManager == nil {
+			continue
+		}
+		ob, loaded := outboundManager.Outbound(tag)
+		if !loaded {
+			continue
+		}
+		if group, isGroup := ob.(adapter.OutboundGroup); isGroup {
+			queue = append(queue, group.All()...)
+		} else {
+			queue = append(queue, ob.Dependencies()...)
+		}
+	}
+	return false
+}
+
+func resetDetourDNSTransports(ctx context.Context, outboundManager adapter.OutboundManager, groupTag string) {
+	if ctx == nil || groupTag == "" {
+		return
+	}
+	transportManager := service.FromContext[adapter.DNSTransportManager](ctx)
+	if transportManager == nil {
+		return
+	}
+	var resetAny bool
+	for _, tr := range transportManager.Transports() {
+		if dnsTransportUsesOutbound(tr, groupTag, outboundManager) {
+			tr.Reset()
+			resetAny = true
+		}
+	}
+	if resetAny {
+		if dnsRouter := service.FromContext[adapter.DNSRouter](ctx); dnsRouter != nil {
+			dnsRouter.ClearCache()
+		}
+	}
 }
 
 type cancelDial func()

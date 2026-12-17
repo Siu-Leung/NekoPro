@@ -250,6 +250,7 @@ class SettingsPreferenceFragment : PreferenceFragmentCompat() {
         enableFakeDns.onPreferenceChangeListener = reloadListener
         remoteDns.onPreferenceChangeListener = reloadListener
         directDns.onPreferenceChangeListener = reloadListener
+        findPreference<Preference>("directDnsSystemFallback")?.onPreferenceChangeListener = reloadListener
         enableDnsRouting.onPreferenceChangeListener = reloadListener
         findPreference<Preference>("domain_strategy_for_remote")?.onPreferenceChangeListener = reloadListener
         findPreference<Preference>("domain_strategy_for_direct")?.onPreferenceChangeListener = reloadListener

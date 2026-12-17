@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -30,24 +31,26 @@ func RegisterOutbound(registry *outbound.Registry) {
 var (
 	_ adapter.OutboundWithMultiplex   = (*Outbound)(nil)
 	_ adapter.InterfaceUpdateListener = (*Outbound)(nil)
+	_ adapter.IdleConnectionKeeper    = (*Outbound)(nil)
 )
 
 type Outbound struct {
 	outbound.Adapter
-	ctx            context.Context
-	dialer         tls.Dialer
-	server         M.Socksaddr
-	tlsConfig      tls.Config
-	clientOptions  anytls.ClientConfig
-	clientAccess   sync.RWMutex
-	client         *anytls.Client
-	clientMetadata string
-	sessionClient  *session.Client
-	closed         bool
-	closeState     *outboundCloseState
-	closeClient    func(*anytls.Client) error
-	uotClient      *uot.Client
-	logger         log.ContextLogger
+	ctx             context.Context
+	dialer          tls.Dialer
+	server          M.Socksaddr
+	tlsConfig       tls.Config
+	clientOptions   anytls.ClientConfig
+	clientAccess    sync.RWMutex
+	client          *anytls.Client
+	clientMetadata  string
+	sessionClient   *session.Client
+	closed          bool
+	disableKeepIdle atomic.Bool
+	closeState      *outboundCloseState
+	closeClient     func(*anytls.Client) error
+	uotClient       *uot.Client
+	logger          log.ContextLogger
 }
 
 type outboundCloseState struct {
@@ -165,6 +168,31 @@ func (h *Outbound) Close() error {
 	return state.err
 }
 
+func (h *Outbound) SetKeepIdleConnections(keep bool) {
+	h.disableKeepIdle.Store(!keep)
+	if !keep {
+		h.CloseIdleConnections()
+	}
+}
+
+func (h *Outbound) CloseIdleConnections() {
+	h.clientAccess.Lock()
+	if h.closed || h.client == nil {
+		h.clientAccess.Unlock()
+		return
+	}
+	oldClient := h.client
+	h.client = nil
+	h.sessionClient = nil
+	closeClient := h.closeClient
+	h.clientAccess.Unlock()
+	if closeClient != nil {
+		_ = closeClient(oldClient)
+	} else {
+		_ = oldClient.Close()
+	}
+}
+
 func (h *Outbound) InterfaceUpdated(ctx context.Context) {
 	h.clientAccess.Lock()
 	if h.closed || h.client == nil {
@@ -191,14 +219,43 @@ func (h *Outbound) InterfaceUpdated(ctx context.Context) {
 	_ = oldClient.Close()
 }
 
-func (h *Outbound) createProxy(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
+func (h *Outbound) ensureClient() (*anytls.Client, *session.Client, error) {
 	h.clientAccess.RLock()
 	client := h.client
 	sessionClient := h.sessionClient
 	closed := h.closed
 	h.clientAccess.RUnlock()
-	if closed || client == nil {
-		return nil, net.ErrClosed
+	if closed {
+		return nil, nil, net.ErrClosed
+	}
+	if client != nil {
+		return client, sessionClient, nil
+	}
+	h.clientAccess.Lock()
+	defer h.clientAccess.Unlock()
+	if h.closed {
+		return nil, nil, net.ErrClosed
+	}
+	if h.client != nil {
+		return h.client, h.sessionClient, nil
+	}
+	newClient, err := anytls.NewClient(h.ctx, h.clientOptions)
+	if err != nil {
+		return nil, nil, err
+	}
+	h.client = newClient
+	if h.clientMetadata != "" {
+		h.sessionClient = sessionClientOf(newClient)
+	} else {
+		h.sessionClient = nil
+	}
+	return h.client, h.sessionClient, nil
+}
+
+func (h *Outbound) createProxy(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
+	client, sessionClient, err := h.ensureClient()
+	if err != nil {
+		return nil, err
 	}
 	if sessionClient == nil {
 		return client.CreateProxy(ctx, destination)

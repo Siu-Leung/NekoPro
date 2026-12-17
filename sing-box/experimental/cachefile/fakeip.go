@@ -172,10 +172,17 @@ func (c *CacheFile) FakeIPStoreAsync(address netip.Addr, domain string, logger l
 	}
 	c.saveFakeIPAccess.Unlock()
 	go func() {
-		err := c.fakeIPStoreWithGeneration(address, domain, &gen)
-		if err != nil {
-			logger.Warn("save FakeIP cache: ", err)
+		c.saveFakeIPWriteMu.Lock()
+		c.saveFakeIPAccess.RLock()
+		stillCurrent := c.fakeIPGen.Load() == gen && c.saveDomain[address] == domain
+		c.saveFakeIPAccess.RUnlock()
+		if stillCurrent {
+			err := c.fakeIPStoreWithGeneration(address, domain, &gen)
+			if err != nil {
+				logger.Warn("save FakeIP cache: ", err)
+			}
 		}
+		c.saveFakeIPWriteMu.Unlock()
 		c.saveFakeIPAccess.Lock()
 		if c.fakeIPGen.Load() == gen {
 			if currentDomain, ok := c.saveDomain[address]; ok && currentDomain == domain {

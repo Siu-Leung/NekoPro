@@ -314,6 +314,9 @@ fun HysteriaBean.buildHysteria1Config(port: Int, cacheFile: (() -> File)?): Stri
     if (protocolVersion != 1) {
         throw Exception("error version: $protocolVersion")
     }
+    if (!pinnedPeerCertificateSha256.isNullOrBlank()) {
+        error("TLS SHA-256 certificate pinning is not supported by the external Hysteria 1 plugin (faketcp/wechat-video)")
+    }
     return JSONObject().apply {
         put("server", resolveHysteria1ServerEndpoint())
         when (protocol) {
@@ -435,6 +438,9 @@ fun buildSingBoxOutboundHysteriaBean(
                     alpn = bean.alpn!!.listByLineOrComma()
                 }
                 if (bean.caText!!.isNotBlank()) {
+                    if (pins.isNotEmpty()) {
+                        error("Custom CA certificate and TLS SHA-256 certificate pinning cannot both be configured")
+                    }
                     certificate = bean.caText
                 } else if (pins.isNotEmpty()) {
                     certificate_sha256 = pins
@@ -468,6 +474,9 @@ fun buildSingBoxOutboundHysteriaBean(
                 }
                 alpn = listOf("h3")
                 if (bean.caText!!.isNotBlank()) {
+                    if (pins.isNotEmpty()) {
+                        error("Custom CA certificate and TLS SHA-256 certificate pinning cannot both be configured")
+                    }
                     certificate = bean.caText
                 } else if (pins.isNotEmpty()) {
                     certificate_sha256 = pins

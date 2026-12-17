@@ -943,6 +943,9 @@ fun buildSingBoxOutboundTLS(
         if (effectiveSni.isNotEmpty()) server_name = effectiveSni
         alpn = resolveSingBoxAlpn(bean)
         if (bean.certificates!!.isNotBlank()) {
+            if (certPins.isNotEmpty() && bean.realityPubKey.isNullOrBlank()) {
+                error("Custom CA certificate and TLS SHA-256 certificate pinning cannot both be configured")
+            }
             certificate = bean.certificates!!
         } else if (certPins.isNotEmpty() && bean.realityPubKey.isNullOrBlank()) {
             certificate_sha256 = certPins

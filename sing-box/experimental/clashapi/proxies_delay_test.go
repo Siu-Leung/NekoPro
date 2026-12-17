@@ -76,19 +76,18 @@ func (m *fakeDelayOutboundManager) Default() adapter.Outbound {
 }
 
 func TestGetProxyDelayImmutableLeafAttributionAcrossSelectorSwitch(t *testing.T) {
-	directDial := func(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-		var d net.Dialer
-		return d.DialContext(ctx, network, destination.String())
-	}
-
-	setupEnv := func(t *testing.T) (*Server, http.Handler, *group.Selector, *testDialerOutbound, *testDialerOutbound, *urltest.HistoryStorage) {
+	setupEnv := func(t *testing.T, targetAddr string) (*Server, http.Handler, *group.Selector, *testDialerOutbound, *testDialerOutbound, *urltest.HistoryStorage) {
 		t.Helper()
+		targetDial := func(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, targetAddr)
+		}
 		ctx := service.ContextWithDefaultRegistry(context.Background())
 		history := urltest.NewHistoryStorage()
 		service.MustRegisterPtr(ctx, history)
 
-		nodeA := newTestDialerOutbound("node-a", directDial)
-		nodeB := newTestDialerOutbound("node-b", directDial)
+		nodeA := newTestDialerOutbound("node-a", targetDial)
+		nodeB := newTestDialerOutbound("node-b", targetDial)
 
 		mgr := newFakeDelayOutboundManager(nodeA, nodeA, nodeB)
 		service.MustRegister[adapter.OutboundManager](ctx, mgr)
@@ -118,11 +117,6 @@ func TestGetProxyDelayImmutableLeafAttributionAcrossSelectorSwitch(t *testing.T)
 	}
 
 	t.Run("success attributes delay to pinned leaf A when selector switches A to B mid-flight", func(t *testing.T) {
-		_, router, selector, nodeA, nodeB, history := setupEnv(t)
-
-		existingB := &adapter.URLTestHistory{Time: time.Unix(1700000000, 0), Delay: 777}
-		history.StoreURLTestHistory("node-b", existingB)
-
 		inFlight := make(chan struct{})
 		proceed := make(chan struct{})
 		targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -132,8 +126,13 @@ func TestGetProxyDelayImmutableLeafAttributionAcrossSelectorSwitch(t *testing.T)
 		}))
 		defer targetSrv.Close()
 
+		_, router, selector, nodeA, nodeB, history := setupEnv(t, targetSrv.Listener.Addr().String())
+
+		existingB := &adapter.URLTestHistory{Time: time.Unix(1700000000, 0), Delay: 777}
+		history.StoreURLTestHistory("node-b", existingB)
+
 		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodGet, "/Proxy/delay?url="+targetSrv.URL+"&timeout=5000", nil)
+		req := httptest.NewRequest(http.MethodGet, "/Proxy/delay?url=http://cp.cloudflare.com/generate_204&timeout=5000", nil)
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
@@ -167,11 +166,6 @@ func TestGetProxyDelayImmutableLeafAttributionAcrossSelectorSwitch(t *testing.T)
 	})
 
 	t.Run("failure deletes history on pinned leaf A and leaves leaf B untouched when selector switches A to B mid-flight", func(t *testing.T) {
-		_, router, selector, nodeA, nodeB, history := setupEnv(t)
-
-		history.StoreURLTestHistory("node-a", &adapter.URLTestHistory{Time: time.Unix(1700000000, 0), Delay: 111})
-		history.StoreURLTestHistory("node-b", &adapter.URLTestHistory{Time: time.Unix(1700000000, 0), Delay: 888})
-
 		inFlight := make(chan struct{})
 		proceed := make(chan struct{})
 		targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -189,8 +183,13 @@ func TestGetProxyDelayImmutableLeafAttributionAcrossSelectorSwitch(t *testing.T)
 		}))
 		defer targetSrv.Close()
 
+		_, router, selector, nodeA, nodeB, history := setupEnv(t, targetSrv.Listener.Addr().String())
+
+		history.StoreURLTestHistory("node-a", &adapter.URLTestHistory{Time: time.Unix(1700000000, 0), Delay: 111})
+		history.StoreURLTestHistory("node-b", &adapter.URLTestHistory{Time: time.Unix(1700000000, 0), Delay: 888})
+
 		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodGet, "/Proxy/delay?url="+targetSrv.URL+"&timeout=5000", nil)
+		req := httptest.NewRequest(http.MethodGet, "/Proxy/delay?url=http://cp.cloudflare.com/generate_204&timeout=5000", nil)
 		done := make(chan struct{})
 		go func() {
 			defer close(done)

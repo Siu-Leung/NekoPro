@@ -61,6 +61,7 @@ type CacheFile struct {
 	closeDB            func(*bbolt.DB) error
 	cleanupCancel      context.CancelFunc
 	saveFakeIPAccess   sync.RWMutex
+	saveFakeIPWriteMu  sync.Mutex
 	fakeIPGen          atomic.Uint64
 	saveDomain         map[netip.Addr]string
 	saveAddress4       map[string]netip.Addr

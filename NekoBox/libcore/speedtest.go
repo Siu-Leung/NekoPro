@@ -341,29 +341,36 @@ func (s *SpeedTestSession) run() {
 	s.finish(outcome, err)
 }
 
+func isSpeedTestRemoteDNSTransport(tr adapter.DNSTransport) bool {
+	if tr == nil {
+		return false
+	}
+	if tr.Type() == C.DNSTypeFakeIP || tr.Type() == C.DNSTypeLocal {
+		return false
+	}
+	switch tr.Tag() {
+	case "dns-local", "dns-direct":
+		return false
+	}
+	return true
+}
+
 func selectSpeedTestRemoteTransport(mgr adapter.DNSTransportManager) adapter.DNSTransport {
 	if mgr == nil {
 		return nil
 	}
-	if tr, ok := mgr.Transport("dns-remote"); ok && tr != nil && tr.Type() != C.DNSTypeFakeIP {
+	if tr, ok := mgr.Transport("dns-remote"); ok && isSpeedTestRemoteDNSTransport(tr) {
 		return tr
 	}
-	if def := mgr.Default(); def != nil && def.Type() != C.DNSTypeFakeIP {
+	if def := mgr.Default(); isSpeedTestRemoteDNSTransport(def) {
 		return def
 	}
-	var localFallback adapter.DNSTransport
 	for _, tr := range mgr.Transports() {
-		if tr == nil || tr.Type() == C.DNSTypeFakeIP {
-			continue
-		}
-		if tr.Type() != C.DNSTypeLocal {
+		if isSpeedTestRemoteDNSTransport(tr) {
 			return tr
 		}
-		if localFallback == nil {
-			localFallback = tr
-		}
 	}
-	return localFallback
+	return nil
 }
 
 func (s *SpeedTestSession) updateProgress(progress speedTestProgress) {

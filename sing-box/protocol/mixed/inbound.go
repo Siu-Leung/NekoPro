@@ -131,12 +131,7 @@ func (h *Inbound) newConnection(ctx context.Context, conn net.Conn, metadata ada
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 	default:
 		err = http.HandleConnectionEx(ctx, conn, reader, h.authenticator, adapter.NewUpstreamHandler(metadata, h.newUserConnection, h.streamUserPacketConnection), metadata.Source, onClose)
-		if err != nil {
-			conn.Close()
-		}
-		if onClose != nil {
-			onClose(err)
-		}
+		N.CloseOnHandshakeFailure(conn, onClose, err)
 	}
 	return err
 }

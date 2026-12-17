@@ -683,20 +683,23 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
             val boundGroupId = group.id
             runOnDefaultDispatcher {
                 val size = SagerDatabase.proxyDao.countByGroup(boundGroupId)
+                val hasMissingChainProxy =
+                    (group.frontProxy > 0L && SagerDatabase.proxyDao.getById(group.frontProxy) == null) ||
+                        (group.landingProxy > 0L && SagerDatabase.proxyDao.getById(group.landingProxy) == null)
                 onMainDispatcher {
                     if (!isAdded || proxyGroup.id != boundGroupId) return@onMainDispatcher
-                    @Suppress("DEPRECATION") when (group.type) {
+                    @Suppress("DEPRECATION") val baseStatus = when (group.type) {
                         GroupType.BASIC -> {
                             if (size == 0L) {
-                                groupStatus.setText(R.string.group_status_empty)
+                                app.getString(R.string.group_status_empty)
                             } else {
-                                groupStatus.text = app.getString(R.string.group_status_proxies, size)
+                                app.getString(R.string.group_status_proxies, size)
                             }
                         }
 
                         GroupType.SUBSCRIPTION -> {
                             val lastUpdatedSec = group.subscription?.lastUpdated ?: 0
-                            groupStatus.text = if (size == 0L) {
+                            if (size == 0L) {
                                 app.getString(R.string.group_status_empty_subscription)
                             } else if (lastUpdatedSec > 0) {
                                 val date = Date(lastUpdatedSec * 1000L)
@@ -708,8 +711,14 @@ class GroupFragment : ToolbarFragment(R.layout.layout_group),
                             } else {
                                 app.getString(R.string.group_status_proxies, size)
                             }
-
                         }
+                        else -> ""
+                    }
+                    groupStatus.text = if (hasMissingChainProxy) {
+                        val warn = app.getString(R.string.group_missing_chain_proxy)
+                        if (baseStatus.isNotEmpty()) "$baseStatus\n$warn" else warn
+                    } else {
+                        baseStatus
                     }
                 }
 

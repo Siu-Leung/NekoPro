@@ -162,17 +162,32 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 		conn = tracker.RoutedConnection(ctx, conn, metadata, selectedRule, selectedOutbound)
 	}
 	ctx = interrupt.ContextWithIsExternalConnection(ctx, true)
-	onClose, err = registerInterrupt(chain, conn, onClose)
+	dialCtx, cancelDial := context.WithCancel(ctx)
+	onClose = N.AppendClose(onClose, func(error) {
+		cancelDial()
+	})
+	onClose, err = registerInterrupt(chain, interruptCloser{closer: conn, cancel: cancelDial}, onClose)
 	if err != nil {
+		cancelDial()
 		return err
 	}
 	outbound := chain[len(chain)-1]
 	if outboundHandler, isHandler := outbound.(adapter.ConnectionHandler); isHandler {
-		outboundHandler.NewConnection(ctx, conn, metadata, onClose)
+		outboundHandler.NewConnection(dialCtx, conn, metadata, onClose)
 	} else {
-		r.connection.NewConnection(ctx, outbound, conn, metadata, onClose)
+		r.connection.NewConnection(dialCtx, outbound, conn, metadata, onClose)
 	}
 	return nil
+}
+
+type interruptCloser struct {
+	closer io.Closer
+	cancel context.CancelFunc
+}
+
+func (c interruptCloser) Close() error {
+	c.cancel()
+	return c.closer.Close()
 }
 
 func resolveOutbound(outbound adapter.Outbound, network string) ([]adapter.Outbound, error) {
@@ -350,15 +365,20 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 		conn = newFakeIPNATPacketConn(bufio.NewNetPacketConn(conn), metadata.OriginDestination, metadata.Destination)
 	}
 	ctx = interrupt.ContextWithIsExternalConnection(ctx, true)
-	onClose, err = registerInterrupt(chain, conn, onClose)
+	dialCtx, cancelDial := context.WithCancel(ctx)
+	onClose = N.AppendClose(onClose, func(error) {
+		cancelDial()
+	})
+	onClose, err = registerInterrupt(chain, interruptCloser{closer: conn, cancel: cancelDial}, onClose)
 	if err != nil {
+		cancelDial()
 		return err
 	}
 	outbound := chain[len(chain)-1]
 	if outboundHandler, isHandler := outbound.(adapter.PacketConnectionHandler); isHandler {
-		outboundHandler.NewPacketConnection(ctx, conn, metadata, onClose)
+		outboundHandler.NewPacketConnection(dialCtx, conn, metadata, onClose)
 	} else {
-		r.connection.NewPacketConnection(ctx, outbound, conn, metadata, onClose)
+		r.connection.NewPacketConnection(dialCtx, outbound, conn, metadata, onClose)
 	}
 	return nil
 }

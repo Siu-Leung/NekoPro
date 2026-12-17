@@ -98,8 +98,9 @@ func (c *PacketUpWriter) flush() {
 	if len(c.buf) == 0 {
 		return
 	}
-	_, err := c.write(c.buf)
-	c.buf = c.buf[:0] // reset buffer
+	payload := c.buf
+	c.buf = nil
+	_, err := c.write(payload)
 	if err != nil {
 		c.flushErr = err
 		return

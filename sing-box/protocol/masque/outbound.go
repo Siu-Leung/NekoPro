@@ -131,9 +131,16 @@ func buildMetadata(network C.NetWork, destination M.Socksaddr) *C.Metadata {
 	return meta
 }
 
-var _ adapter.InterfaceUpdateListener = (*Outbound)(nil)
+var (
+	_ adapter.InterfaceUpdateListener = (*Outbound)(nil)
+	_ adapter.IdleConnectionKeeper    = (*Outbound)(nil)
+)
 
 func (h *Outbound) InterfaceUpdated(context.Context) { h.pool.Reset() }
+
+func (h *Outbound) SetKeepIdleConnections(keep bool) { h.pool.SetKeepIdleConnections(keep) }
+
+func (h *Outbound) CloseIdleConnections() { h.pool.CloseIdle() }
 
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	ctx, metadata := adapter.ExtendContext(ctx)

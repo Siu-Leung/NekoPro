@@ -76,7 +76,11 @@ fun parseShadowsocks(url: String): ShadowsocksBean {
             }
         }
 
-        val methodAndPswd = link.username.decodeBase64UrlSafe()
+        val methodAndPswd = if (link.username.contains(':')) {
+            link.username
+        } else {
+            link.username.decodeBase64UrlSafe()
+        }
 
         return ShadowsocksBean().apply {
             serverAddress = link.host

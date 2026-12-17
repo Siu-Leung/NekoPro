@@ -21,6 +21,7 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/common/ntp"
+	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/filemanager"
 )
 
@@ -142,6 +143,54 @@ func validateExternalUIDownloadURL(rawURL string) error {
 	return nil
 }
 
+func (s *Server) resolvePublicHostIPs(ctx context.Context, host string) ([]netip.Addr, error) {
+	var (
+		resolved []netip.Addr
+		err      error
+	)
+	if s != nil && s.dnsRouter != nil {
+		var tr adapter.DNSTransport
+		if s.ctx != nil {
+			if mgr := service.FromContext[adapter.DNSTransportManager](s.ctx); mgr != nil {
+				if candidate, ok := mgr.Transport("dns-remote"); ok && candidate != nil && candidate.Type() != C.DNSTypeFakeIP {
+					tr = candidate
+				} else if def := mgr.Default(); def != nil && def.Type() != C.DNSTypeFakeIP {
+					tr = def
+				} else {
+					for _, candidate := range mgr.Transports() {
+						if candidate != nil && candidate.Type() != C.DNSTypeFakeIP {
+							tr = candidate
+							break
+						}
+					}
+				}
+			}
+		}
+		if tr != nil {
+			resolved, err = s.dnsRouter.Lookup(ctx, host, adapter.DNSQueryOptions{Transport: tr})
+		} else {
+			resolved, err = net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		}
+	} else {
+		resolved, err = net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(resolved) == 0 {
+		return nil, E.New("host resolved to no addresses: ", host)
+	}
+	publicIPs := make([]netip.Addr, 0, len(resolved))
+	for _, ip := range resolved {
+		unmapped := ip.Unmap()
+		if isDisallowedExternalUIIP(unmapped) {
+			return nil, E.New("refusing connection to non-public IP ", unmapped.String(), " resolved from ", host)
+		}
+		publicIPs = append(publicIPs, unmapped)
+	}
+	return publicIPs, nil
+}
+
 func (s *Server) downloadExternalUI() error {
 	s.externalUIMu.Lock()
 	defer s.externalUIMu.Unlock()
@@ -213,10 +262,31 @@ func (s *Server) downloadExternalUI() error {
 	if detour != nil {
 		dialFn = func(ctx context.Context, network, addr string) (net.Conn, error) {
 			dest := M.ParseSocksaddr(addr)
-			if dest.IsIP() && isDisallowedExternalUIIP(dest.Addr) {
-				return nil, E.New("refusing external UI detour connection to non-public IP: ", dest.Addr.String())
+			if dest.IsIP() {
+				if isDisallowedExternalUIIP(dest.Addr) {
+					return nil, E.New("refusing external UI detour connection to non-public IP: ", dest.Addr.String())
+				}
+				return detour.DialContext(ctx, network, dest)
 			}
-			return detour.DialContext(ctx, network, dest)
+			resolved, lookupErr := s.resolvePublicHostIPs(ctx, dest.Fqdn)
+			if lookupErr != nil {
+				return nil, lookupErr
+			}
+			var lastErr error
+			for _, ip := range resolved {
+				conn, dialErr := detour.DialContext(ctx, network, M.SocksaddrFrom(ip, dest.Port))
+				if dialErr == nil {
+					return conn, nil
+				}
+				lastErr = dialErr
+				if ctx.Err() != nil {
+					break
+				}
+			}
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, E.New("external UI host resolved only to non-public IPs: ", dest.Fqdn)
 		}
 	}
 	httpClient := s.externalUITestHTTPClient

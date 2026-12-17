@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/quic-go"
@@ -24,7 +25,12 @@ import (
 	mDNS "github.com/miekg/dns"
 )
 
-var _ adapter.DNSTransport = (*Transport)(nil)
+const quicDNSKeepAlivePeriod = 15 * time.Second
+
+var (
+	_ adapter.DNSTransport         = (*Transport)(nil)
+	_ adapter.IdleConnectionKeeper = (*Transport)(nil)
+)
 
 func RegisterTransport(registry *dns.TransportRegistry) {
 	dns.RegisterTransport[option.RemoteTLSDNSServerOptions](registry, C.DNSTypeQUIC, NewQUIC)
@@ -37,7 +43,9 @@ type Transport struct {
 	serverAddr M.Socksaddr
 	tlsConfig  tls.Config
 
-	connection *transport.ConnPool[*quic.Conn]
+	connection       *transport.ConnPool[*quic.Conn]
+	disableKeepIdle  atomic.Bool
+	explicitResetGen atomic.Uint64
 }
 
 func NewQUIC(ctx context.Context, logger log.ContextLogger, tag string, options option.RemoteTLSDNSServerOptions) (adapter.DNSTransport, error) {
@@ -99,7 +107,34 @@ func (t *Transport) Start(stage adapter.StartStage, scope *adapter.Scope) error 
 }
 
 func (t *Transport) Reset() {
+	t.explicitResetGen.Add(1)
 	t.connection.Reset()
+}
+
+func (t *Transport) SetKeepIdleConnections(keep bool) {
+	t.disableKeepIdle.Store(!keep)
+	if !keep {
+		t.connection.CloseIdle()
+	}
+}
+
+func (t *Transport) CloseIdleConnections() {
+	t.connection.CloseIdle()
+}
+
+func shouldInvalidateQUICConn(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var transportErr *quic.TransportError
+	if errors.As(err, &transportErr) && transportErr.ErrorCode != 0 {
+		return true
+	}
+	var appErr *quic.ApplicationError
+	if errors.As(err, &appErr) && appErr.ErrorCode != 0 {
+		return true
+	}
+	return false
 }
 
 func (t *Transport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
@@ -109,6 +144,7 @@ func (t *Transport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg,
 		response *mDNS.Msg
 	)
 	for range 2 {
+		resetGen := t.explicitResetGen.Load()
 		conn, _, err = t.connection.Acquire(ctx, func(ctx context.Context) (*quic.Conn, error) {
 			rawConn, err := t.dialer.DialContext(ctx, N.NetworkUDP, t.serverAddr)
 			if err != nil {
@@ -120,6 +156,7 @@ func (t *Transport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg,
 				t.tlsConfig,
 				&quic.Config{
 					InitialPacketSize: 1200,
+					KeepAlivePeriod:   quicDNSKeepAlivePeriod,
 				},
 			)
 			if err != nil {
@@ -139,15 +176,22 @@ func (t *Transport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg,
 		}
 		response, err = t.exchange(ctx, message, conn)
 		if err == nil {
-			t.connection.Release(conn, true)
+			t.connection.Release(conn, !t.disableKeepIdle.Load())
 			return response, nil
-		} else if !isQUICRetryError(err) {
-			t.connection.Release(conn, true)
-			return nil, err
-		} else {
+		}
+		if isQUICRetryError(err) {
 			t.connection.Invalidate(conn, err)
+			if ctx.Err() != nil || t.explicitResetGen.Load() != resetGen {
+				return nil, err
+			}
 			continue
 		}
+		if shouldInvalidateQUICConn(err) {
+			t.connection.Invalidate(conn, err)
+			return nil, err
+		}
+		t.connection.Release(conn, !t.disableKeepIdle.Load())
+		return nil, err
 	}
 	return nil, err
 }

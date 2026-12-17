@@ -38,8 +38,13 @@ class VpnService : BaseVpnService(),
     private var metered = false
     private val protectServerOwner = AtomicLong()
 
+    @Volatile
     override var upstreamInterfaceName: String? = null
+    @Volatile
     override var lastConnectedInterfaceName: String? = null
+
+    override fun canRestartInPlace(): Boolean =
+        DataStore.serviceMode == Key.MODE_VPN && prepare(this) == null
 
     override suspend fun startProcesses() {
         DataStore.vpnService = this
@@ -47,6 +52,7 @@ class VpnService : BaseVpnService(),
         super.startProcesses() // launch proxy instance
     }
 
+    @Volatile
     override var wakeLock: PowerManager.WakeLock? = null
 
     @SuppressLint("WakelockTimeout")
@@ -173,6 +179,11 @@ class VpnService : BaseVpnService(),
             builder.addRoute(routeSpec.address, routeSpec.prefixLength)
         }
 
+        if (SagerNet.underlyingNetwork == null) {
+            io.nekohasekai.sagernet.utils.DefaultNetworkListener.currentPhysicalNetwork()?.let {
+                SagerNet.underlyingNetwork = it
+            }
+        }
         updateUnderlyingNetwork(builder)
 
         // app route
@@ -252,17 +263,22 @@ class VpnService : BaseVpnService(),
         metered = DataStore.meteredNetwork
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(metered)
         conn = builder.establish() ?: throw NullConnectionException()
+        // Re-apply latest underlying network in case onAvailable arrived while establish() ran.
+        if (SagerNet.underlyingNetwork != null) {
+            updateUnderlyingNetwork()
+        }
 
         return conn!!.detachFd()
     }
 
     fun updateUnderlyingNetwork(builder: Builder? = null) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
-            val nets = SagerNet.underlyingNetwork?.let { arrayOf(it) }
+            val current = SagerNet.underlyingNetwork
             if (builder != null) {
-                builder.setUnderlyingNetworks(nets)
+                builder.setUnderlyingNetworks(current?.let { arrayOf(it) })
             } else {
-                setUnderlyingNetworks(nets)
+                // Pass emptyArray() on runtime network loss rather than null ("follow system default").
+                setUnderlyingNetworks(current?.let { arrayOf(it) } ?: emptyArray())
             }
         }
     }

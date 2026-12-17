@@ -742,6 +742,7 @@ object RawUpdater : GroupUpdater() {
         val duplicate = prepared.duplicate
         Logs.d("New profiles: ${proxies.size}")
 
+        val preDeleteDeps = io.nekohasekai.sagernet.database.ProfileManager.collectActiveServiceGraphDependencies()
         val txData = SagerDatabase.instance.withTransaction {
             val liveGroup = if (proxyGroup.id > 0L) {
                 SagerDatabase.groupDao.getById(proxyGroup.id)
@@ -766,15 +767,55 @@ object RawUpdater : GroupUpdater() {
             val nameMap = proxies.associate { bean -> bean.displayName() to bean.clone() }
             Logs.d("Unique profiles: ${nameMap.size}")
 
-            val toDelete = ArrayList<ProxyEntity>()
+            val unmatchedOld = ArrayList<ProxyEntity>()
             val toReplace = HashMap<String, ProxyEntity>()
             for (entity in exists) {
                 val name = entity.displayName()
                 if (nameMap.contains(name) && !toReplace.containsKey(name)) {
                     toReplace[name] = entity
                 } else {
-                    toDelete.add(entity)
+                    unmatchedOld.add(entity)
                 }
+            }
+
+            // Secondary match by unique endpoint fingerprint so simple provider renames preserve
+            // profile IDs instead of breaking frontProxy / landingProxy / chain / routing rules.
+            val unmatchedNewNames = nameMap.keys.filter { it !in toReplace }
+            val toDelete = ArrayList<ProxyEntity>()
+            if (unmatchedOld.isNotEmpty() && unmatchedNewNames.isNotEmpty()) {
+                val oldByFp = HashMap<String, MutableList<ProxyEntity>>()
+                for (oldEnt in unmatchedOld) {
+                    val fp = oldEnt.endpointFingerprint()
+                    if (fp.isNotEmpty()) {
+                        oldByFp.getOrPut(fp) { ArrayList() }.add(oldEnt)
+                    }
+                }
+                val newByFp = HashMap<String, MutableList<String>>()
+                for (newName in unmatchedNewNames) {
+                    val bean = nameMap[newName] ?: continue
+                    val probe = ProxyEntity(groupId = liveGroup.id).apply { putBean(bean) }
+                    val fp = probe.endpointFingerprint()
+                    if (fp.isNotEmpty()) {
+                        newByFp.getOrPut(fp) { ArrayList() }.add(newName)
+                    }
+                }
+                val matchedOldIds = HashSet<Long>()
+                for ((fp, oldList) in oldByFp) {
+                    val newList = newByFp[fp]
+                    if (oldList.size == 1 && newList != null && newList.size == 1) {
+                        val oldEnt = oldList[0]
+                        val newName = newList[0]
+                        toReplace[newName] = oldEnt
+                        matchedOldIds.add(oldEnt.id)
+                    }
+                }
+                for (oldEnt in unmatchedOld) {
+                    if (oldEnt.id !in matchedOldIds) {
+                        toDelete.add(oldEnt)
+                    }
+                }
+            } else {
+                toDelete.addAll(unmatchedOld)
             }
 
             val toUpdate = ArrayList<ProxyEntity>()
@@ -793,6 +834,7 @@ object RawUpdater : GroupUpdater() {
                 if (toReplace.contains(name)) {
                     val entity = toReplace[name]!!
                     val existsBean = entity.requireBean()
+                    val previousName = entity.displayName()
                     bean.customOutboundJson = existsBean.customOutboundJson
                     bean.customConfigJson = existsBean.customConfigJson
                     when {
@@ -804,7 +846,7 @@ object RawUpdater : GroupUpdater() {
                             entity.putBean(bean)
                             if (previousFingerprint != entity.endpointFingerprint()) entity.invalidateTestResults()
                             toUpdate.add(entity)
-                            updated[entity.displayName()] = name
+                            updated[previousName] = name
                         }
                         entity.userOrder != userOrder -> {
                             toReorderOnly.add(entity.id to userOrder)
@@ -891,6 +933,7 @@ object RawUpdater : GroupUpdater() {
                             deletedIds = txData.deletedIds,
                             affectedGroupIds = setOf(txData.mergedGroup.id),
                             triggerReloadIfActiveAffected = false,
+                            preDeleteDeps = preDeleteDeps,
                         )
                     }.onFailure { Logs.w(it) }.getOrDefault(false)
                 } else {
@@ -913,7 +956,8 @@ object RawUpdater : GroupUpdater() {
                                 txData.added.isNotEmpty() ||
                                 txData.modifiedBeanIds.isNotEmpty() ||
                                 txData.deletedIds.isNotEmpty())
-                    val deps = io.nekohasekai.sagernet.database.ProfileManager.collectActiveServiceGraphDependencies()
+                    val deps = preDeleteDeps
+                        ?: io.nekohasekai.sagernet.database.ProfileManager.collectActiveServiceGraphDependencies()
                     val referencedHopOrGroupChanged = deps != null && (
                         txData.modifiedBeanIds.any { it in deps.referencedProfileIds } ||
                             txData.deletedIds.any { it in deps.referencedProfileIds } ||

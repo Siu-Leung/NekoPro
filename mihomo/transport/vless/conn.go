@@ -57,6 +57,7 @@ func (vc *Conn) Write(p []byte) (int, error) {
 
 func (vc *Conn) WriteBuffer(buffer *buf.Buffer) error {
 	if !vc.sent {
+		defer buffer.Release()
 		if err := vc.sendRequest(buffer.Bytes()); err != nil {
 			return err
 		}

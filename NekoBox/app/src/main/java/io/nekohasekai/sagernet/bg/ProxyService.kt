@@ -12,9 +12,15 @@ class ProxyService : Service(), BaseService.Interface {
     override fun createNotification(profileName: String, notificationId: Int): ServiceNotification =
         ServiceNotification(this, profileName, "service-proxy", true, notificationId)
 
+    @Volatile
     override var wakeLock: PowerManager.WakeLock? = null
+    @Volatile
     override var upstreamInterfaceName: String? = null
+    @Volatile
     override var lastConnectedInterfaceName: String? = null
+
+    override fun canRestartInPlace(): Boolean =
+        io.nekohasekai.sagernet.database.DataStore.serviceMode != io.nekohasekai.sagernet.Key.MODE_VPN
 
     @SuppressLint("WakelockTimeout")
     override fun acquireWakeLock() {

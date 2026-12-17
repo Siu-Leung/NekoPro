@@ -91,19 +91,47 @@ internal data class NetworkIdentity(
     val linkAddresses: Set<String>,
 )
 
+internal fun filterStableLinkAddresses(
+    addresses: Iterable<java.net.InetAddress>,
+    ipv6Disabled: Boolean,
+): Set<String> {
+    val result = LinkedHashSet<String>()
+    for (addr in addresses) {
+        if (addr.isLinkLocalAddress ||
+            addr.isLoopbackAddress ||
+            addr.isAnyLocalAddress ||
+            addr.isMulticastAddress
+        ) {
+            continue
+        }
+        if (ipv6Disabled && addr is java.net.Inet6Address) {
+            continue
+        }
+        val host = addr.hostAddress?.substringBefore('%')
+        if (!host.isNullOrEmpty()) {
+            result.add(host)
+        }
+    }
+    return result
+}
+
 internal fun shouldResetConnectionsForNetworkTransition(
     previous: NetworkIdentity?,
     current: NetworkIdentity?,
+    hadNetworkLoss: Boolean = false,
 ): Boolean {
     if (previous == null || current == null) return false
+    if (hadNetworkLoss) return true
     if (previous.interfaceName != current.interfaceName) return true
     if (previous.networkHandle != 0L && current.networkHandle != 0L &&
         previous.networkHandle != current.networkHandle
     ) {
         return true
     }
+    // Reset only when an active address disappears (e.g., IPv4 lease replacement),
+    // not when cellular IPv6 SLAAC/RA appends a temporary privacy address.
     if (previous.linkAddresses.isNotEmpty() && current.linkAddresses.isNotEmpty() &&
-        previous.linkAddresses != current.linkAddresses
+        previous.linkAddresses.any { it !in current.linkAddresses }
     ) {
         return true
     }

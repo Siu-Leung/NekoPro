@@ -8,7 +8,7 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
 import android.os.Handler
-import android.os.Looper
+import android.os.HandlerThread
 import io.nekohasekai.sagernet.SagerNet
 import io.nekohasekai.sagernet.ktx.Logs
 import kotlinx.coroutines.CompletableDeferred
@@ -18,6 +18,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import java.net.UnknownHostException
+import java.util.concurrent.atomic.AtomicReference
 
 object DefaultNetworkListener {
     private sealed class NetworkMessage {
@@ -36,6 +37,7 @@ object DefaultNetworkListener {
     }
 
     private val channel = Channel<NetworkMessage>(Channel.UNLIMITED)
+    private val currentNetwork = AtomicReference<Network?>(null)
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val actorScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
 
@@ -68,6 +70,7 @@ object DefaultNetworkListener {
                                 listeners.remove(message.key) != null && listeners.isEmpty()
                             ) {
                                 network = null
+                                currentNetwork.set(null)
                                 unregister()
                                 val err = UnknownHostException("DefaultNetworkListener stopped")
                                 pendingRequests.forEach { it.response.completeExceptionally(err) }
@@ -78,6 +81,7 @@ object DefaultNetworkListener {
 
                         is NetworkMessage.Put -> {
                             network = message.network
+                            currentNetwork.set(message.network)
                             pendingRequests.forEach { it.response.complete(message.network) }
                             pendingRequests.clear()
                             listeners.values.forEach { listener ->
@@ -89,6 +93,7 @@ object DefaultNetworkListener {
                         }
                         is NetworkMessage.Lost -> if (network == message.network) {
                             network = null
+                            currentNetwork.set(null)
                             listeners.values.forEach { listener ->
                                 runCatching { listener(null) }.onFailure { Logs.w(it) }
                             }
@@ -105,19 +110,51 @@ object DefaultNetworkListener {
         channel.send(NetworkMessage.Start(key, listener))
     }
 
+    /**
+     * Returns the currently tracked physical (non-VPN) network if still valid, or probes
+     * [ConnectivityManager] directly so cold VPN startup never establishes with a null/stale
+     * underlying network while waiting for the first callback delivery.
+     */
     @Suppress("DEPRECATION")
-    suspend fun get() = if (fallback) {
-        val net = if (Build.VERSION.SDK_INT >= 23) {
-            SagerNet.connectivity.activeNetwork
-        } else {
-            SagerNet.connectivity.allNetworks.firstOrNull { candidate ->
-                val caps = SagerNet.connectivity.getNetworkCapabilities(candidate)
-                caps != null &&
-                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                    !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+    fun currentPhysicalNetwork(): Network? {
+        fun isUsablePhysical(candidate: Network): Boolean {
+            val caps = runCatching { SagerNet.connectivity.getNetworkCapabilities(candidate) }.getOrNull()
+                ?: return false
+            return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        }
+        currentNetwork.get()?.let { cached ->
+            if (isUsablePhysical(cached)) return cached
+        }
+        if (Build.VERSION.SDK_INT >= 23) {
+            val active = runCatching { SagerNet.connectivity.activeNetwork }.getOrNull()
+            if (active != null && isUsablePhysical(active)) return active
+        }
+        var fallbackCandidate: Network? = null
+        val networks = runCatching { SagerNet.connectivity.allNetworks }.getOrNull() ?: return null
+        for (candidate in networks) {
+            val caps = runCatching { SagerNet.connectivity.getNetworkCapabilities(candidate) }.getOrNull()
+                ?: continue
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            ) {
+                continue
+            }
+            if (Build.VERSION.SDK_INT >= 23 &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            ) {
+                return candidate
+            }
+            if (fallbackCandidate == null) {
+                fallbackCandidate = candidate
             }
         }
-        net ?: throw UnknownHostException() // failed to listen, return current if available
+        return fallbackCandidate
+    }
+
+    @Suppress("DEPRECATION")
+    suspend fun get() = if (fallback) {
+        currentPhysicalNetwork() ?: throw UnknownHostException() // failed to listen, return current if available
     } else NetworkMessage.Get().run {
         channel.send(this)
         response.await()
@@ -128,7 +165,7 @@ object DefaultNetworkListener {
         ack.await()
     }
 
-    // NB: this runs in ConnectivityThread on API < 26 and mainHandler on API 26+; never block here.
+    // NB: runs on ConnectivityThread on API < 26 and dedicated callbackHandler on API 26+; never block here.
     private object Callback : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             channel.trySend(NetworkMessage.Put(network))
@@ -159,7 +196,12 @@ object DefaultNetworkListener {
             removeCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
         }
     }.build()
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val callbackThread by lazy {
+        HandlerThread("DefaultNetworkListener").apply { start() }
+    }
+    private val callbackHandler by lazy {
+        Handler(callbackThread.looper)
+    }
 
     /**
      * Unfortunately registerDefaultNetworkCallback is going to return VPN interface since Android P DP1:
@@ -177,14 +219,14 @@ object DefaultNetworkListener {
             when (Build.VERSION.SDK_INT) {
                 in 31..Int.MAX_VALUE -> @TargetApi(31) {
                     SagerNet.connectivity.registerBestMatchingNetworkCallback(
-                        request, Callback, mainHandler
+                        request, Callback, callbackHandler
                     )
                 }
                 in 28 until 31 -> @TargetApi(28) {  // we want REQUEST here instead of LISTEN
-                    SagerNet.connectivity.requestNetwork(request, Callback, mainHandler)
+                    SagerNet.connectivity.requestNetwork(request, Callback, callbackHandler)
                 }
                 in 26 until 28 -> @TargetApi(26) {
-                    SagerNet.connectivity.registerDefaultNetworkCallback(Callback, mainHandler)
+                    SagerNet.connectivity.registerDefaultNetworkCallback(Callback, callbackHandler)
                 }
                 in 24 until 26 -> @TargetApi(24) {
                     SagerNet.connectivity.registerDefaultNetworkCallback(Callback)

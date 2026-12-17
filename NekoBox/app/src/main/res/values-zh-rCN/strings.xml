@@ -682,4 +682,8 @@
     <string name="profile_edit_conflict">该节点已被修改或删除，请重新打开后再保存。</string>
     <string name="service_previous_session_stopping">上一会话仍在停止，请稍后重新连接。</string>
     <string name="route_port_filter_invalid">请输入有效的目标端口和源端口（1–65535）或端口范围，用逗号或换行分隔。</string>
+    <string name="direct_dns_system_fallback">直连 DNS 允许回退系统 DNS</string>
+    <string name="direct_dns_system_fallback_sum">加密直连 DNS 不可达时自动回退到本地/运营商 DNS（可提升纯蜂窝网可靠性，但回退时为明文查询）。</string>
+    <string name="group_missing_chain_proxy">⚠ 前置/落地代理已失效，请重新配置分组</string>
+    <string name="dangling_chain_proxy_warning">提示：已删除节点仍被以下分组引用为前置/落地代理：%1$s</string>
 </resources>
