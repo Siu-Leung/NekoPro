@@ -262,7 +262,7 @@ object ProfileManager {
         return enabledRulesAffected
     }
 
-    suspend fun cleanupDanglingProfileReferences(
+    internal suspend fun cleanupDanglingProfileReferences(
         deletedIds: Set<Long>,
         affectedGroupIds: Set<Long> = emptySet(),
         triggerReloadIfActiveAffected: Boolean = true,
