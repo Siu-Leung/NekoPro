@@ -125,6 +125,10 @@ func (w *boxPlatformInterfaceWrapper) OpenInterface(options *tun.Options, platfo
 	}
 	if !w.forTest {
 		w.monitor.setClientAddresses(clients.hosts)
+		prefixes := make([]netip.Prefix, 0, len(options.Inet4Address)+len(options.Inet6Address))
+		prefixes = append(prefixes, options.Inet4Address...)
+		prefixes = append(prefixes, options.Inet6Address...)
+		w.monitor.setMyPrefixes(prefixes)
 	}
 	return tunDev, nil
 }

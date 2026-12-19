@@ -88,25 +88,25 @@ func MihomoVersion() string {
 }
 
 func ResetAllConnections(system bool) {
-	if system {
-		mainInstanceAccess.RLock()
-		instance := mainInstance
-		mainInstanceAccess.RUnlock()
-		if instance == nil {
-			log.Println("Reset all connections skipped (no instance)")
-			return
-		}
-		rawBox, instCtx, release, err := instance.acquireActiveBox()
-		if err != nil {
-			log.Println("Reset all connections skipped (instance not running)")
-			return
-		}
-		defer release()
+	mainInstanceAccess.RLock()
+	instance := mainInstance
+	mainInstanceAccess.RUnlock()
+	if instance == nil {
+		log.Println("Reset all connections skipped (no instance)")
+		return
+	}
+	rawBox, instCtx, release, err := instance.acquireActiveBox()
+	if err != nil {
+		log.Println("Reset all connections skipped (instance not running)")
+		return
+	}
+	defer release()
 
-		resetCtx := instCtx
-		if resetCtx == nil {
-			resetCtx = context.Background()
-		}
+	resetCtx := instCtx
+	if resetCtx == nil {
+		resetCtx = context.Background()
+	}
+	if system {
 		if network := rawBox.Network(); network != nil {
 			network.UpdateWIFIState(resetCtx)
 			network.ResetNetwork(resetCtx)
@@ -116,7 +116,10 @@ func ResetAllConnections(system bool) {
 		}
 		log.Println("Reset all connections done")
 	} else {
-		log.Println("TODO: Reset user connections")
+		if connManager := service.FromContext[adapter.ConnectionManager](resetCtx); connManager != nil {
+			connManager.CloseAll()
+		}
+		log.Println("Reset user connections done")
 	}
 }
 
@@ -305,8 +308,13 @@ func (b *BoxInstance) Close() error {
 			}
 		})
 
+		// Cancel baseCtx before acquiring b.access so an in-progress Start() or
+		// in-flight UrlTest/probe dial aborts promptly instead of stalling Close().
+		if b.cancel != nil {
+			b.cancel()
+		}
+
 		var (
-			cancel   context.CancelFunc
 			rawBox   *box.Box
 			closeRaw func(*box.Box) error
 		)
@@ -323,16 +331,10 @@ func (b *BoxInstance) Close() error {
 				goServeProtect(false)
 			}
 
-			cancel = b.cancel
 			rawBox = b.Box
 			closeRaw = b.closeRawBox
 		}()
 
-		// Cancel instance context first so in-flight UrlTest/probe dials abort promptly,
-		// then wait for active callers to drain before closing rawBox.
-		if cancel != nil {
-			cancel()
-		}
 		b.inFlight.Wait()
 		if closeRaw != nil {
 			closeErr = closeRaw(rawBox)

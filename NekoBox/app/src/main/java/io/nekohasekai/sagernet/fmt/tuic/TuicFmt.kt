@@ -120,6 +120,9 @@ internal fun buildSingBoxOutboundTuicBean(
             }
             val pins = parseCertSha256PinListStrict(bean.pinnedPeerCertificateSha256)
             if (bean.caText!!.isNotBlank()) {
+                if (pins.isNotEmpty()) {
+                    error("Custom CA certificate and TLS SHA-256 certificate pinning cannot both be configured")
+                }
                 certificate = bean.caText!!
             } else if (pins.isNotEmpty()) {
                 certificate_sha256 = pins

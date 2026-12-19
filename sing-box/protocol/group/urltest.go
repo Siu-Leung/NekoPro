@@ -93,6 +93,7 @@ func (s *URLTest) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		if err != nil {
 			return err
 		}
+		group.tag = s.Tag()
 		s.group = group
 	case adapter.StartStateStarted:
 		s.group.PostStart()
@@ -120,7 +121,23 @@ func (s *URLTest) Selected(network string) adapter.Outbound {
 
 func (s *URLTest) AttachConnection(closer io.Closer) func() {
 	s.group.Touch()
+	s.group.selectionMu.Lock()
+	defer s.group.selectionMu.Unlock()
 	return s.group.interruptGroup.Add(closer, true)
+}
+
+func (s *URLTest) AttachSelectedConnection(next adapter.Outbound, closer io.Closer) (func(), bool) {
+	s.group.Touch()
+	s.group.selectionMu.Lock()
+	defer s.group.selectionMu.Unlock()
+	if s.group.interruptExternalConnections {
+		tcp := s.group.selectedOutboundTCP.Load()
+		udp := s.group.selectedOutboundUDP.Load()
+		if (tcp != nil || udp != nil) && next != tcp && next != udp {
+			return nil, false
+		}
+	}
+	return s.group.interruptGroup.Add(closer, true), true
 }
 
 func (s *URLTest) References() ([]string, []string) {
@@ -172,26 +189,57 @@ func (s *URLTest) InterfaceUpdated(ctx context.Context) {
 	}()
 }
 
-func (s *URLTest) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	s.group.Touch()
+func (g *URLTestGroup) beginDial(ctx context.Context, network string) (adapter.Outbound, *interrupt.Group, context.Context, func(), error) {
 	var outbound adapter.Outbound
 	switch N.NetworkName(network) {
 	case N.NetworkTCP:
-		outbound = s.group.selectedOutboundTCP.Load()
+		outbound = g.selectedOutboundTCP.Load()
 	case N.NetworkUDP:
-		outbound = s.group.selectedOutboundUDP.Load()
+		outbound = g.selectedOutboundUDP.Load()
 	default:
-		return nil, E.Extend(N.ErrUnknownNetwork, network)
+		return nil, nil, nil, nil, E.Extend(N.ErrUnknownNetwork, network)
 	}
 	if outbound == nil {
-		outbound, _ = s.group.Select(network)
+		outbound, _ = g.Select(network)
 	}
 	if outbound == nil {
-		return nil, E.New("missing supported outbound")
+		return nil, nil, nil, nil, E.New("missing supported outbound")
 	}
-	conn, err := outbound.DialContext(ctx, network, destination)
+	g.selectionMu.Lock()
+	defer g.selectionMu.Unlock()
+	if N.NetworkName(network) == N.NetworkTCP {
+		if selected := g.selectedOutboundTCP.Load(); selected != nil {
+			outbound = selected
+		}
+	} else {
+		if selected := g.selectedOutboundUDP.Load(); selected != nil {
+			outbound = selected
+		}
+	}
+	group := g.interruptGroup
+	dialCtx, cancel := context.WithCancel(ctx)
+	remove := group.Add(cancelDial(cancel), interrupt.IsExternalConnectionFromContext(ctx))
+	return outbound, group, dialCtx, func() { remove(); cancel() }, nil
+}
+
+func (s *URLTest) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	s.group.Touch()
+	outbound, group, dialCtx, finish, err := s.group.beginDial(ctx, network)
+	if err != nil {
+		return nil, err
+	}
+	defer finish()
+	conn, err := outbound.DialContext(dialCtx, network, destination)
 	if err == nil {
-		return s.group.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+		external := interrupt.IsExternalConnectionFromContext(ctx)
+		s.group.selectionMu.Lock()
+		if group != s.group.interruptGroup && (!external || s.group.interruptExternalConnections) {
+			s.group.selectionMu.Unlock()
+			_ = conn.Close()
+			return nil, net.ErrClosed
+		}
+		defer s.group.selectionMu.Unlock()
+		return group.NewConn(conn, external), nil
 	}
 	s.logger.ErrorContext(ctx, err)
 	if !E.IsClosedOrCanceled(err) {
@@ -203,16 +251,22 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
 
 func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	s.group.Touch()
-	outbound := s.group.selectedOutboundUDP.Load()
-	if outbound == nil {
-		outbound, _ = s.group.Select(N.NetworkUDP)
+	outbound, group, dialCtx, finish, err := s.group.beginDial(ctx, N.NetworkUDP)
+	if err != nil {
+		return nil, err
 	}
-	if outbound == nil {
-		return nil, E.New("missing supported outbound")
-	}
-	conn, err := outbound.ListenPacket(ctx, destination)
+	defer finish()
+	conn, err := outbound.ListenPacket(dialCtx, destination)
 	if err == nil {
-		return s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+		external := interrupt.IsExternalConnectionFromContext(ctx)
+		s.group.selectionMu.Lock()
+		if group != s.group.interruptGroup && (!external || s.group.interruptExternalConnections) {
+			s.group.selectionMu.Unlock()
+			_ = conn.Close()
+			return nil, net.ErrClosed
+		}
+		defer s.group.selectionMu.Unlock()
+		return group.NewPacketConn(conn, external), nil
 	}
 	s.logger.ErrorContext(ctx, err)
 	if !E.IsClosedOrCanceled(err) {
@@ -228,6 +282,7 @@ type URLTestGroup struct {
 	pause                        pause.Manager
 	pauseCallback                *list.Element[pause.Callback]
 	logger                       log.Logger
+	tag                          string
 	outbounds                    []adapter.Outbound
 	link                         string
 	interval                     time.Duration
@@ -237,6 +292,7 @@ type URLTestGroup struct {
 	checking                     atomic.Bool
 	selectedOutboundTCP          common.TypedValue[adapter.Outbound]
 	selectedOutboundUDP          common.TypedValue[adapter.Outbound]
+	selectionMu                  sync.Mutex
 	interruptGroup               *interrupt.Group
 	interruptExternalConnections bool
 	access                       sync.Mutex
@@ -349,7 +405,7 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
 		if history == nil {
 			continue
 		}
-		if minDelay == 0 || minDelay > history.Delay+g.tolerance {
+		if minDelay == 0 || uint32(minDelay) > uint32(history.Delay)+uint32(g.tolerance) {
 			minDelay = history.Delay
 			minOutbound = detour
 		}
@@ -534,7 +590,9 @@ func (g *URLTestGroup) performUpdateCheck() bool {
 	var (
 		updated  bool
 		selected bool
+		oldGroup *interrupt.Group
 	)
+	g.selectionMu.Lock()
 	selectedOutboundTCP := g.selectedOutboundTCP.Load()
 	if outbound, _ := g.Select(N.NetworkTCP); outbound != nil && outbound != selectedOutboundTCP {
 		if selectedOutboundTCP != nil {
@@ -552,7 +610,13 @@ func (g *URLTestGroup) performUpdateCheck() bool {
 		selected = true
 	}
 	if updated {
-		g.interruptGroup.Interrupt(g.interruptExternalConnections)
+		oldGroup = g.interruptGroup
+		g.interruptGroup = interrupt.NewGroup()
+	}
+	g.selectionMu.Unlock()
+	if oldGroup != nil {
+		oldGroup.Interrupt(g.interruptExternalConnections)
+		resetDetourDNSTransports(g.ctx, g.outbound, g.tag)
 	}
 	return selected
 }

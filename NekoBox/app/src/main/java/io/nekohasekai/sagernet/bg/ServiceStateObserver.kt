@@ -89,7 +89,14 @@ internal object ServiceStateObserver : SagerConnection.Callback, OnPreferenceDat
     suspend fun stopAndAwait(): Boolean {
         SagerNet.stopService()
         return withTimeoutOrNull(15_000L) {
-            while (remoteState() != BaseService.State.Stopped) delay(100L)
+            var state = remoteState()
+            while (state != BaseService.State.Stopped) {
+                if (state == null) {
+                    runOnMainDispatcher { scheduleReconnect() }
+                }
+                delay(100L)
+                state = remoteState()
+            }
             true
         } ?: false
     }

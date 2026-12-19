@@ -128,7 +128,7 @@ abstract class BoxInstance(
 
     open fun launchExternal() {
         // TODO move, this is not box
-        val cacheDir = File(SagerNet.application.cacheDir, "tmpcfg")
+        val cacheDir = File(SagerNet.application.cacheDir, "tmpcfg/pid-${android.os.Process.myPid()}")
         cacheDir.mkdirs()
 
         for ((chain) in config.externalIndex) {

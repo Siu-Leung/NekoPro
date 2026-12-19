@@ -88,10 +88,23 @@ class HysteriaSettingsActivity : ProfileSettingsActivity<HysteriaBean>() {
 
         val protocol = findPreference<SimpleMenuPreference>(Key.SERVER_PROTOCOL)!!
         val alpn = findPreference<EditTextPreference>(Key.SERVER_ALPN)!!
+        val pinnedCertPref = findPreference<EditTextPreference>(Key.SERVER_PINNED_CERT_CHAIN_SHA256)
+        var currentProtocol = protocol.value?.toIntOrNull() ?: DataStore.serverProtocolInt
+
+        fun updatePinVisibility() {
+            pinnedCertPref?.isVisible =
+                currentVersion == 2 || currentProtocol == HysteriaBean.PROTOCOL_UDP
+        }
+
+        protocol.setOnPreferenceChangeListener { _, newValue ->
+            currentProtocol = newValue.toString().toIntOrNull() ?: HysteriaBean.PROTOCOL_UDP
+            updatePinVisibility()
+            true
+        }
 
         fun updateVersion(v: Int) {
             currentVersion = v
-            findPreference<EditTextPreference>(Key.SERVER_PINNED_CERT_CHAIN_SHA256)?.isVisible = v == 2
+            updatePinVisibility()
             authPayload.isVisible = isHysteriaAuthPayloadVisible(v, currentAuthType)
             if (v == 2) {
                 authType.isVisible = false

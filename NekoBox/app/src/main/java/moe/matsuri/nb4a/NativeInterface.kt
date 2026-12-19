@@ -93,8 +93,15 @@ class NativeInterface : BoxPlatformInterface, NB4AInterface {
         }
         val service = DataStore.baseService ?: return
         service.apply {
+            // Startup ProxyInstance.launch() invokes box.selectOutbound() while state == Connecting;
+            // never treat startup echoes as external Clash Dashboard switches.
+            if (data.state != io.nekohasekai.sagernet.bg.BaseService.State.Connected) {
+                return
+            }
+            val seqAtDispatch = data.uiSwitchSeq.get()
             runOnDefaultDispatcher {
                 var targetProxyRef: io.nekohasekai.sagernet.bg.proto.ProxyInstance? = null
+                var isExternalSwitch = false
                 val outcome = data.selectorCoordinator.reconcileCoreCallback(
                     callbackTag = tag,
                     readSnapshot = {
@@ -123,24 +130,46 @@ class NativeInterface : BoxPlatformInterface, NB4AInterface {
                     },
                     needsSync = { liveId, expectedTitle ->
                         val activeProxy = targetProxyRef
-                        activeProxy != null &&
-                            activeProxy === data.proxy &&
-                            (activeProxy.activeProfileId != liveId ||
-                                DataStore.selectedProxy != liveId ||
+                        if (activeProxy == null ||
+                            activeProxy !== data.proxy ||
+                            data.state != io.nekohasekai.sagernet.bg.BaseService.State.Connected ||
+                            data.pendingReloadProfileId > 0L ||
+                            data.uiSwitchSeq.get() != seqAtDispatch
+                        ) {
+                            false
+                        } else {
+                            isExternalSwitch = activeProxy.activeProfileId != liveId
+                            isExternalSwitch ||
                                 DataStore.currentProfile != liveId ||
                                 activeProxy.displayProfileName != expectedTitle ||
-                                activeProxy.looper?.let { it.isInitialized && it.selectorNowId != liveId } == true)
+                                activeProxy.looper?.let { it.isInitialized && it.selectorNowId != liveId } == true
+                        }
                     },
                     commitSelection = { liveId, expectedTitle ->
                         val activeProxy = targetProxyRef
                         if (activeProxy != null) {
-                            data.applySelectorSelection(activeProxy, liveId, expectedTitle)
+                            data.applySelectorSelection(
+                                expectedProxy = activeProxy,
+                                liveId = liveId,
+                                title = expectedTitle,
+                                updateSelectedProxy = isExternalSwitch,
+                                allowCommit = {
+                                    data.state == io.nekohasekai.sagernet.bg.BaseService.State.Connected &&
+                                        data.pendingReloadProfileId == 0L &&
+                                        data.uiSwitchSeq.get() == seqAtDispatch
+                                },
+                            )
                         }
                     },
                 )
                 if (outcome is io.nekohasekai.sagernet.bg.SelectorCallbackOutcome.RequiresFullReload) {
                     val activeProxy = targetProxyRef
-                    if (activeProxy != null && activeProxy === data.proxy) {
+                    if (activeProxy != null &&
+                        activeProxy === data.proxy &&
+                        data.state == io.nekohasekai.sagernet.bg.BaseService.State.Connected &&
+                        data.pendingReloadProfileId == 0L &&
+                        data.uiSwitchSeq.get() == seqAtDispatch
+                    ) {
                         val targetId = outcome.targetProfileId
                         if (targetId != null && targetId > 0L) {
                             DataStore.selectedProxy = targetId

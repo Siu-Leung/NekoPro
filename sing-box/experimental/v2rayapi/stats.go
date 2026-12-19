@@ -225,6 +225,7 @@ func (s *StatsService) QueryStats(ctx context.Context, request *QueryStatsReques
 						value = counter.Load()
 					}
 					response.Stat = append(response.Stat, &Stat{Name: name, Value: value})
+					break
 				}
 			}
 		}
@@ -239,6 +240,7 @@ func (s *StatsService) QueryStats(ctx context.Context, request *QueryStatsReques
 						value = counter.Load()
 					}
 					response.Stat = append(response.Stat, &Stat{Name: name, Value: value})
+					break
 				}
 			}
 		}

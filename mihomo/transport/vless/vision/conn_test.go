@@ -72,10 +72,10 @@ func TestVisionReadBufferRejectsExcessiveEmptyPaddingFrames(t *testing.T) {
 		userUUID:             u,
 		readRemainingContent: -1,
 		readRemainingPadding: -1,
-		readFilterUUID:       true,
-		readProcess:          true,
 		isTLS:                true,
 	}
+	vc.readFilterUUID.Store(true)
+	vc.readProcess.Store(true)
 
 	b := buf.NewSize(2048)
 	defer b.Release()
@@ -105,10 +105,10 @@ func TestVisionConcurrentFilterAndCloseRaceFree(t *testing.T) {
 		userUUID:             u,
 		readRemainingContent: -1,
 		readRemainingPadding: -1,
-		readFilterUUID:       true,
-		readProcess:          true,
 		packetsToFilter:      8,
 	}
+	vc.readFilterUUID.Store(true)
+	vc.readProcess.Store(true)
 
 	var wg sync.WaitGroup
 	wg.Add(3)

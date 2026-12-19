@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"math/rand"
 	"net"
 	"os"
@@ -183,8 +184,43 @@ func (s *Outbound) connect(ctx context.Context) (*ssh.Client, error) {
 		}
 		s.clientConn, s.client, s.streams = conn, client, 1
 		s.clientAccess.Unlock()
+		stopKeepalive := make(chan struct{})
+		go func() {
+			const keepaliveInterval = 20 * time.Second
+			const keepaliveTimeout = 10 * time.Second
+			ticker := time.NewTicker(keepaliveInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopKeepalive:
+					return
+				case <-ticker.C:
+				}
+				probeDone := make(chan error, 1)
+				go func() {
+					_, _, probeErr := client.SendRequest("keepalive@openssh.com", true, nil)
+					probeDone <- probeErr
+				}()
+				timer := time.NewTimer(keepaliveTimeout)
+				select {
+				case <-stopKeepalive:
+					timer.Stop()
+					return
+				case probeErr := <-probeDone:
+					timer.Stop()
+					if probeErr != nil {
+						_ = conn.Close()
+						return
+					}
+				case <-timer.C:
+					_ = conn.Close()
+					return
+				}
+			}
+		}()
 		go func() {
 			client.Wait()
+			close(stopKeepalive)
 			_ = conn.Close()
 			s.clientAccess.Lock()
 			if s.client == client {
@@ -251,6 +287,33 @@ func (s *Outbound) reset(permanent bool) error {
 	return common.Close(conn)
 }
 
+func (s *Outbound) invalidateClient(client *ssh.Client) {
+	s.clientAccess.Lock()
+	if s.client != client {
+		s.clientAccess.Unlock()
+		return
+	}
+	conn := s.clientConn
+	s.client, s.clientConn, s.streams = nil, nil, 0
+	s.clientAccess.Unlock()
+	_ = common.Close(conn)
+}
+
+func shouldInvalidateSSHClient(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	// An explicit SSH OpenChannelError proves the server replied over a healthy session.
+	var openErr *ssh.OpenChannelError
+	if errors.As(err, &openErr) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		return false
+	}
+	return true
+}
+
 func (s *Outbound) InterfaceUpdated(context.Context) { _ = s.reset(false) }
 
 func (s *Outbound) MultiplexEnabled() bool {
@@ -314,7 +377,11 @@ func (s *Outbound) DialContext(ctx context.Context, network string, destination 
 	}
 	conn, err := client.DialContext(ctx, network, destination.String())
 	if err != nil {
-		s.releaseStream(client, false)
+		if shouldInvalidateSSHClient(ctx, err) {
+			s.invalidateClient(client)
+		} else {
+			s.releaseStream(client, false)
+		}
 		return nil, err
 	}
 	keepSession := adapter.KeepSessionFromContext(ctx)

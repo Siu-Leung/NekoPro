@@ -19,7 +19,8 @@ class ProxyInstance(profile: ProxyEntity, var service: BaseService.Interface? = 
     var activeProfileId: Long = profile.id
 
     var lastSelectorGroupId = -1L
-    var displayProfileName = ServiceNotification.genTitle(profile)
+    @Volatile
+    var displayProfileName: String = profile.displayName()
 
     // for TrafficLooper
     private val closeLock = Any()

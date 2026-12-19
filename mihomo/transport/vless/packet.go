@@ -3,6 +3,7 @@ package vless
 import (
 	"encoding/binary"
 	"io"
+	"math"
 	"net"
 
 	"github.com/metacubex/mihomo/common/pool"
@@ -14,12 +15,20 @@ type PacketConn struct {
 }
 
 func (c *PacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
-	err := binary.Write(c.Conn, binary.BigEndian, uint16(len(b)))
+	if len(b) > math.MaxUint16 {
+		return 0, io.ErrShortWrite
+	}
+	frame := pool.Get(2 + len(b))
+	defer func() {
+		_ = pool.Put(frame)
+	}()
+	binary.BigEndian.PutUint16(frame[:2], uint16(len(b)))
+	copy(frame[2:], b)
+	_, err := c.Conn.Write(frame)
 	if err != nil {
 		return 0, err
 	}
-
-	return c.Conn.Write(b)
+	return len(b), nil
 }
 
 func (c *PacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
@@ -29,6 +38,10 @@ func (c *PacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 		return 0, nil, err
 	}
 	if len(b) < int(length) {
+		if _, drainErr := io.CopyN(io.Discard, c.Conn, int64(length)); drainErr != nil {
+			_ = c.Conn.Close()
+			return 0, nil, drainErr
+		}
 		return 0, nil, io.ErrShortBuffer
 	}
 	n, err := io.ReadFull(c.Conn, b[:length])

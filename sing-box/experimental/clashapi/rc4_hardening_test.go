@@ -337,7 +337,7 @@ func TestProxiesNilDefaultAndTimeoutClamping(t *testing.T) {
 			logger:         log.NewNOPFactory().Logger(),
 		}
 		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodGet, "/node-a/delay?url=http://127.0.0.1:1&timeout=5000", nil).WithContext(ctx)
+		req := httptest.NewRequest(http.MethodGet, "/node-a/delay?url=https://www.gstatic.com/generate_204&timeout=5000", nil).WithContext(ctx)
 		proxyRouter(srv, nil).ServeHTTP(rec, req)
 		if rec.Code != http.StatusGatewayTimeout {
 			t.Fatalf("status = %d, want 504 (dialCtxErr=%v)", rec.Code, dialCtxErr)

@@ -1,6 +1,7 @@
 package encryption
 
 import (
+	"context"
 	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/rand"
@@ -74,6 +75,10 @@ func (i *ClientInstance) Init(nfsPKeysBytes [][]byte, xorMode, seconds uint32, p
 }
 
 func (i *ClientInstance) Handshake(conn net.Conn) (*CommonConn, error) {
+	return i.HandshakeContext(context.Background(), conn)
+}
+
+func (i *ClientInstance) HandshakeContext(ctx context.Context, conn net.Conn) (*CommonConn, error) {
 	if i.NfsPKeys == nil {
 		return nil, errors.New("uninitialized")
 	}
@@ -158,8 +163,14 @@ func (i *ClientInstance) Handshake(conn net.Conn) (*CommonConn, error) {
 			}
 			clientHello = clientHello[l:]
 		}
-		if len(paddingGaps) > i {
-			time.Sleep(paddingGaps[i])
+		if len(paddingGaps) > i && paddingGaps[i] > 0 {
+			timer := time.NewTimer(paddingGaps[i])
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			}
 		}
 	}
 

@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -13,6 +16,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/protocol/group"
 	"github.com/sagernet/sing/common"
+	E "github.com/sagernet/sing/common/exceptions"
 	F "github.com/sagernet/sing/common/format"
 	"github.com/sagernet/sing/common/json/badjson"
 	N "github.com/sagernet/sing/common/network"
@@ -252,10 +256,66 @@ func parseDelayTestTimeout(raw string) time.Duration {
 	return time.Duration(timeout) * time.Millisecond
 }
 
+func isDisallowedDelayTestHost(host string) bool {
+	return host == "localhost" ||
+		strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") ||
+		strings.HasSuffix(host, ".internal")
+}
+
+func validateDelayTestURL(ctx context.Context, rawURL string, server *Server, checkDirectDNS bool) error {
+	if rawURL == "" {
+		return nil
+	}
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" || trimmed != rawURL {
+		return E.New("invalid delay test url")
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] <= 0x20 || trimmed[i] == 0x7f {
+			return E.New("invalid control characters in delay test url")
+		}
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed == nil {
+		return E.New("invalid delay test url: ", err)
+	}
+	if !strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https") {
+		return E.New("delay test url must use http or https")
+	}
+	if parsed.User != nil {
+		return E.New("delay test url must not contain credentials")
+	}
+	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+	if host == "" {
+		return E.New("delay test url missing host")
+	}
+	if isDisallowedDelayTestHost(host) {
+		return E.New("delay test url host is not allowed: ", host)
+	}
+	if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+		if isDisallowedExternalUIIP(ip) {
+			return E.New("delay test url IP is not publicly routable: ", host)
+		}
+		return nil
+	}
+	if checkDirectDNS && server != nil {
+		if _, err := server.resolvePublicHostIPs(ctx, host); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func getProxyDelay(server *Server) func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Context().Err() != nil {
+			render.Status(r, http.StatusGatewayTimeout)
+			render.JSON(w, r, ErrRequestTimeout)
+			return
+		}
 		query := r.URL.Query()
-		url := query.Get("url")
+		testURL := query.Get("url")
 		timeout := parseDelayTestTimeout(query.Get("timeout"))
 
 		proxy := r.Context().Value(CtxKeyProxy).(adapter.Outbound)
@@ -270,7 +330,13 @@ func getProxyDelay(server *Server) func(w http.ResponseWriter, r *http.Request) 
 		ctx, cancel := context.WithTimeout(r.Context(), timeout)
 		defer cancel()
 
-		delay, err := urltest.URLTest(ctx, url, targetProxy)
+		if validateErr := validateDelayTestURL(ctx, testURL, server, targetProxy.Type() == C.TypeDirect); validateErr != nil {
+			render.Status(r, http.StatusBadRequest)
+			render.JSON(w, r, newError(validateErr.Error()))
+			return
+		}
+
+		delay, err := urltest.URLTest(ctx, testURL, targetProxy)
 		defer func() {
 			if realTag == "" {
 				return

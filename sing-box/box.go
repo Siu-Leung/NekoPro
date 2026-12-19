@@ -342,6 +342,17 @@ func New(options Options) (*Box, error) {
 			return nil, E.Cause(err, "initialize service[", i, "]")
 		}
 	}
+	var initSuccess bool
+	defer func() {
+		if initSuccess {
+			return
+		}
+		for _, ob := range outboundManager.Outbounds() {
+			if closer, ok := ob.(io.Closer); ok {
+				_ = closer.Close()
+			}
+		}
+	}()
 	for i, outboundOptions := range options.Outbounds {
 		var tag string
 		if outboundOptions.Tag != "" {
@@ -475,6 +486,7 @@ func New(options Options) (*Box, error) {
 	if err != nil {
 		return nil, E.Cause(err, "initialize router")
 	}
+	initSuccess = true
 	return &Box{
 		network:             networkManager,
 		endpoint:            endpointManager,

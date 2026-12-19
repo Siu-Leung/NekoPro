@@ -44,6 +44,7 @@ type queryMultiplexerOptions struct {
 	retryReadError bool
 	probeReuse     bool
 	tcpKeepalive   bool
+	idleTimeout    time.Duration
 }
 
 type queryMultiplexer struct {
@@ -498,6 +499,9 @@ func (m *queryMultiplexer) dialConn(ctx context.Context) (*multiplexConn, error)
 	if m.options.tcpKeepalive {
 		mConn.keepaliveTimeout.Store(int64(defaultTCPKeepaliveTimeout))
 		mConn.expiresAt.Store(monotonicNow() + int64(defaultTCPKeepaliveTimeout))
+	} else if m.options.idleTimeout > 0 {
+		mConn.keepaliveTimeout.Store(int64(m.options.idleTimeout))
+		mConn.expiresAt.Store(monotonicNow() + int64(m.options.idleTimeout))
 	}
 	return mConn, nil
 }

@@ -3,9 +3,14 @@ package quic
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/sagernet/quic-go"
 	"github.com/sagernet/quic-go/http3"
@@ -28,7 +33,10 @@ import (
 	mDNS "github.com/miekg/dns"
 )
 
-var _ adapter.DNSTransport = (*HTTP3Transport)(nil)
+var (
+	_ adapter.DNSTransport         = (*HTTP3Transport)(nil)
+	_ adapter.IdleConnectionKeeper = (*HTTP3Transport)(nil)
+)
 
 func RegisterHTTP3Transport(registry *dns.TransportRegistry) {
 	dns.RegisterTransport[option.RemoteHTTPSDNSServerOptions](registry, C.DNSTypeHTTP3, NewHTTP3)
@@ -36,14 +44,19 @@ func RegisterHTTP3Transport(registry *dns.TransportRegistry) {
 
 type HTTP3Transport struct {
 	dns.TransportAdapter
-	logger          logger.ContextLogger
-	dialer          N.Dialer
-	destination     *url.URL
-	headers         http.Header
-	serverAddr      M.Socksaddr
-	tlsConfig       tls.Config
-	transportAccess sync.Mutex
-	transport       *http3.Transport
+	logger            logger.ContextLogger
+	dialer            N.Dialer
+	destination       *url.URL
+	headers           http.Header
+	serverAddr        M.Socksaddr
+	tlsConfig         tls.Config
+	disableKeepIdle   atomic.Bool
+	transportAccess   sync.Mutex
+	transport         *http3.Transport
+	transportInFlight map[*http3.Transport]int
+	retiredTransports map[*http3.Transport]struct{}
+	transportResetAt  time.Time
+	explicitResetGen  uint64
 }
 
 func NewHTTP3(ctx context.Context, logger log.ContextLogger, tag string, options option.RemoteHTTPSDNSServerOptions) (adapter.DNSTransport, error) {
@@ -117,6 +130,7 @@ func (t *HTTP3Transport) newTransport() *http3.Transport {
 	return &http3.Transport{
 		QUICConfig: &quic.Config{
 			InitialPacketSize: 1200,
+			KeepAlivePeriod:   quicDNSKeepAlivePeriod,
 		},
 		Dial: func(ctx context.Context, _ string, _ *tls.STDConfig, cfg *quic.Config) (*quic.Conn, error) {
 			conn, dialErr := t.dialer.DialContext(ctx, N.NetworkUDP, t.serverAddr)
@@ -144,21 +158,151 @@ func (t *HTTP3Transport) Start(stage adapter.StartStage, scope *adapter.Scope) e
 		return nil
 	}
 	scope.Add(func() error {
-		t.transportAccess.Lock()
-		defer t.transportAccess.Unlock()
-		return t.transport.Close()
+		t.Reset()
+		return nil
 	})
 	return dialer.InitializeDetour(t.dialer)
 }
 
+func (t *HTTP3Transport) replaceTransportLocked() *http3.Transport {
+	oldTransport := t.transport
+	t.transport = t.newTransport()
+	t.transportResetAt = time.Now()
+	return oldTransport
+}
+
 func (t *HTTP3Transport) Reset() {
 	t.transportAccess.Lock()
+	t.explicitResetGen++
+	oldTransport := t.replaceTransportLocked()
+	toClose := make([]*http3.Transport, 0, 1+len(t.retiredTransports))
+	if oldTransport != nil {
+		toClose = append(toClose, oldTransport)
+	}
+	for retired := range t.retiredTransports {
+		toClose = append(toClose, retired)
+	}
+	t.retiredTransports = nil
+	t.transportAccess.Unlock()
+	for _, tr := range toClose {
+		_ = tr.Close()
+	}
+}
+
+func (t *HTTP3Transport) SetKeepIdleConnections(keep bool) {
+	t.disableKeepIdle.Store(!keep)
+	if !keep {
+		t.CloseIdleConnections()
+	}
+}
+
+func (t *HTTP3Transport) CloseIdleConnections() {
+	t.transportAccess.Lock()
+	toCloseIdle := make([]*http3.Transport, 0, 1+len(t.retiredTransports))
+	if t.transport != nil {
+		toCloseIdle = append(toCloseIdle, t.transport)
+	}
+	for retired := range t.retiredTransports {
+		toCloseIdle = append(toCloseIdle, retired)
+	}
+	t.transportAccess.Unlock()
+	for _, tr := range toCloseIdle {
+		tr.CloseIdleConnections()
+	}
+}
+
+func (t *HTTP3Transport) retireTransport(usedTransport *http3.Transport, startAt time.Time) {
+	if usedTransport == nil {
+		return
+	}
+	t.transportAccess.Lock()
+	var oldTransport *http3.Transport
+	var closeOldNow bool
+	if t.transport == usedTransport && !t.transportResetAt.After(startAt) {
+		oldTransport = t.replaceTransportLocked()
+		if t.transportInFlight[oldTransport] == 0 {
+			delete(t.transportInFlight, oldTransport)
+			closeOldNow = true
+		} else {
+			if t.retiredTransports == nil {
+				t.retiredTransports = make(map[*http3.Transport]struct{})
+			}
+			t.retiredTransports[oldTransport] = struct{}{}
+		}
+	}
+	t.transportAccess.Unlock()
+	if oldTransport != nil {
+		if closeOldNow {
+			_ = oldTransport.Close()
+		} else {
+			oldTransport.CloseIdleConnections()
+		}
+	}
+}
+
+func (t *HTTP3Transport) releaseInFlight(tr *http3.Transport) {
+	t.transportAccess.Lock()
+	remaining := 0
+	if t.transportInFlight != nil {
+		if count := t.transportInFlight[tr]; count > 1 {
+			remaining = count - 1
+			t.transportInFlight[tr] = remaining
+		} else {
+			delete(t.transportInFlight, tr)
+		}
+	}
+	_, trackedRetired := t.retiredTransports[tr]
+	retired := t.transport != tr
+	closeFully := false
+	if retired && remaining == 0 {
+		delete(t.retiredTransports, tr)
+		closeFully = trackedRetired
+	}
+	t.transportAccess.Unlock()
+	if closeFully {
+		_ = tr.Close()
+		return
+	}
+	if retired || t.disableKeepIdle.Load() {
+		tr.CloseIdleConnections()
+	}
+}
+
+func isStaleHTTP3Error(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) || isQUICRetryError(err)
+}
+
+func (t *HTTP3Transport) wasExplicitlyReset(startResetGen uint64) bool {
+	t.transportAccess.Lock()
 	defer t.transportAccess.Unlock()
-	t.transport.Close()
-	t.transport = t.newTransport()
+	return t.explicitResetGen != startResetGen
 }
 
 func (t *HTTP3Transport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		startAt := time.Now()
+		response, usedTransport, startResetGen, err := t.exchange(ctx, message)
+		if err == nil {
+			if t.disableKeepIdle.Load() {
+				t.CloseIdleConnections()
+			}
+			return response, nil
+		}
+		if errors.Is(err, context.DeadlineExceeded) || shouldInvalidateQUICConn(err) {
+			t.retireTransport(usedTransport, startAt)
+		} else if attempt == 0 && ctx.Err() == nil && isStaleHTTP3Error(err) && !t.wasExplicitlyReset(startResetGen) {
+			t.retireTransport(usedTransport, startAt)
+			continue
+		}
+		if t.disableKeepIdle.Load() {
+			t.CloseIdleConnections()
+		}
+		return nil, err
+	}
+	return nil, context.Canceled
+}
+
+func (t *HTTP3Transport) exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, *http3.Transport, uint64, error) {
 	exMessage := message.Copy()
 	exMessage.Id = 0
 	exMessage.Compress = true
@@ -166,29 +310,41 @@ func (t *HTTP3Transport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS
 	rawMessage, err := exMessage.PackBuffer(requestBuffer.FreeBytes())
 	if err != nil {
 		requestBuffer.Release()
-		return nil, err
+		return nil, nil, 0, err
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, t.destination.String(), bytes.NewReader(rawMessage))
+	// Clone into an owned slice before releasing requestBuffer so async HTTP/3
+	// request body writes never race with pooled buffer reuse on early return.
+	payload := bytes.Clone(rawMessage)
+	requestBuffer.Release()
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, t.destination.String(), bytes.NewReader(payload))
 	if err != nil {
-		requestBuffer.Release()
-		return nil, err
+		return nil, nil, 0, err
 	}
 	request.Header = t.headers.Clone()
 	request.Header.Set("Content-Type", transport.MimeType)
 	request.Header.Set("Accept", transport.MimeType)
 	t.transportAccess.Lock()
+	if t.transport == nil {
+		t.transport = t.newTransport()
+	}
 	currentTransport := t.transport
+	startResetGen := t.explicitResetGen
+	if t.transportInFlight == nil {
+		t.transportInFlight = make(map[*http3.Transport]int)
+	}
+	t.transportInFlight[currentTransport]++
 	t.transportAccess.Unlock()
+	defer t.releaseInFlight(currentTransport)
 	response, err := currentTransport.RoundTrip(request)
-	requestBuffer.Release()
 	if err != nil {
-		return nil, err
+		return nil, currentTransport, startResetGen, err
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return nil, E.New("unexpected status: ", response.Status)
+		return nil, currentTransport, startResetGen, E.New("unexpected status: ", response.Status)
 	}
-	return transport.ReadDNSResponseMessage(response)
+	responseMessage, err := transport.ReadDNSResponseMessage(response)
+	return responseMessage, currentTransport, startResetGen, err
 }
 
 func (t *HTTP3Transport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {

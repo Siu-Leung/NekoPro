@@ -210,7 +210,10 @@ func buildMetadata(network C.NetWork, destination M.Socksaddr) *C.Metadata {
 	return meta
 }
 
-var _ adapter.InterfaceUpdateListener = (*Outbound)(nil)
+var (
+	_ adapter.InterfaceUpdateListener = (*Outbound)(nil)
+	_ adapter.IdleConnectionKeeper    = (*Outbound)(nil)
+)
 
 func (h *Outbound) dialContext(lease *mihomo_adapter.Lease) context.Context {
 	if !h.early {
@@ -225,6 +228,10 @@ func (h *Outbound) dialContext(lease *mihomo_adapter.Lease) context.Context {
 }
 
 func (h *Outbound) InterfaceUpdated(context.Context) { h.pool.Reset() }
+
+func (h *Outbound) SetKeepIdleConnections(keep bool) { h.pool.SetKeepIdleConnections(keep) }
+
+func (h *Outbound) CloseIdleConnections() { h.pool.CloseIdle() }
 
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	ctx, metadata := adapter.ExtendContext(ctx)
@@ -391,6 +398,9 @@ func (r *singBoxMieruResolver) LookupIP(ctx context.Context, network, host strin
 func mieruHandshakeFailure(err error) bool {
 	if err == nil {
 		return false
+	}
+	if errors.Is(err, outbound.ErrMieruHandshakeFailure) {
+		return true
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "failed to read socks5 connection response from the server:") &&

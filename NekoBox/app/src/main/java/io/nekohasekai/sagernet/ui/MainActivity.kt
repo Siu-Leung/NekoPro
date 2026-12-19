@@ -590,16 +590,18 @@ class MainActivity : ThemedActivity(),
     }
 
     override fun cbSelectorUpdate(id: Long) {
-        val refreshIds = UiSelectedProfileTracker.onProfileSelected(id, DataStore.selectedProxy)
-        DataStore.selectedProxy = id
-        DataStore.currentProfile = id
-        runOnUiThread {
-            notifyConfigurationSurgeHeader()
-            if (DataStore.serviceState.connected) {
-                retainedConfigurationFragment()?.onActiveNodeConnectedRefreshIp()
-            }
-        }
         runOnDefaultDispatcher {
+            val latestSelected = DataStore.selectedProxy
+            if (latestSelected > 0L && latestSelected != id) {
+                return@runOnDefaultDispatcher
+            }
+            val refreshIds = UiSelectedProfileTracker.onProfileSelected(id, latestSelected)
+            onMainDispatcher {
+                notifyConfigurationSurgeHeader()
+                if (DataStore.serviceState.connected) {
+                    retainedConfigurationFragment()?.onActiveNodeConnectedRefreshIp()
+                }
+            }
             refreshIds.forEach { profileId ->
                 ProfileManager.postUpdate(profileId, true)
             }

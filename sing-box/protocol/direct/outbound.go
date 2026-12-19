@@ -109,30 +109,39 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	return nil
 }
 
+type myInterfacePrefixProvider interface {
+	MyInterfacePrefixes() []netip.Prefix
+}
+
 func (h *Outbound) fetchMyAddresses() {
 	interfaceMonitor := h.network.InterfaceMonitor()
 	if interfaceMonitor == nil {
-		return
-	}
-	myInterfaceNames := interfaceMonitor.MyInterfaces()
-	if len(myInterfaceNames) == 0 {
 		return
 	}
 	var (
 		myAddresses []netip.Prefix
 		found       bool
 	)
-	for _, myInterfaceName := range myInterfaceNames {
+	appendPrefix := func(prefix netip.Prefix) {
+		if prefix.Addr().Is6() && prefix.Addr().IsLinkLocalUnicast() {
+			prefix = netip.PrefixFrom(prefix.Addr(), prefix.Addr().BitLen())
+		}
+		myAddresses = append(myAddresses, prefix)
+	}
+	if provider, ok := interfaceMonitor.(myInterfacePrefixProvider); ok {
+		for _, prefix := range provider.MyInterfacePrefixes() {
+			found = true
+			appendPrefix(prefix)
+		}
+	}
+	for _, myInterfaceName := range interfaceMonitor.MyInterfaces() {
 		myInterface, err := h.network.InterfaceFinder().ByName(myInterfaceName)
 		if err != nil {
 			continue
 		}
 		found = true
 		for _, prefix := range myInterface.Addresses {
-			if prefix.Addr().Is6() && prefix.Addr().IsLinkLocalUnicast() {
-				prefix = netip.PrefixFrom(prefix.Addr(), prefix.Addr().BitLen())
-			}
-			myAddresses = append(myAddresses, prefix)
+			appendPrefix(prefix)
 		}
 	}
 	if !found {

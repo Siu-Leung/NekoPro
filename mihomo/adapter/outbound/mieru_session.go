@@ -3,7 +3,9 @@ package outbound
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"time"
@@ -15,6 +17,11 @@ import (
 	"github.com/enfein/mieru/v3/pkg/appctl/appctlpb"
 	"github.com/enfein/mieru/v3/pkg/protocol"
 )
+
+// ErrMieruHandshakeFailure marks a transport-level failure during Mieru SOCKS5
+// reply exchange (timeout/EOF) as distinct from an explicit SOCKS5 reply code
+// or caller cancellation.
+var ErrMieruHandshakeFailure = errors.New("mieru handshake failure")
 
 type mieruHandshakeKey struct{}
 
@@ -100,16 +107,24 @@ func exchangeMieruReply(ctx context.Context, conn net.Conn, payload []byte) erro
 	if err != nil {
 		err = fmt.Errorf("failed to write socks5 connection request to the server: %w", err)
 	} else if err = reply.ReadFromSocks5(conn); err != nil {
-		err = fmt.Errorf("failed to read socks5 connection response from the server: %w", err)
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, context.DeadlineExceeded) ||
+			strings.HasSuffix(err.Error(), "TIMEOUT") || strings.HasSuffix(err.Error(), "EOF") {
+			err = fmt.Errorf("failed to read socks5 connection response from the server: %w: %w", ErrMieruHandshakeFailure, err)
+		} else {
+			err = fmt.Errorf("failed to read socks5 connection response from the server: %w", err)
+		}
 	} else if reply.Reply != constant.Socks5ReplySuccess {
 		err = fmt.Errorf("server returned socks5 error code %d", reply.Reply)
 	}
 	stopped := stop()
-	if ctx.Err() != nil {
-		return ctx.Err()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if errors.Is(ctxErr, context.DeadlineExceeded) {
+			return fmt.Errorf("failed to read socks5 connection response from the server: %w: %w", ErrMieruHandshakeFailure, ctxErr)
+		}
+		return ctxErr
 	}
 	if !stopped || timeout.Err() != nil {
-		return fmt.Errorf("failed to read socks5 connection response from the server: %w", context.DeadlineExceeded)
+		return fmt.Errorf("failed to read socks5 connection response from the server: %w: %w", ErrMieruHandshakeFailure, context.DeadlineExceeded)
 	}
 	return err
 }

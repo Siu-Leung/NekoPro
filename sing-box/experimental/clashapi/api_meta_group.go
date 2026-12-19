@@ -85,12 +85,22 @@ func getGroup(server *Server) func(w http.ResponseWriter, r *http.Request) {
 
 func getGroupDelay(server *Server) func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Context().Err() != nil {
+			render.Status(r, http.StatusGatewayTimeout)
+			render.JSON(w, r, ErrRequestTimeout)
+			return
+		}
 		name := r.Context().Value(CtxKeyProxyName).(string)
 		query := r.URL.Query()
-		url := query.Get("url")
+		testURL := query.Get("url")
 		timeout := parseDelayTestTimeout(query.Get("timeout"))
 		ctx, cancel := context.WithTimeout(r.Context(), timeout)
 		defer cancel()
+		if err := validateDelayTestURL(ctx, testURL, server, false); err != nil {
+			render.Status(r, http.StatusBadRequest)
+			render.JSON(w, r, newError(err.Error()))
+			return
+		}
 		var err error
 
 		if name == "GLOBAL" {
@@ -101,7 +111,7 @@ func getGroupDelay(server *Server) func(w http.ResponseWriter, r *http.Request) 
 				}
 				return it
 			}))
-			result := group.URLTestOutbounds(ctx, server.outbound, server.urlTestHistory, server.logger, outbounds, url, 0, true)
+			result := group.URLTestOutbounds(ctx, server.outbound, server.urlTestHistory, server.logger, outbounds, testURL, 0, true)
 			render.JSON(w, r, result)
 			return
 		}
@@ -122,7 +132,17 @@ func getGroupDelay(server *Server) func(w http.ResponseWriter, r *http.Request) 
 				itOutbound, _ := server.outbound.Outbound(it)
 				return itOutbound
 			}))
-			result = group.URLTestOutbounds(ctx, server.outbound, server.urlTestHistory, server.logger, outbounds, url, 0, true)
+			for _, member := range outbounds {
+				if member.Type() == C.TypeDirect {
+					if validateErr := validateDelayTestURL(ctx, testURL, server, true); validateErr != nil {
+						render.Status(r, http.StatusBadRequest)
+						render.JSON(w, r, newError(validateErr.Error()))
+						return
+					}
+					break
+				}
+			}
+			result = group.URLTestOutbounds(ctx, server.outbound, server.urlTestHistory, server.logger, outbounds, testURL, 0, true)
 		}
 
 		if err != nil {

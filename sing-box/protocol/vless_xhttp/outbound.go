@@ -502,9 +502,16 @@ func (d vlessXHTTPDialer) ListenPacket(ctx context.Context, destination M.Socksa
 	return nil, os.ErrInvalid
 }
 
-var _ adapter.InterfaceUpdateListener = (*Outbound)(nil)
+var (
+	_ adapter.InterfaceUpdateListener = (*Outbound)(nil)
+	_ adapter.IdleConnectionKeeper    = (*Outbound)(nil)
+)
 
 func (h *Outbound) InterfaceUpdated(context.Context) { h.pool.Reset() }
+
+func (h *Outbound) SetKeepIdleConnections(keep bool) { h.pool.SetKeepIdleConnections(keep) }
+
+func (h *Outbound) CloseIdleConnections() { h.pool.CloseIdle() }
 
 func (h *Outbound) createProxy(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
 	meta := &C.Metadata{

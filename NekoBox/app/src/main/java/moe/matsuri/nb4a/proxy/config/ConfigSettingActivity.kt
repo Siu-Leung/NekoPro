@@ -40,6 +40,12 @@ class ConfigSettingActivity :
 
     private lateinit var editConfigPreference: EditConfigPreference
 
+    override fun onConfigEdited(key: String) {
+        if (::editConfigPreference.isInitialized) {
+            editConfigPreference.notifyChanged()
+        }
+    }
+
     override fun PreferenceFragmentCompat.createPreferences(
         savedInstanceState: Bundle?,
         rootKey: String?,
@@ -47,6 +53,7 @@ class ConfigSettingActivity :
         addPreferencesFromResource(R.xml.config_preferences)
 
         editConfigPreference = findPreference(Key.SERVER_CONFIG)!!
+        editConfigPreference.onLaunchEditor = { launchConfigEditor(it) }
     }
 
     override fun onResume() {

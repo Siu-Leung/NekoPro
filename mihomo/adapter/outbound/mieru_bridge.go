@@ -2,6 +2,7 @@ package outbound
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -199,7 +200,7 @@ func (c *mieruEarlyConn) handshake(b []byte) (n int, first bool) {
 			c.timer = nil
 		}
 		if ctx.Err() != nil {
-			c.err = context.DeadlineExceeded
+			c.err = fmt.Errorf("failed to read socks5 connection response from the server: %w: %w", ErrMieruHandshakeFailure, context.DeadlineExceeded)
 		}
 		_ = c.Conn.SetReadDeadline(c.readDeadline)
 		c.mu.Unlock()

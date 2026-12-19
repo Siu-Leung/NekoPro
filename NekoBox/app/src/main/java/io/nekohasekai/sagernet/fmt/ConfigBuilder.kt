@@ -200,9 +200,9 @@ fun buildConfig(
                 enabled = true
                 store_fakeip = useFakeDns
                 path = "cache.db"
-                // WHY: Keying cache_id by groupId preserves 198.18.0.0/15 FakeIP -> domain records
-                // when switching between standalone profiles in the same group while isolating groups.
-                cache_id = "group-${if (buildSelector) group!!.id else proxy.groupId}"
+                // WHY: Android netd and apps cache 198.18.0.0/15 / fc00::/18 FakeIP answers
+                // globally; sharing a single FakeIP cache bucket across groups avoids
+                // `missing fakeip record` and cross-domain SNI mismatches on group switches.
             }
         }
 
@@ -234,6 +234,8 @@ fun buildConfig(
                 else -> null
             }
         }
+
+        val directDnsStrategy = autoDnsDomainStrategy(SingBoxOptionsUtil.domainStrategy("dns-direct"))
 
         inbounds = mutableListOf()
 
@@ -277,7 +279,12 @@ fun buildConfig(
         // init routing object
         route = RouteOptions().apply {
             auto_detect_interface = true
-            default_domain_resolver = "dns-direct"
+            val defaultResolver = buildDefaultDomainResolverOption(directDnsStrategy)
+            if (defaultResolver is String) {
+                default_domain_resolver = defaultResolver
+            } else {
+                _hack_config_map["default_domain_resolver"] = defaultResolver
+            }
             // WireGuard is an endpoint since 1.13; without route.final the
             // default outbound falls back to the first *outbound* (direct),
             // so a WireGuard-only profile would leak all traffic direct.
@@ -527,18 +534,13 @@ fun buildConfig(
                             _hack_config_map["udp_over_tcp"] = true
                         }
 
-                        // Omit domain_strategy on non-dialer custom outbounds (selector/urltest/block/direct/dns)
-                        // and when blank to avoid sing-box 1.14 unknown/deprecated field rejections.
-                        if (!isNonDialerCustom && !forTest && defaultServerDomainStrategy.isNotEmpty()) {
-                            _hack_config_map["domain_strategy"] = defaultServerDomainStrategy
-                        }
-
                         // Use the same group resolver for native, bridged, and test dialers.
                         // A pinned export address no longer needs the resolver or its private URL.
+                        var boundGroupResolverTag: String? = null
                         if (groupNodeDnsList.isNotEmpty() && !proxyEntity.needExternal() &&
                             !isNonDialerCustom && !hasExplicitCustomDomainResolver && (!forExport || entryIsDomain)
                         ) {
-                            val boundTag = try {
+                            boundGroupResolverTag = try {
                                 val primaryTag = groupNodeDnsPlan.bind(
                                     proxyEntity.groupId,
                                     groupNodeDnsList,
@@ -557,7 +559,20 @@ fun buildConfig(
                             } catch (_: IllegalArgumentException) {
                                 throw IllegalArgumentException(app.getString(R.string.group_node_dns_invalid))
                             }
-                            _hack_config_map["domain_resolver"] = boundTag
+                        }
+
+                        // Emit sing-box 1.14 domain_resolver instead of deprecated domain_strategy;
+                        // leave unset when server strategy is "auto" ("") so route.default_domain_resolver
+                        // (and ipv6Mode) applies without forcing prefer_ipv4.
+                        if (!isNonDialerCustom && !hasExplicitCustomDomainResolver) {
+                            if (!forTest && defaultServerDomainStrategy.isNotEmpty()) {
+                                _hack_config_map["domain_resolver"] = mapOf(
+                                    "server" to (boundGroupResolverTag ?: "dns-direct"),
+                                    "strategy" to defaultServerDomainStrategy,
+                                )
+                            } else if (boundGroupResolverTag != null) {
+                                _hack_config_map["domain_resolver"] = boundGroupResolverTag
+                            }
                         }
 
                         _hack_config_map["tag"] = tagOut
@@ -1602,6 +1617,16 @@ internal fun buildPrivatePtrDnsRule(): DNSRule_DefaultOptions = DNSRule_DefaultO
     action = "predefined"
     rcode = "NXDOMAIN"
 }
+
+internal fun buildDefaultDomainResolverOption(directDnsStrategy: String?): Any =
+    if (!directDnsStrategy.isNullOrEmpty()) {
+        mapOf(
+            "server" to "dns-direct",
+            "strategy" to directDnsStrategy,
+        )
+    } else {
+        "dns-direct"
+    }
 
 internal fun assembleRuntimeDnsRules(
     groupNodeDnsRules: List<DNSRule_DefaultOptions>,

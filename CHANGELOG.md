@@ -2,6 +2,36 @@
 
 本文件归档 **NekoPro** 历次版本的完整改动日志。当前最新正式版说明亦可参见 [`README.md`](README.md)。
 
+### v1.5.9 正式版改动日志
+
+- **纯蜂窝网与切节点稳定性**：将 `:bg` 服务的冷启动、切节点与 Doze 休眠唤醒重活全面移至后台 IO 线程，`DefaultNetworkListener` 改用独立 `HandlerThread` 并在建 TUN 前后主动探测同步底层物理网络；重载改为就地保留前台通知以消除 Android 12–15 后台拉起异常，修复快速连续切节点及异步回声导致的选择覆写与卡死。
+- **网络切换与连接中断**：过滤链路本地/回环及禁用 IPv6 时的地址变更，避免蜂窝网 IPv6 SLAAC 临时地址触发全量清流风暴，同时确保断网恢复同 PDN 时清理半开死链；路由在途拨号绑定至 `Selector` / `URLTest` 中断组，切节点立即取消旧拨号，移除 WebSocket 关闭时的 15 秒同步阻塞写。
+- **DoH / DoQ / DoH3 / FakeIP 与 DNS 策略**：DoH HTTP/2 补齐 15s 空闲心跳与 5s Ping 超时，死链 EOF 自动触发一次快速重试（显式关闭/重置仍立即中止）；DoQ / DoH3 补齐保活与空闲清理，UDP 复用器加入 30s 空闲超时；默认直连 DNS 升级为阿里 + 腾讯双 DoH（`223.5.5.5` + `1.12.12.12`），新增「直连 DNS 允许回退系统 DNS」可选开关；FakeIP 取消按分组 `cache_id` 隔离并缩短应答 TTL 至 5s，切节点同步清理 detour DNS 缓存，直连 DNS 策略通过 `route.default_domain_resolver` 生效，状态栏连接测试预算提升至 8s。
+- **Go 双内核协议与安全加固**：修复 `libcore` SOCKS5 跨源重定向及 Clash API 延迟测试 / 外部 UI 下载的 SSRF 校验缺口；修复 Mihomo XHTTP / MASQUE / Mieru / VLESS Vision & Encryption / REALITY 及 `sing-box` `v2raygrpc` / `v2rayquic` / `ssh` / `tfo` / `trafficcontrol` 等数据竞争与句柄泄漏；升级 `github.com/gobwas/ws` 至 `v1.6.0` 修复 `GO-2026-7150`。
+- **订阅、配置与发布验证**：订阅刷新新增端点指纹二次匹配，节点改名自动保留原 ID 不再破坏前置/落地代理引用，分组列表高亮前置/落地代理失效警告；修复 Shadowsocks SIP022 `%3A` 解析、自定义 CA 与证书指纹冲突 fail-closed 校验、备份恢复保留本机 `pluginCertPin:*`、`ConfigEditActivity` `ActivityResult` 回传与 `TileService` 断连重连；更新内置 `sing-geoip`（`20261212`）与 `sing-geosite`（`20261216034132`），并在 CI 中验证从 `v1.5.8` 与 `v1.5.9-rc1` 覆盖升级。
+
+### v1.5.9-rc1 预览版改动日志 (2026-12-17)
+
+- **纯蜂窝网与切节点卡死/断流根治（`F-01` / `F-02` / `F-04` / `F-06` / `F-07` / `F-08`）**：
+  - 将 `:bg` 服务冷启动/切节点/Doze 休眠唤醒中的重活（`Executable.killAll`、`proxy.init`、`startProcesses`、`selectOutbound`、`sleep/wake`）与 `ProxyInstance` 标题查询全部移出 `:bg` 主线程至 `Dispatchers.IO`；`DefaultNetworkListener` 改用独立 `HandlerThread` 并在冷启建 TUN 前后主动探测并同步物理底层网络，消除主线程饿死与 `underlyingNetwork` 为空/陈旧问题。
+  - 修复快速连续切节点与异步 `selector_OnProxySelected` 启动/回声回调互相覆写 `DataStore.selectedProxy` 导致的跨组切换丢失与节点回弹；重载重启改为就地保留前台服务通知，不再先退前台再无保护重拉 `startForegroundService`（消除 Android 12–15 后台 `ForegroundServiceStartNotAllowedException`）。
+  - 过滤链路本地/回环及关闭 IPv6 时的 IPv6 地址，仅在活跃地址被移除或网卡/句柄变更、以及断网恢复同 PDN 时触发 `resetAllConnections(true)` 并加入防抖；运行期断网改传 `setUnderlyingNetworks(emptyArray())`。
+  - `sing-box` 路由派发的在途出站拨号绑定至 `Selector` / `URLTest` 中断组，切换节点立即取消旧拨号（消除 `report handshake success: connection refused` / `endpoint not connected`）；移除 `v2raywebsocket.WebsocketConn.Close()` 15 秒同步阻塞写。
+- **蜂窝网 DoH / DoQ / DoH3 / FakeIP / DNS 策略全面加固（`F-03` / `F-05` / `F-10` / `F-14` / `F-18` / `F-25` / `F-39`）**：
+  - DoH `http2.Transport` 补齐 `ReadIdleTimeout` (15s) + `PingTimeout` (5s) 与 `http.Transport` `IdleConnTimeout` (45s)，死链超时主动关闭旧连接并对复用的陈旧连接 `EOF` 做一次快速重试（显式 `Reset`/`Close` 仍立即中止）；修复 DoH / DoH3 超时取消时的池化缓冲 UAF 数据竞争；DoQ / DoH3 补齐 `KeepAlivePeriod` (15s)、超时失效剔除与 `IdleConnectionKeeper`；UDP DNS 复用器增加 30s 空闲超时。
+  - 默认直连 DNS 升级为阿里 + 腾讯双加密 DoH（`223.5.5.5` + `1.12.12.12`），设置页开放「直连 DNS 允许回退系统 DNS」可选开关，状态栏连接测速预算提升至 8s。
+  - FakeIP `cache_file` 取消按分组 `cache_id` 隔离并缩短 FakeIP 应答 TTL 至 5s，切换 IPv6 模式按地址族独立清理，根治跨组切换 `missing fakeip record`；`Selector` / `URLTest` 切换同步 `Reset()` 经其 detour 的远程 DNS 传输并清理 DNS 缓存；直连 DNS 策略（`domain_strategy_for_direct`）正式生效于 `route.default_domain_resolver`，服务器解析策略 `auto` 不再强行覆写为 `prefer_ipv4` 且迁移至 `domain_resolver`。
+- **Go 双内核协议可靠性与安全收口（`F-11`..`F-13` / `F-15` / `F-19`..`F-23` / `F-26`..`F-36` / `F-42`）**：
+  - 修复 `libcore` SOCKS5 跨源重定向 SSRF 校验在 UI 进程（`mainInstance == nil`）Fail-Open 漏洞，改为经 SOCKS5 隧道执行 TCP DNS 校验并 fail-closed 拦截非公网 IP；收紧 Clash API `/proxies/{name}/delay`、`/group/{name}/delay` 与 `downloadExternalUI` detour 分支的 SSRF 校验，移除 `urltest` 15s 硬编码截断并加 `sync.Once` + `DisableKeepAlives`。
+  - 修复 Mihomo XHTTP `packet-up` 缓冲复用竞争、`xhttp.Conn` 读写共用定时器错乱、MASQUE `dialEx` 不可取消阻塞与 `http3.Transport` 泄漏、Mieru 超时/`NO_WAIT` 死链代际轮换失效、VLESS `WriteBuffer` 缓冲泄漏 / `PacketConn` 帧错位 / `vision.Conn` 数据竞争 / `encryption` 不可取消等待、Mihomo/sing-box REALITY fallback 无并发与字节上限及切片越界、双栈/并发拨号输家协程未取消。
+  - 修复 `trafficcontrol.Manager.leave` 与 `/connections` `ClosedAt` 竞争、`v2raygrpc`/`v2rayquic` 持锁忽略 `ctx` 与关闭竞态、TFO `Write`/`Close`/`WriteTo` 竞争、`ssh` 缺 keepalive 死链钉住、QUIC/H3 动态 ECH 拒绝未重试、Android `interfaceMonitorStub` TUN 防回环前缀追踪、测速远程 DNS 排除 `local`/`direct`、`BoxInstance.Close()` 先取消 `baseCtx`、`vless`/`vmess`/`trojan` 拨号失败漏关连接、`v2rayhttp` H2 握手计时器未在 `WroteHeaders` 停止、`URLTest` `uint16` 容差溢出、以及 `v2rayapi`/`clashapi /gc`/`mixed`/`cachefile`/`ResetAllConnections(false)` 边角缺陷；为 `mieru`、`vless_xhttp`、`masque`、`anytls`、`v2raygrpc` 补齐 `IdleConnectionKeeper`。
+- **订阅、分组、协议校验与 Android 基础设施修复（`F-09` / `F-16` / `F-17` / `F-24` / `F-37` / `F-38` / `F-40` / `F-41`）**：
+  - 订阅刷新新增唯一端点指纹二次匹配，节点改名自动保留原 ID 不再破坏前置/落地代理引用；删节点/清分组前先快照活跃服务依赖图，并在分组列表显示前置/落地代理失效告警提示；修复 Shadowsocks SIP022 `%3A` 百分号编码链接解析。
+  - 外部 Hysteria 1（`faketcp`/`wechat-video`）及 V2Ray/TUIC/Hysteria 1&2 同时配置自定义 CA 与 SHA-256 指纹时改为 fail-closed 拒绝，Hysteria 1 UDP 编辑页恢复显示证书指纹输入框；备份恢复保留本机 `pluginCertPin:*` 插件签名固定哈希。
+  - 隔离 `:bg` 按 PID 的 `tmpcfg` 避免冷启动清理竞态；`ServiceStateObserver.stopAndAwait()` 断连时主动重连；`ConfigEditActivity` 通过 `ActivityResult`（超 128 KiB 自动落私有临时文件）回传编辑结果防止后台杀进程丢失自定义 JSON；修复 `TileService` 死亡重连、`triggerFullRestart()` 超时解锁及 `QuickToggleShortcutCreator` 非导出冲突。
+
+欢迎重点在纯蜂窝网与弱网环境下验证连续跨组/组内切换节点、DoH/FakeIP 恢复、后台切网与待机唤醒表现。
+
 ### v1.5.8 正式版改动日志
 
 - **SSH 升级提醒**：使用密码登录的节点需要填写经核实的服务器主机公钥。缺少公钥时提示修正配置，固定规则不会因该错误被跳过。

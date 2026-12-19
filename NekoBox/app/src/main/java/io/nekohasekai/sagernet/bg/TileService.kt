@@ -22,11 +22,12 @@ class TileService : BaseTileService(), SagerConnection.Callback {
         Icon.createWithResource(this, R.drawable.ic_service_active)
     }
     private var tapPending = false
+    private var isListening = false
     @Volatile
     private var currentServiceState: BaseService.State = BaseService.State.Idle
     private var selectorUpdateJob: Job? = null
 
-    private val connection = SagerConnection(SagerConnection.CONNECTION_ID_TILE)
+    private val connection = SagerConnection(SagerConnection.CONNECTION_ID_TILE, listenForDeath = true)
     override fun stateChanged(state: BaseService.State, profileName: String?, msg: String?) {
         currentServiceState = state
         if (state != BaseService.State.Connected) {
@@ -34,6 +35,21 @@ class TileService : BaseTileService(), SagerConnection.Callback {
             selectorUpdateJob = null
         }
         updateTile(state, profileName)
+    }
+
+    override fun onServiceDisconnected() {
+        selectorUpdateJob?.cancel()
+        selectorUpdateJob = null
+        currentServiceState = BaseService.State.Idle
+        updateTile(BaseService.State.Idle, null)
+        if (isListening) {
+            connection.disconnect(this)
+            connection.connect(this, this)
+        }
+    }
+
+    override fun onBinderDied() {
+        onServiceDisconnected()
     }
 
     override fun onServiceConnected(service: ISagerNetService) {
@@ -74,11 +90,13 @@ class TileService : BaseTileService(), SagerConnection.Callback {
 
     override fun onStartListening() {
         super.onStartListening()
+        isListening = true
         if (connection.needsRebind) connection.disconnect(this)
         connection.connect(this, this)
     }
 
     override fun onStopListening() {
+        isListening = false
         tapPending = false
         selectorUpdateJob?.cancel()
         selectorUpdateJob = null

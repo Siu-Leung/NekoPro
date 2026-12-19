@@ -267,15 +267,35 @@ fun triggerFullRestart(ctx: Context) {
             return@runOnDefaultDispatcher
         }
         SagerConnection.restartingApp = true
-        val connection = SagerConnection(SagerConnection.CONNECTION_ID_RESTART_BG)
-        connection.connect(appCtx, RestartCallback {
+        val triggered = java.util.concurrent.atomic.AtomicBoolean(false)
+        val connection = SagerConnection(SagerConnection.CONNECTION_ID_RESTART_BG, listenForDeath = true)
+        connection.connect(appCtx, RestartCallback(
+            onConnected = {
+                if (triggered.compareAndSet(false, true)) {
+                    connection.disconnect(appCtx)
+                    ProcessPhoenix.triggerRebirth(appCtx, Intent(appCtx, MainActivity::class.java))
+                }
+            },
+            onFailed = {
+                if (triggered.compareAndSet(false, true)) {
+                    connection.disconnect(appCtx)
+                    SagerConnection.restartingApp = false
+                }
+            },
+        ))
+        kotlinx.coroutines.delay(5_000L)
+        if (triggered.compareAndSet(false, true)) {
+            Logs.w("Restart bind timed out; restoring normal Binder death recovery")
             connection.disconnect(appCtx)
-            ProcessPhoenix.triggerRebirth(appCtx, Intent(appCtx, MainActivity::class.java))
-        })
+            SagerConnection.restartingApp = false
+        }
     }
 }
 
-private class RestartCallback(val callback: () -> Unit) : SagerConnection.Callback {
+private class RestartCallback(
+    val onConnected: () -> Unit,
+    val onFailed: () -> Unit,
+) : SagerConnection.Callback {
     override fun stateChanged(
         state: BaseService.State,
         profileName: String?,
@@ -284,7 +304,15 @@ private class RestartCallback(val callback: () -> Unit) : SagerConnection.Callba
     }
 
     override fun onServiceConnected(service: ISagerNetService) {
-        callback()
+        onConnected()
+    }
+
+    override fun onServiceDisconnected() {
+        onFailed()
+    }
+
+    override fun onBinderDied() {
+        onFailed()
     }
 }
 

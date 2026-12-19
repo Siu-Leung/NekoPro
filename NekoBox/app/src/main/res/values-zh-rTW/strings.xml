@@ -448,4 +448,8 @@
     <string name="vless_encryption_cleared_for_transport">VLESS 加密僅支援 TCP 或 XHTTP 傳輸，已自動清除。</string>
     <string name="service_previous_session_stopping">上一個連線仍在停止，請稍候再試。</string>
     <string name="route_port_filter_invalid">請輸入有效的目的與來源連接埠（1–65535）或範圍，並用逗號或換行分隔。</string>
+    <string name="direct_dns_system_fallback">直連 DNS 允許回退系統 DNS</string>
+    <string name="direct_dns_system_fallback_sum">加密直連 DNS 無法連線時自動回退至本地/電信商 DNS（可提升行動網路可靠性，但回退時為明文查詢）。</string>
+    <string name="group_missing_chain_proxy">⚠ 前置/落地代理已失效，請重新設定分組</string>
+    <string name="dangling_chain_proxy_warning">提示：已刪除的節點仍被以下分組引用為前置/落地代理：%1$s</string>
 </resources>

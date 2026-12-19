@@ -477,6 +477,10 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
                 } else {
                     // A settings-only import must keep this installation's selections.
                     val localSelections = if (profiles == null) selectionKeys.mapNotNull { dao[it] } else emptyList()
+                    // Always preserve local plugin signing certificate pins across backup restores.
+                    val localPluginCertPins = dao.all().filter {
+                        it.key.startsWith(moe.matsuri.nb4a.plugin.Plugins.KEY_CERT_PIN_PREFIX)
+                    }
                     val incoming = settings.filter { pair ->
                         when (pair.key) {
                             Key.PROFILE_ID, Key.PROFILE_CURRENT -> pair.long?.let { profileIds?.contains(it) } == true
@@ -485,7 +489,7 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
                         }
                     }
                     dao.reset()
-                    dao.insert(incoming + localSelections)
+                    dao.insert(incoming + localSelections + localPluginCertPins)
                 }
             }
         }

@@ -248,6 +248,13 @@ func dialEx(ctx context.Context, conn *http3.ClientConn, template *uritemplate.T
 	if err != nil {
 		return nil, nil, fmt.Errorf("connect-ip: failed to open request stream: %w", err)
 	}
+	cancelStream := func() {
+		rstr.CancelRead(0)
+		rstr.CancelWrite(0)
+		_ = rstr.Close()
+	}
+	stopCancel := context.AfterFunc(ctx, cancelStream)
+	defer stopCancel()
 	if err := rstr.SendRequestHeader(&http.Request{
 		Method: http.MethodConnect,
 		Proto:  requestProtocol,
@@ -255,15 +262,31 @@ func dialEx(ctx context.Context, conn *http3.ClientConn, template *uritemplate.T
 		Header: headers,
 		URL:    u,
 	}); err != nil {
+		cancelStream()
+		if ctx.Err() != nil {
+			return nil, nil, fmt.Errorf("connect-ip: failed to send request: %w", context.Cause(ctx))
+		}
 		return nil, nil, fmt.Errorf("connect-ip: failed to send request: %w", err)
 	}
 	// TODO: optimistically return the connection
 	rsp, err := rstr.ReadResponse()
 	if err != nil {
+		cancelStream()
+		if ctx.Err() != nil {
+			return nil, nil, fmt.Errorf("connect-ip: failed to read response: %w", context.Cause(ctx))
+		}
 		return nil, nil, fmt.Errorf("connect-ip: failed to read response: %w", err)
 	}
 	if rsp.StatusCode < 200 || rsp.StatusCode > 299 {
+		if rsp.Body != nil {
+			_ = rsp.Body.Close()
+		}
+		cancelStream()
 		return nil, rsp, fmt.Errorf("connect-ip: server responded with %d", rsp.StatusCode)
+	}
+	if !stopCancel() {
+		cancelStream()
+		return nil, nil, context.Cause(ctx)
 	}
 	return connectip.NewProxiedConn(rstr), rsp, nil
 }

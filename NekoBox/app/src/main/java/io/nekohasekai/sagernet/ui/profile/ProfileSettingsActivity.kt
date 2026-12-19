@@ -122,6 +122,37 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
 
     open suspend fun validateBeforeSave(): Boolean = true
 
+    protected open fun onConfigEdited(key: String) {}
+
+    private val editConfigLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { (resultCode, data) ->
+        if (resultCode != RESULT_OK) return@registerForActivityResult
+        val parsed = ConfigEditActivity.readResultConfig(data) ?: return@registerForActivityResult
+        runOnDefaultDispatcher {
+            initDone.await()
+            DataStore.profileCacheStore.putString(parsed.first, parsed.second)
+            DataStore.dirty = true
+            onMainDispatcher {
+                if (!isFinishing && !isDestroyed) {
+                    onConfigEdited(parsed.first)
+                }
+            }
+        }
+    }
+
+    protected fun launchConfigEditor(intent: Intent) {
+        editConfigLauncher.launch(intent)
+    }
+
+    internal fun launchConfigEditorForKey(key: String) {
+        editConfigLauncher.launch(
+            Intent(this, ConfigEditActivity::class.java).apply {
+                putExtra("key", key)
+            }
+        )
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putLong(STATE_EDITING_ID, DataStore.editingId)
@@ -431,26 +462,12 @@ abstract class ProfileSettingsActivity<T : AbstractBean>(
             }
 
             R.id.action_custom_outbound_json -> {
-                startActivity(
-                    Intent(
-                        requireContext(),
-                        ConfigEditActivity::class.java
-                    ).apply {
-                        putExtra("key", Key.SERVER_CUSTOM_OUTBOUND)
-                    }
-                )
+                (requireActivity() as ProfileSettingsActivity<*>).launchConfigEditorForKey(Key.SERVER_CUSTOM_OUTBOUND)
                 true
             }
 
             R.id.action_custom_config_json -> {
-                startActivity(
-                    Intent(
-                        requireContext(),
-                        ConfigEditActivity::class.java
-                    ).apply {
-                        putExtra("key", Key.SERVER_CUSTOM)
-                    }
-                )
+                (requireActivity() as ProfileSettingsActivity<*>).launchConfigEditorForKey(Key.SERVER_CUSTOM)
                 true
             }
 

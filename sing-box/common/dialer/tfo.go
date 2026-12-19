@@ -29,6 +29,8 @@ type slowOpenConn struct {
 	create      chan struct{}
 	done        chan struct{}
 	access      sync.Mutex
+	stateAccess sync.Mutex
+	closed      bool
 	closeOnce   sync.Once
 	err         error
 }
@@ -93,28 +95,33 @@ func (c *slowOpenConn) Write(b []byte) (n int, err error) {
 	})
 	if err != nil {
 		c.err = err
-	} else {
-		select {
-		case <-c.done:
-			conn.Close()
-			err = os.ErrClosed
-			c.err = err
-		default:
-			c.conn.Store(conn.(*net.TCPConn))
-		}
+		close(c.create)
+		return 0, err
 	}
-	n = len(b)
+	c.stateAccess.Lock()
+	if c.closed {
+		c.stateAccess.Unlock()
+		_ = conn.Close()
+		c.err = os.ErrClosed
+		close(c.create)
+		return 0, os.ErrClosed
+	}
+	c.conn.Store(conn.(*net.TCPConn))
+	c.stateAccess.Unlock()
 	close(c.create)
-	return
+	return len(b), nil
 }
 
 func (c *slowOpenConn) Close() error {
 	c.closeOnce.Do(func() {
+		c.stateAccess.Lock()
+		c.closed = true
+		conn := c.conn.Load()
+		c.stateAccess.Unlock()
 		close(c.done)
 		c.cancel()
-		conn := c.conn.Load()
 		if conn != nil {
-			conn.Close()
+			_ = conn.Close()
 		}
 	})
 	return nil
@@ -184,9 +191,10 @@ func (c *slowOpenConn) WriteTo(w io.Writer) (n int64, err error) {
 			if c.err != nil {
 				return 0, c.err
 			}
+			conn = c.conn.Load()
 		case <-c.done:
-			return 0, c.err
+			return 0, os.ErrClosed
 		}
 	}
-	return bufio.Copy(w, c.conn.Load())
+	return bufio.Copy(w, conn)
 }

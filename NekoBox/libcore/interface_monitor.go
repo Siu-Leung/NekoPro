@@ -13,9 +13,11 @@ import (
 // Each box owns its monitor. NetworkManager closes it on shutdown and on
 // startup rollback, without affecting a replacement box or a URL test.
 type interfaceMonitorStub struct {
-	mu      sync.RWMutex
-	clients []netip.Addr
-	closed  bool
+	mu           sync.RWMutex
+	clients      []netip.Addr
+	myInterfaces []string
+	myPrefixes   []netip.Prefix
+	closed       bool
 }
 
 func (s *interfaceMonitorStub) setClientAddresses(clients []netip.Addr) {
@@ -32,6 +34,20 @@ func (s *interfaceMonitorStub) clientAddresses() []netip.Addr {
 	return slices.Clone(s.clients)
 }
 
+func (s *interfaceMonitorStub) setMyPrefixes(prefixes []netip.Prefix) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed {
+		s.myPrefixes = slices.Clone(prefixes)
+	}
+}
+
+func (s *interfaceMonitorStub) MyInterfacePrefixes() []netip.Prefix {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return slices.Clone(s.myPrefixes)
+}
+
 func (s *interfaceMonitorStub) Start() error {
 	return nil
 }
@@ -40,6 +56,8 @@ func (s *interfaceMonitorStub) Close() error {
 	s.mu.Lock()
 	s.closed = true
 	s.clients = nil
+	s.myInterfaces = nil
+	s.myPrefixes = nil
 	s.mu.Unlock()
 	return nil
 }
@@ -64,8 +82,19 @@ func (s *interfaceMonitorStub) UnregisterCallback(element *list.Element[tun.Defa
 }
 
 func (s *interfaceMonitorStub) RegisterMyInterface(interfaceName string) {
+	if interfaceName == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || slices.Contains(s.myInterfaces, interfaceName) {
+		return
+	}
+	s.myInterfaces = append(s.myInterfaces, interfaceName)
 }
 
 func (s *interfaceMonitorStub) MyInterfaces() []string {
-	return nil
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return slices.Clone(s.myInterfaces)
 }

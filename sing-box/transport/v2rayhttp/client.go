@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"strings"
@@ -186,11 +187,6 @@ func (c *Client) dialHTTP2(ctx context.Context) (net.Conn, error) {
 	}
 	conn := NewLateHTTPConn(pipeInWriter, cancel)
 	keepSession := adapter.KeepSessionFromContext(ctx)
-	conn.onClose = func() {
-		if c.closeIdle.Load() && !keepSession {
-			CloseIdleConnections(c.transport.Load())
-		}
-	}
 	handshakeTimeout := C.TCPTimeout
 	if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
 		handshakeTimeout = time.Until(deadline)
@@ -200,6 +196,17 @@ func (c *Client) dialHTTP2(ctx context.Context) (net.Conn, error) {
 		handshakeTimedOut.Store(true)
 		cancel()
 	})
+	conn.onClose = func() {
+		handshakeTimer.Stop()
+		if c.closeIdle.Load() && !keepSession {
+			CloseIdleConnections(c.transport.Load())
+		}
+	}
+	request = request.WithContext(httptrace.WithClientTrace(requestCtx, &httptrace.ClientTrace{
+		WroteHeaders: func() {
+			handshakeTimer.Stop()
+		},
+	}))
 	go func() {
 		response, err := c.transport.Load().RoundTrip(request)
 		handshakeTimer.Stop()
