@@ -38,6 +38,14 @@ NekoPro 是一个独立维护、面向 Android 的个人代理客户端开源派
 - 主力推荐：选择 `arm64-v8a` APK。
 - 历史版本完整记录：[`CHANGELOG.md`](CHANGELOG.md)
 
+### v1.5.9 正式版改动日志
+
+- **纯蜂窝网与切节点稳定性**：将 `:bg` 服务的冷启动、切节点与 Doze 休眠唤醒重活全面移至后台 IO 线程，`DefaultNetworkListener` 改用独立 `HandlerThread` 并在建 TUN 前后主动探测同步底层物理网络；重载改为就地保留前台通知以消除 Android 12–15 后台拉起异常，修复快速连续切节点及异步回声导致的选择覆写与卡死。
+- **网络切换与连接中断**：过滤链路本地/回环及禁用 IPv6 时的地址变更，避免蜂窝网 IPv6 SLAAC 临时地址触发全量清流风暴，同时确保断网恢复同 PDN 时清理半开死链；路由在途拨号绑定至 `Selector` / `URLTest` 中断组，切节点立即取消旧拨号，移除 WebSocket 关闭时的 15 秒同步阻塞写。
+- **DoH / DoQ / DoH3 / FakeIP 与 DNS 策略**：DoH HTTP/2 补齐 15s 空闲心跳与 5s Ping 超时，死链 EOF 自动触发一次快速重试（显式关闭/重置仍立即中止）；DoQ / DoH3 补齐保活与空闲清理，UDP 复用器加入 30s 空闲超时；默认直连 DNS 升级为阿里 + 腾讯双 DoH（`223.5.5.5` + `1.12.12.12`），新增「直连 DNS 允许回退系统 DNS」可选开关；FakeIP 取消按分组 `cache_id` 隔离并缩短应答 TTL 至 5s，切节点同步清理 detour DNS 缓存，直连 DNS 策略通过 `route.default_domain_resolver` 生效，状态栏连接测试预算提升至 8s。
+- **Go 双内核协议与安全加固**：修复 `libcore` SOCKS5 跨源重定向及 Clash API 延迟测试 / 外部 UI 下载的 SSRF 校验缺口；修复 Mihomo XHTTP / MASQUE / Mieru / VLESS Vision & Encryption / REALITY 及 `sing-box` `v2raygrpc` / `v2rayquic` / `ssh` / `tfo` / `trafficcontrol` 等数据竞争与句柄泄漏；升级 `github.com/gobwas/ws` 至 `v1.6.0` 修复 `GO-2026-7150`。
+- **订阅、配置与发布验证**：订阅刷新新增端点指纹二次匹配，节点改名自动保留原 ID 不再破坏前置/落地代理引用，分组列表高亮前置/落地代理失效警告；修复 Shadowsocks SIP022 `%3A` 解析、自定义 CA 与证书指纹冲突 fail-closed 校验、备份恢复保留本机 `pluginCertPin:*`、`ConfigEditActivity` `ActivityResult` 回传与 `TileService` 断连重连；更新内置 `sing-geoip`（`20261212`）与 `sing-geosite`（`20261216034132`），并在 CI 中验证从 `v1.5.8` 与 `v1.5.9-rc1` 覆盖升级。
+
 ### v1.5.9-rc1 预览版改动日志 (2026-12-17)
 
 - **纯蜂窝网与切节点卡死/断流根治（`F-01` / `F-02` / `F-04` / `F-06` / `F-07` / `F-08`）**：
