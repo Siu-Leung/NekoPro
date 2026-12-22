@@ -16,12 +16,12 @@ NekoPro 是一个独立维护、面向 Android 的个人代理客户端开源派
 
 ## 主要特性
 
-- 基于上游 [`SagerNet/sing-box`](https://github.com/SagerNet/sing-box) `v1.14.8` 源码集成构建并维护本地适配补丁的核心网络栈（原生 Snell v4–v6 / 原生 AnyTLS / 原生 `uTLS v1.9.0-alpha.1` 与 REALITY 后量子 `X25519MLKEM768` / Typed DNS Schema / 乐观 DNS 缓存 / `quic-go v0.61`；本地补丁清单见 [`docs/VENDORED_PATCHES.md`](docs/VENDORED_PATCHES.md)）
+- 基于上游 [`SagerNet/sing-box`](https://github.com/SagerNet/sing-box) `v1.14.10` 源码集成构建并维护本地适配补丁的核心网络栈（原生 Snell v4–v6 / 原生 AnyTLS / 原生 `uTLS v1.9.0-alpha.1` 与 REALITY 后量子 `X25519MLKEM768` / Typed DNS Schema / 乐观 DNS 缓存 / `quic-go v0.61`；本地补丁清单见 [`docs/VENDORED_PATCHES.md`](docs/VENDORED_PATCHES.md)）
 - 基于上游 [`MetaCubeX/mihomo`](https://github.com/MetaCubeX/mihomo) `v1.19.34+`（同步至上游 `Alpha@5807ee08`）源码集成的协议桥接层（内置 `mieru v3.40.0`、XHTTP HTTP/2 接收窗口扩展与时钟初始化修复、Hysteria UDP 分片重组修复）
 - **MASQUE (CONNECT-IP over HTTP/3 / Cloudflare WARP)** 协议集成
 - **VLESS-XHTTP + REALITY** 完整支持（兼容 `splithttp`、`mode`、`extra` XMUX、自定义证书与 ECH）
 - **Mieru `v3.40.0` 协议内置原生出站**（无需外部 `mieru-plugin`）
-- **Snell 原生集成**（采用上游 `SagerNet/sing-box v1.14.8` 原生 `protocol/snell` 与最新 `SagerNet/sing-snell`，支持 v4/v5 兼容客户端与 v6）
+- **Snell 原生集成**（采用上游 `SagerNet/sing-box v1.14.10` 原生 `protocol/snell` 与最新 `SagerNet/sing-snell`，支持 v4/v5 兼容客户端与 v6）
 - **Juicity 协议原生集成**（升级 `sing-juicity v0.3.1`，支持拥塞控制算法配置）
 - **真·速度测试与五源 BGP/ASN 拓扑探测**（支持按下载/上传速度排序、一键重测失败节点与出入口 IP/服务商持久化展示）
 - **订阅配置文件管理、多格式私有 DoH 提取与候选 UA 智能回退链**
@@ -29,7 +29,7 @@ NekoPro 是一个独立维护、面向 Android 的个人代理客户端开源派
 - IPv4 / IPv6 双栈
 - AnyTLS、VMess、VLESS、Trojan、Shadowsocks、ShadowTLS
 - Hysteria 1/2、TUIC、SSH、SOCKS、WireGuard (Endpoint) 等
-- 带三层免密认证的 Clash API 与双内置离线仪表板（默认 **MetaCubeXD `v1.278.0`** + 一键零重载切换 **Yacd-meta `v0.8.0`**）
+- 带三层免密认证的 Clash API 与双内置离线仪表板（默认 **MetaCubeXD `v1.281.0`** + 一键零重载切换 **Yacd-meta `v0.9.0`**）
 - Android 包名：`moe.nb4a.siu`
 
 ## 当前版本
@@ -37,6 +37,16 @@ NekoPro 是一个独立维护、面向 Android 的个人代理客户端开源派
 - [最新正式版及 APK 下载](https://github.com/Siu-Leung/NekoPro/releases/latest)
 - 主力推荐：选择 `arm64-v8a` APK。
 - 历史版本完整记录：[`CHANGELOG.md`](CHANGELOG.md)
+
+### v1.5.10-rc1 预览版改动日志 (2026-12-22)
+
+- **核心升级 `sing-box 1.14.8 → 1.14.10`（同一稳定分支的补丁版本，配置格式不变）**：合入上游 62 个修复提交，包括 TUN TCP/NAT 连接泄漏与端口耗尽、deadline 定时器导致连接无法释放、全局 logger 驻留、v2ray H2 / gRPC-lite 拨号 goroutine 泄漏与空消息读取、UDP/QUIC 嗅探资源耗尽、WireGuard 被误识别为 BitTorrent、IPv6 `tcp_multi_path` 与 SOCKS5 UDP 中继；同步 `sing-tun` / `sing-quic` / `sing-shadowsocks` / `wireguard-go` 等依赖。路由与 DNS 规则动作开始拒绝未知字段，NekoPro 的 `sniff_override_destination` 补丁已保留并验证。
+- **外部 UI 下载安全**：在 NekoPro 已有的路径穿越/符号链接/体积限制之上，额外合入上游 `filepath.IsLocal` 校验；保留 `sing-anytls v0.0.13`（上游仍为 v0.0.11）与 NekoPro 的缓存数据库锁与损坏恢复逻辑。
+- **Mieru `v3.40.0 → v3.41.0`**：修复 UDP 会话关闭时的数据丢失，优化 UDP 重传与 TCP 分片模式（客户端兼容性不变）。
+- **Mihomo WSS + ECH**：合入上游 `39a03b84`，使用 ECH 时不再改写外层 ClientHello 的 ALPN，仅在 ECH 内层使用 `http/1.1`，指纹更接近真实浏览器。
+- **内置资产**：MetaCubeXD 更新至 `v1.281.0`（保留本机回环 `config.js`），Yacd-meta 更新至 `v0.9.0`（`gh-pages@4ca0ede7`，含两项连接列表显示修复）；`sing-geosite` 更新至 `20261220104844`。
+- **libcore 适配**：实现 sing-box 1.14.10 新增的平台接口；新版 `sing-tun` 会在 VpnService TUN 描述符上探测 `TUNGETIFF` 以自动启用卸载（已核对 Android 8–9 允许应用对 TUN 执行全部 ioctl，Android 10+ 显式放行 `TUNGETIFF`），单元测试改用桩设备。
+- **发布验证**：CI 覆盖升级基线改为上一正式版 `v1.5.9`（另保留 `v1.2.2` / `v1.5.1`）；`VERSION_CODE=100`。
 
 ### v1.5.9 正式版改动日志
 
@@ -191,7 +201,7 @@ NekoPro 是一个独立维护、面向 Android 的个人代理客户端开源派
 
 - 将客户端配置生成迁移至 `sing-box 1.14` Typed DNS Schema、Endpoint 模型与新版路由/嗅探结构，支持按订阅组隔离的 `domain_resolver` 与有序 `fallback` DNS 传输。
 - 直接采用上游原生 `sing-snell`（Snell v4–v6）与 `sing-anytls` 出站实现，并通过 `mihomo_adapter` 桥接 VLESS-XHTTP、MASQUE (Cloudflare WARP) 与内置 Mieru 出站（统一接入 Android VPN `protect` 与出站级严格 DNS 解析）。
-- Clash API 仅监听本机回环地址，使用安装级随机 Secret，提供三层免密认证（同源 `HttpOnly` Cookie + `Document-Start` 脚本预注入 + CSRF 校验）与双内置离线仪表板（MetaCubeXD `v1.278.0` / Yacd-meta `v0.8.0`，独立子路由零重载秒切）。
+- Clash API 仅监听本机回环地址，使用安装级随机 Secret，提供三层免密认证（同源 `HttpOnly` Cookie + `Document-Start` 脚本预注入 + CSRF 校验）与双内置离线仪表板（MetaCubeXD `v1.281.0` / Yacd-meta `v0.9.0`，独立子路由零重载秒切）。
 - 对导入、分享、拓扑探测、通知栏与日志路径做敏感字段收敛与一键隐私遮蔽，避免记录或展示完整 URI、代理地址、密码、PSK 和 Token。
 
 ## 构建与内置资产校验
@@ -217,8 +227,8 @@ APK 内置离线仪表板压缩包来源与 SHA-256 校验值如下：
 
 | 内置资产路径 | 上游来源与版本 | 打包资产 SHA-256 | 许可证 |
 | :--- | :--- | :--- | :--- |
-| `NekoBox/app/src/main/assets/metacubexd.zip` | [`MetaCubeX/metacubexd` `v1.278.0`](https://github.com/MetaCubeX/metacubexd/releases/tag/v1.278.0)（`compressed-dist.tgz` 解包封装为 `MetaCubeXD-dist/`） | `50334de6f8b1ebc3251582fceda91b9b29a57567ab43eabe5a5c0f3fcfe4bd97` | MIT |
-| `NekoBox/app/src/main/assets/yacd.zip` | [`MetaCubeX/Yacd-meta` `v0.8.0`](https://github.com/MetaCubeX/Yacd-meta/releases/tag/v0.8.0)（`gh-pages@255466981cc24030151d27abb395b2b8e0ec7cc1` 封装为 `Yacd-meta-gh-pages/`） | `8b0990b472b9d6db9fde6db08485201a7d7e004eacc10399886064f02f69980d` | MIT |
+| `NekoBox/app/src/main/assets/metacubexd.zip` | [`MetaCubeX/metacubexd` `v1.281.0`](https://github.com/MetaCubeX/metacubexd/releases/tag/v1.281.0)（`compressed-dist.tgz` 解包封装为 `MetaCubeXD-dist/`） | `b388f633d4a0c871289e33533551a25de1fc7486e56248eadbcf79b36d7bd50f` | MIT |
+| `NekoBox/app/src/main/assets/yacd.zip` | [`MetaCubeX/Yacd-meta` `v0.9.0`](https://github.com/MetaCubeX/Yacd-meta/releases/tag/v0.9.0)（`gh-pages@4ca0ede71deccdcf1d7db8a668e8280d5c0f297d` 封装为 `Yacd-meta-gh-pages/`） | `dec23bb0faae5c9520a6e1a173571dcd28b37a9395e6d0f9cee0bc22bf7c5853` | MIT |
 
 ## 项目说明
 

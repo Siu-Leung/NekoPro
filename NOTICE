@@ -36,18 +36,18 @@ In accordance with Section 7 of the GNU General Public License v3.0 and the addi
 
 ## Bundled Offline Web Dashboard Assets (`NekoBox/app/src/main/assets/`)
 
-### 1. MetaCubeX / `metacubexd` (`v1.278.0`)
-- **Upstream Release**: <https://github.com/MetaCubeX/metacubexd/releases/tag/v1.278.0>
-  - Upstream artifact `compressed-dist.tgz` SHA-256: `c3cf5952c033dc826a50d56697ceef6d149b21ddf920264a766704ee5d1d9ca8`
-- **Bundled Asset**: `NekoBox/app/src/main/assets/metacubexd.zip` (repackaged under `MetaCubeXD-dist/` directory prefix with loopback `config.js` for offline asset extraction; `metacubexd.version.txt` = `127800`)
-  - Bundled `metacubexd.zip` SHA-256: `50334de6f8b1ebc3251582fceda91b9b29a57567ab43eabe5a5c0f3fcfe4bd97`
+### 1. MetaCubeX / `metacubexd` (`v1.281.0`)
+- **Upstream Release**: <https://github.com/MetaCubeX/metacubexd/releases/tag/v1.281.0>
+  - Upstream artifact `compressed-dist.tgz` SHA-256: `b22527e561fb043ab8472cbca3397ae1b075a3d60513139b878cc0984c9d31e1`
+- **Bundled Asset**: `NekoBox/app/src/main/assets/metacubexd.zip` (repackaged under `MetaCubeXD-dist/` directory prefix with loopback `config.js` for offline asset extraction; `metacubexd.version.txt` = `128100`)
+  - Bundled `metacubexd.zip` SHA-256: `b388f633d4a0c871289e33533551a25de1fc7486e56248eadbcf79b36d7bd50f`
 - **License**: `MIT` (<https://github.com/MetaCubeX/metacubexd/blob/main/LICENSE>)
 
-### 2. MetaCubeX / `Yacd-meta` (`v0.8.0`, derived from `haishanh/yacd`)
-- **Upstream Release**: <https://github.com/MetaCubeX/Yacd-meta/releases/tag/v0.8.0> (`gh-pages` commit `255466981cc24030151d27abb395b2b8e0ec7cc1`; `yacd.version.txt` = `800`)
-  - Upstream `gh-pages` archive SHA-256: `3e79c2ab392ddf12f83cc6ad5f30c4642085cea8d357962465c9e11f636a2fbf`
+### 2. MetaCubeX / `Yacd-meta` (`v0.9.0`, derived from `haishanh/yacd`)
+- **Upstream Release**: <https://github.com/MetaCubeX/Yacd-meta/releases/tag/v0.9.0> (`gh-pages` commit `4ca0ede71deccdcf1d7db8a668e8280d5c0f297d`; `yacd.version.txt` = `900`)
+  - Upstream `gh-pages` archive SHA-256: `3f95f38b8765ba2b455d89c6b3d02526532282addbea2e306aeb4813b0837cfd`
 - **Bundled Asset**: `NekoBox/app/src/main/assets/yacd.zip` (repackaged under `Yacd-meta-gh-pages/` directory prefix)
-  - Bundled `yacd.zip` SHA-256: `8b0990b472b9d6db9fde6db08485201a7d7e004eacc10399886064f02f69980d`
+  - Bundled `yacd.zip` SHA-256: `dec23bb0faae5c9520a6e1a173571dcd28b37a9395e6d0f9cee0bc22bf7c5853`
 - **License**: `MIT` (Copyright (c) Haishan Bai and Yacd-meta contributors)
 
 ---

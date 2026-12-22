@@ -2,6 +2,16 @@
 
 本文件归档 **NekoPro** 历次版本的完整改动日志。当前最新正式版说明亦可参见 [`README.md`](README.md)。
 
+### v1.5.10-rc1 预览版改动日志 (2026-12-22)
+
+- **核心升级 `sing-box 1.14.8 → 1.14.10`（同一稳定分支的补丁版本，配置格式不变）**：合入上游 62 个修复提交，包括 TUN TCP/NAT 连接泄漏与端口耗尽、deadline 定时器导致连接无法释放、全局 logger 驻留、v2ray H2 / gRPC-lite 拨号 goroutine 泄漏与空消息读取、UDP/QUIC 嗅探资源耗尽、WireGuard 被误识别为 BitTorrent、IPv6 `tcp_multi_path` 与 SOCKS5 UDP 中继；同步 `sing-tun` / `sing-quic` / `sing-shadowsocks` / `wireguard-go` 等依赖。路由与 DNS 规则动作开始拒绝未知字段，NekoPro 的 `sniff_override_destination` 补丁已保留并验证。
+- **外部 UI 下载安全**：在 NekoPro 已有的路径穿越/符号链接/体积限制之上，额外合入上游 `filepath.IsLocal` 校验；保留 `sing-anytls v0.0.13`（上游仍为 v0.0.11）与 NekoPro 的缓存数据库锁与损坏恢复逻辑。
+- **Mieru `v3.40.0 → v3.41.0`**：修复 UDP 会话关闭时的数据丢失，优化 UDP 重传与 TCP 分片模式（客户端兼容性不变）。
+- **Mihomo WSS + ECH**：合入上游 `39a03b84`，使用 ECH 时不再改写外层 ClientHello 的 ALPN，仅在 ECH 内层使用 `http/1.1`，指纹更接近真实浏览器。
+- **内置资产**：MetaCubeXD 更新至 `v1.281.0`（保留本机回环 `config.js`），Yacd-meta 更新至 `v0.9.0`（`gh-pages@4ca0ede7`，含两项连接列表显示修复）；`sing-geosite` 更新至 `20261220104844`。
+- **libcore 适配**：实现 sing-box 1.14.10 新增的平台接口；新版 `sing-tun` 会在 VpnService TUN 描述符上探测 `TUNGETIFF` 以自动启用卸载（已核对 Android 8–9 允许应用对 TUN 执行全部 ioctl，Android 10+ 显式放行 `TUNGETIFF`），单元测试改用桩设备。
+- **发布验证**：CI 覆盖升级基线改为上一正式版 `v1.5.9`（另保留 `v1.2.2` / `v1.5.1`）；`VERSION_CODE=100`。
+
 ### v1.5.9 正式版改动日志
 
 - **纯蜂窝网与切节点稳定性**：将 `:bg` 服务的冷启动、切节点与 Doze 休眠唤醒重活全面移至后台 IO 线程，`DefaultNetworkListener` 改用独立 `HandlerThread` 并在建 TUN 前后主动探测同步底层物理网络；重载改为就地保留前台通知以消除 Android 12–15 后台拉起异常，修复快速连续切节点及异步回声导致的选择覆写与卡死。

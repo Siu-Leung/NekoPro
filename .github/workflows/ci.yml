@@ -44,8 +44,8 @@ jobs:
         run: |
           set -euo pipefail
           sb_version="$(sed -n 's/^var Version = "\(.*\)"$/\1/p' sing-box/constant/version.go)"
-          if [[ "$sb_version" != "1.14.8" ]]; then
-            printf 'Unexpected sing-box/constant/version.go Version=%q (expected "1.14.8")\n' "$sb_version" >&2
+          if [[ "$sb_version" != "1.14.10" ]]; then
+            printf 'Unexpected sing-box/constant/version.go Version=%q (expected "1.14.10")\n' "$sb_version" >&2
             exit 1
           fi
       - name: Test libneko (-race)
@@ -128,8 +128,8 @@ jobs:
       - name: Verify bundled WebUI archive checksums
         run: |
           printf '%s  %s\n' \
-            '50334de6f8b1ebc3251582fceda91b9b29a57567ab43eabe5a5c0f3fcfe4bd97' 'NekoBox/app/src/main/assets/metacubexd.zip' \
-            '8b0990b472b9d6db9fde6db08485201a7d7e004eacc10399886064f02f69980d' 'NekoBox/app/src/main/assets/yacd.zip' \
+            'b388f633d4a0c871289e33533551a25de1fc7486e56248eadbcf79b36d7bd50f' 'NekoBox/app/src/main/assets/metacubexd.zip' \
+            'dec23bb0faae5c9520a6e1a173571dcd28b37a9395e6d0f9cee0bc22bf7c5853' 'NekoBox/app/src/main/assets/yacd.zip' \
             | sha256sum --check
       - name: Run unit tests, NewApi lint gate, and unsigned release compilation
         working-directory: NekoBox
@@ -184,8 +184,8 @@ jobs:
       - name: Verify bundled WebUI archive checksums
         run: |
           printf '%s  %s\n' \
-            '50334de6f8b1ebc3251582fceda91b9b29a57567ab43eabe5a5c0f3fcfe4bd97' 'NekoBox/app/src/main/assets/metacubexd.zip' \
-            '8b0990b472b9d6db9fde6db08485201a7d7e004eacc10399886064f02f69980d' 'NekoBox/app/src/main/assets/yacd.zip' \
+            'b388f633d4a0c871289e33533551a25de1fc7486e56248eadbcf79b36d7bd50f' 'NekoBox/app/src/main/assets/metacubexd.zip' \
+            'dec23bb0faae5c9520a6e1a173571dcd28b37a9395e6d0f9cee0bc22bf7c5853' 'NekoBox/app/src/main/assets/yacd.zip' \
             | sha256sum --check
       - name: Restore release keystore
         env:
@@ -303,39 +303,19 @@ jobs:
           target: google_apis
           disable-linux-hw-accel: false
           script: bash .github/scripts/check-android-upgrade.sh "$RUNNER_TEMP/nekopro-v1.5.1-x86_64.apk"
-      - name: Prepare v1.5.8 upgrade baseline
+      - name: Prepare v1.5.9 upgrade baseline
         run: |
-          curl --fail --location --retry 3 --max-time 90 -o "$RUNNER_TEMP/nekopro-v1.5.8-x86_64.apk" \
-            'https://github.com/Siu-Leung/NekoPro/releases/download/v1.5.8/NekoBox-Neko-Pro-1.5.8-x86_64.apk'
-          printf '%s  %s\n' 'df3c17c22d3572f2ff4d92de9e080c5c22dfc07ed50d99dfeaae8d414b0addaf' "$RUNNER_TEMP/nekopro-v1.5.8-x86_64.apk" | sha256sum --check
-      - name: Verify signed upgrade from previous stable v1.5.8 preserves saved profile
+          curl --fail --location --retry 3 --max-time 90 -o "$RUNNER_TEMP/nekopro-v1.5.9-x86_64.apk" \
+            'https://github.com/Siu-Leung/NekoPro/releases/download/v1.5.9/NekoBox-Neko-Pro-1.5.9-x86_64.apk'
+          printf '%s  %s\n' '3ebe6aef33ed95227395824a010b5ad23f6e34776f97c4cd0c5fe97a5f1e5cf1' "$RUNNER_TEMP/nekopro-v1.5.9-x86_64.apk" | sha256sum --check
+      - name: Verify signed upgrade from previous stable v1.5.9 preserves saved profile
         uses: ReactiveCircus/android-emulator-runner@e89f39f1abbbd05b1113a29cf4db69e7540cae5a # v2.37.0
         with:
           api-level: 35
           arch: x86_64
           target: google_apis
           disable-linux-hw-accel: false
-          script: bash .github/scripts/check-android-upgrade.sh "$RUNNER_TEMP/nekopro-v1.5.8-x86_64.apk"
-      - name: Prepare v1.5.9-rc1 upgrade baseline
-        id: rc1_baseline
-        run: |
-          if ! grep -Fxq 'VERSION_NAME=Neko-Pro-1.5.9' NekoBox/nb4a.properties; then
-            echo 'enabled=false' >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          curl --fail --location --retry 3 --max-time 90 -o "$RUNNER_TEMP/nekopro-v1.5.9-rc1-x86_64.apk" \
-            'https://github.com/Siu-Leung/NekoPro/releases/download/v1.5.9-rc1/NekoBox-Neko-Pro-1.5.9-rc1-x86_64.apk'
-          printf '%s  %s\n' '7a23a0fbebb8e0702c1f65afa87c600d31bc3782eeaa1fb43d6a041a1c51e385' "$RUNNER_TEMP/nekopro-v1.5.9-rc1-x86_64.apk" | sha256sum --check
-          echo 'enabled=true' >> "$GITHUB_OUTPUT"
-      - name: Verify signed v1.5.9-rc1 to stable upgrade preserves saved profile
-        if: steps.rc1_baseline.outputs.enabled == 'true'
-        uses: ReactiveCircus/android-emulator-runner@e89f39f1abbbd05b1113a29cf4db69e7540cae5a # v2.37.0
-        with:
-          api-level: 35
-          arch: x86_64
-          target: google_apis
-          disable-linux-hw-accel: false
-          script: bash .github/scripts/check-android-upgrade.sh "$RUNNER_TEMP/nekopro-v1.5.9-rc1-x86_64.apk"
+          script: bash .github/scripts/check-android-upgrade.sh "$RUNNER_TEMP/nekopro-v1.5.9-x86_64.apk"
       - name: Resolve release metadata
         id: release_meta
         env:

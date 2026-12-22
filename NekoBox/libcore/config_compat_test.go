@@ -31,7 +31,8 @@ func TestSingBox114ConfigSchemaDecode(t *testing.T) {
 			"rules": [
 				{"domain": ["example.com"], "server": "dns-direct"},
 				{"domain_suffix": ["ads.example"], "action": "predefined", "rcode": "NOERROR"},
-				{"inbound": ["tun-in"], "query_type": ["A", "AAAA"], "server": "dns-fake", "disable_cache": true}
+				{"inbound": ["tun-in"], "query_type": ["A", "AAAA"], "server": "dns-fake", "disable_cache": true},
+				{"domain": ["blocked.example"], "action": "reject"}
 			],
 			"final": "dns-remote",
 			"strategy": "prefer_ipv4",
@@ -85,6 +86,8 @@ func TestSingBox114ConfigSchemaDecode(t *testing.T) {
 			"final": "proxy",
 			"rules": [
 				{"inbound": ["tun-in", "mixed-in"], "action": "sniff", "sniff_override_destination": true},
+				{"ip_cidr": ["224.0.0.0/3", "ff00::/8"], "action": "reject"},
+				{"source_ip_cidr": ["224.0.0.0/3", "ff00::/8"], "action": "reject"},
 				{"port": [53], "action": "hijack-dns"},
 				{"protocol": ["dns"], "action": "hijack-dns"}
 			]
@@ -100,5 +103,16 @@ func TestSingBox114ConfigSchemaDecode(t *testing.T) {
 	}
 	if opts.Route.DefaultDomainResolver == nil || opts.Route.DefaultDomainResolver.Server != "dns-direct" {
 		t.Fatalf("expected default_domain_resolver=dns-direct, got %+v", opts.Route.DefaultDomainResolver)
+	}
+	if len(opts.Route.Rules) == 0 || !opts.Route.Rules[0].DefaultOptions.SniffOptions.OverrideDestination {
+		t.Fatalf("expected sniff_override_destination to survive rule action decoding")
+	}
+
+	// sing-box 1.14.10 rejects unknown fields in reject/route-options actions;
+	// keep this guard so ConfigBuilder never emits stray fields on such rules.
+	const strictReject = `{"route": {"rules": [{"ip_cidr": ["224.0.0.0/3"], "action": "reject", "outbound": "block"}]}}`
+	var strictOpts option.Options
+	if err := strictOpts.UnmarshalJSONContext(ctx, []byte(strictReject)); err == nil {
+		t.Fatalf("expected unknown field on reject action to be rejected")
 	}
 }

@@ -95,6 +95,10 @@ func (w *boxPlatformInterfaceWrapper) UsePlatformInterface() bool {
 	return true
 }
 
+// newTunDevice builds the TUN device from the VpnService descriptor. Tests replace it
+// because sing-tun probes TUNGETIFF on the fd, which only a real TUN descriptor supports.
+var newTunDevice = tun.New
+
 func (w *boxPlatformInterfaceWrapper) OpenInterface(options *tun.Options, platformOptions option.TunPlatformOptions) (tun.Tun, error) {
 	if len(options.IncludeUID) > 0 || len(options.ExcludeUID) > 0 {
 		return nil, E.New("android: unsupported uid options")
@@ -118,7 +122,7 @@ func (w *boxPlatformInterfaceWrapper) OpenInterface(options *tun.Options, platfo
 		return nil, fmt.Errorf("dup tun fd: %v", err)
 	}
 	options.FileDescriptor = dupFd
-	tunDev, err := tun.New(*options)
+	tunDev, err := newTunDevice(*options)
 	if err != nil {
 		_ = syscall.Close(dupFd)
 		return nil, err
@@ -158,6 +162,11 @@ func (w *boxPlatformInterfaceWrapper) UnderNetworkExtension() bool {
 }
 
 func (w *boxPlatformInterfaceWrapper) NetworkExtensionIncludeAllNetworks() bool {
+	return false
+}
+
+// UnderAppStore is required by sing-box 1.14.10; NekoPro never runs as an Apple App Store build.
+func (w *boxPlatformInterfaceWrapper) UnderAppStore() bool {
 	return false
 }
 

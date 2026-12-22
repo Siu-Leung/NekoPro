@@ -1,10 +1,11 @@
 # NekoPro Vendored Upstream Patch & Asset Inventory
 
-NekoPro vendors upstream `SagerNet/sing-box` (`v1.14.8`) and `MetaCubeX/mihomo` (`v1.19.34` merged with upstream `Alpha@5807ee08`) source trees directly in the repository (alongside offline web dashboard archives) for reproducible offline Android builds. This document tracks NekoPro-specific additions, patches, and bundled asset checksums so future upstream updates can be audited and merged cleanly.
+NekoPro vendors upstream `SagerNet/sing-box` (`v1.14.10`) and `MetaCubeX/mihomo` (`v1.19.34` merged with upstream `Alpha@5807ee08`) source trees directly in the repository (alongside offline web dashboard archives) for reproducible offline Android builds. This document tracks NekoPro-specific additions, patches, and bundled asset checksums so future upstream updates can be audited and merged cleanly.
 
-## `sing-box/` (based on `SagerNet/sing-box v1.14.8`)
+## `sing-box/` (based on `SagerNet/sing-box v1.14.10`)
 - `constant/version.go`:
-  - Syncs `constant.Version` to `"1.14.8"` matching the vendored `SagerNet/sing-box v1.14.8` baseline (enforced in CI `go-tests`).
+  - Syncs `constant.Version` to `"1.14.10"` matching the vendored `SagerNet/sing-box v1.14.10` baseline (enforced in CI `go-tests`).
+  - The v1.14.8 -> v1.14.10 merge keeps `sing-anytls v0.0.13` (upstream pins v0.0.11), keeps NekoPro's bbolt read-lock/panic recovery in `experimental/cachefile/cache.go` (Go 1.26 `errors.AsType` not adopted), and combines upstream's `filepath.IsLocal` external-UI ZIP check with NekoPro's stricter traversal/symlink/size limits in `experimental/clashapi/server_resources.go`. Upstream's removed CCM/OCM services, `docs/`, and `clients/` are not vendored.
 - `dns/`, `option/dns.go`, `dns/transport_fallback.go`, `dns/transport/{https,https_transport,multiplexer,udp}.go`, `dns/transport/quic/{quic,http3}.go`, `dns/transport/fakeip/{fakeip,store}.go`:
   - Registers NekoPro's `fallback` DNS transport with explicit ordered member tags, shared by native/bridged node dialers and exact TUN DNS rules. Transport errors and transient DNS responses try the next configured member; successful replies and `NXDOMAIN` are terminal. Final-member timeout honors the caller's remaining deadline without artificial 1.2s truncation, and never adds a global/system fallback.
   - Implements `Upstream()` on `multiplexConn` so UoT UDP DNS stream desync errors are unwrapped and fall back cleanly to DNS-over-TCP, and adds a 30s idle connection timeout for UDP query multiplexers.
@@ -40,6 +41,7 @@ NekoPro vendors upstream `SagerNet/sing-box` (`v1.14.8`) and `MetaCubeX/mihomo` 
   - NekoBox selector callback bridge (`Selector_OnProxySelected`, loaded atomically into local before invocation), GeoIP/GeoSite rule-set integration hooks, detour DNS transport `Reset()` + DNS cache clear on group switch, `URLTest` `uint32` tolerance overflow fix, `AttachSelectedConnection`, and in-flight dial cancellation.
 
 ## `mihomo/` (based on `MetaCubeX/mihomo v1.19.34` + `Alpha@5807ee08`)
+- Cherry-picks upstream Alpha `39a03b84` (`component/tls/utls.go`, `transport/vmess/websocket.go`, `transport/shadowtls/client.go`): WSS with ECH keeps the fingerprint's outer ALPN and only hides `http/1.1` inside ECH. `enfein/mieru/v3` is `v3.41.0` (with `go 1.20` kept in `mihomo/go.mod`).
 - `component/ca/config.go`, `component/tls/{utls,reality}.go`, `component/dialer/dialer.go`, `transport/vmess/tls.go`, `transport/shadowtls/client.go`, `transport/tlsmirror/`:
   - Added copy-on-write `ReplaceCustomCertificates` for race-free global custom CA updates, plus per-outbound `ca.Option.CustomCA` and `CustomCAOnly` (isolated `x509.NewCertPool()` without system roots) distinct from mTLS client `Certificate` + `PrivateKey`.
   - Fixed reversed `EncryptedClientHelloConfigList` assignment in `utls.go`, switched REALITY certificate signature verification to constant-time `hmac.Equal`, bounds-checked `hello.SessionId`/`Raw`/`Random`, bounded REALITY fallback concurrency (8) with ctx-aware fallback timer, and derived cancellable child `dialCtx` for loser goroutines in `dualStackDialContext` and `parallelDialContext`.
@@ -61,5 +63,5 @@ NekoPro vendors upstream `SagerNet/sing-box` (`v1.14.8`) and `MetaCubeX/mihomo` 
 
 | Asset Path | Upstream Source & Version | Upstream Artifact Digest | Bundled ZIP SHA-256 | License |
 | :--- | :--- | :--- | :--- | :--- |
-| `NekoBox/app/src/main/assets/metacubexd.zip` (`metacubexd.version.txt` = `127800`) | [`MetaCubeX/metacubexd` `v1.278.0`](https://github.com/MetaCubeX/metacubexd/releases/tag/v1.278.0) (`compressed-dist.tgz`, repackaged under `MetaCubeXD-dist/`) | `c3cf5952c033dc826a50d56697ceef6d149b21ddf920264a766704ee5d1d9ca8` | `50334de6f8b1ebc3251582fceda91b9b29a57567ab43eabe5a5c0f3fcfe4bd97` | MIT |
-| `NekoBox/app/src/main/assets/yacd.zip` (`yacd.version.txt` = `800`) | [`MetaCubeX/Yacd-meta` `v0.8.0`](https://github.com/MetaCubeX/Yacd-meta/releases/tag/v0.8.0) (`gh-pages@255466981cc24030151d27abb395b2b8e0ec7cc1`, repackaged under `Yacd-meta-gh-pages/`) | `3e79c2ab392ddf12f83cc6ad5f30c4642085cea8d357962465c9e11f636a2fbf` | `8b0990b472b9d6db9fde6db08485201a7d7e004eacc10399886064f02f69980d` | MIT |
+| `NekoBox/app/src/main/assets/metacubexd.zip` (`metacubexd.version.txt` = `128100`) | [`MetaCubeX/metacubexd` `v1.281.0`](https://github.com/MetaCubeX/metacubexd/releases/tag/v1.281.0) (`compressed-dist.tgz`, repackaged under `MetaCubeXD-dist/`) | `b22527e561fb043ab8472cbca3397ae1b075a3d60513139b878cc0984c9d31e1` | `b388f633d4a0c871289e33533551a25de1fc7486e56248eadbcf79b36d7bd50f` | MIT |
+| `NekoBox/app/src/main/assets/yacd.zip` (`yacd.version.txt` = `900`) | [`MetaCubeX/Yacd-meta` `v0.9.0`](https://github.com/MetaCubeX/Yacd-meta/releases/tag/v0.9.0) (`gh-pages@4ca0ede71deccdcf1d7db8a668e8280d5c0f297d` = v0.9.0 + 2 connection-view fixes, repackaged under `Yacd-meta-gh-pages/`) | `3f95f38b8765ba2b455d89c6b3d02526532282addbea2e306aeb4813b0837cfd` | `dec23bb0faae5c9520a6e1a173571dcd28b37a9395e6d0f9cee0bc22bf7c5853` | MIT |

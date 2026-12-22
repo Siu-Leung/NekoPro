@@ -462,12 +462,12 @@ func TestBuiltInPanelCORSPolicyAndVersion1148(t *testing.T) {
 		t.Fatalf("allowed GET Access-Control-Allow-Private-Network = %q, want empty", gotPNA)
 	}
 
-	// 3. /version reports sing-box 1.14.8.
+	// 3. /version reports sing-box 1.14.10.
 	verReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/version", nil)
 	verRec := httptest.NewRecorder()
 	handler.ServeHTTP(verRec, verReq)
-	if verRec.Code != http.StatusOK || !strings.Contains(verRec.Body.String(), `"sing-box 1.14.8"`) {
-		t.Fatalf("/version status=%d body=%q, want sing-box 1.14.8", verRec.Code, verRec.Body.String())
+	if verRec.Code != http.StatusOK || !strings.Contains(verRec.Body.String(), `"sing-box 1.14.10"`) {
+		t.Fatalf("/version status=%d body=%q, want sing-box 1.14.10", verRec.Code, verRec.Body.String())
 	}
 }
 
