@@ -123,19 +123,21 @@ func (s *Store) Start() error {
 		v6Match := metadata.Inet6Range == s.inet6.addressRange
 		v4RangeChanged := metadata.Inet4Range.IsValid() && s.inet4.addressRange.IsValid() && !v4Match
 		v6RangeChanged := metadata.Inet6Range.IsValid() && s.inet6.addressRange.IsValid() && !v6Match
-		v4Reenabled := !metadata.Inet4Range.IsValid() && s.inet4.addressRange.IsValid()
-		v6Reenabled := !metadata.Inet6Range.IsValid() && s.inet6.addressRange.IsValid()
 		switch {
 		case v4Match && v6Match:
 			s.inet4.current = metadata.Inet4Current
 			s.inet6.current = metadata.Inet6Current
 			s.inet4.reservedEnd = s.inet4.current
 			s.inet6.reservedEnd = s.inet6.current
-		case v4RangeChanged || v6RangeChanged || v4Reenabled || v6Reenabled || (!v4Match && !v6Match):
+		case v4RangeChanged || v6RangeChanged:
+			// The prefix itself changed; stale entries in the old range cannot be
+			// addressed by the new range, so reset both cursors and stored records.
 			s.inet4.resetCurrent()
 			s.inet6.resetCurrent()
 			_ = storage.FakeIPReset()
 		default:
+			// Preserve whichever family was not changed (including its cursor and
+			// domain mappings) when only the other family was disabled and re-enabled.
 			if v4Match {
 				s.inet4.current = metadata.Inet4Current
 				s.inet4.reservedEnd = s.inet4.current

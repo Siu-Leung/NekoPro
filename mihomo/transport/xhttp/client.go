@@ -48,10 +48,12 @@ type PacketUpWriter struct {
 	transport            http.RoundTripper
 	writeMu              sync.Mutex
 	writeCond            sync.Cond
+	sendMu               sync.Mutex
 	seq                  uint64
 	buf                  []byte
 	timer                *time.Timer
 	flushErr             error
+	closed               bool
 }
 
 func (c *PacketUpWriter) Write(b []byte) (int, error) {
@@ -81,33 +83,45 @@ func (c *PacketUpWriter) Write(b []byte) (int, error) {
 }
 
 func (c *PacketUpWriter) flush() {
+	// Detach the buffer under writeMu, then perform network I/O WITHOUT holding
+	// writeMu (serialized by sendMu to preserve packet sequence ordering).
 	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-
-	defer c.writeCond.Broadcast() // wake up the waited Write() call
-
 	if c.timer != nil {
 		c.timer.Stop()
 		c.timer = nil
 	}
-
-	if c.flushErr != nil {
-		return
-	}
-
-	if len(c.buf) == 0 {
+	if c.flushErr != nil || c.closed {
+		c.writeMu.Unlock()
 		return
 	}
 	payload := c.buf
 	c.buf = nil
-	_, err := c.write(payload)
-	if err != nil {
+	c.writeMu.Unlock()
+
+	err := c.sendPayload(payload)
+
+	c.writeMu.Lock()
+	if err != nil && c.flushErr == nil {
 		c.flushErr = err
-		return
 	}
+	c.writeCond.Broadcast() // wake up the waited Write() call
+	c.writeMu.Unlock()
 }
 
-func (c *PacketUpWriter) write(b []byte) (int, error) {
+func (c *PacketUpWriter) sendPayload(b []byte) error {
+	if len(b) == 0 {
+		return nil
+	}
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	_, err := c.writeSeq(b, c.seq)
+	if err == nil {
+		c.seq++
+	}
+	return err
+}
+
+func (c *PacketUpWriter) writeSeq(b []byte, seq uint64) (int, error) {
 	u := url.URL{
 		Scheme: "https",
 		Host:   c.cfg.Host,
@@ -119,8 +133,7 @@ func (c *PacketUpWriter) write(b []byte) (int, error) {
 		return 0, err
 	}
 
-	seqStr := strconv.FormatUint(c.seq, 10)
-	c.seq++
+	seqStr := strconv.FormatUint(seq, 10)
 
 	if err := c.cfg.FillPacketRequest(req, c.sessionID, seqStr, b); err != nil {
 		return 0, err
@@ -142,6 +155,12 @@ func (c *PacketUpWriter) write(b []byte) (int, error) {
 }
 
 func (c *PacketUpWriter) Close() error {
+	// Mark closed atomically under writeMu FIRST so concurrent Write() cannot
+	// append into a detached buffer that would then be silently dropped.
+	c.writeMu.Lock()
+	c.closed = true
+	c.writeMu.Unlock()
+
 	ch := make(chan struct{})
 	go func() { // flush in the background
 		defer close(ch)

@@ -126,3 +126,41 @@ func TestResolveSocketByProcSearchDualStackAndWildcardUDP(t *testing.T) {
 		t.Fatalf("wildcard [::] UDP6 for IPv6 source uid = %d, want 10203", got)
 	}
 }
+
+func TestRC3ProcfsRejectsTimeWaitAndForeignRemoteAndAmbiguousWildcard(t *testing.T) {
+	dir := t.TempDir()
+	prevRoot := procNetRoot
+	procNetRoot = dir
+	t.Cleanup(func() { procNetRoot = prevRoot })
+
+	v4 := netip.MustParseAddr("127.0.0.1")
+	v4b := v4.As4()
+	var z4 [4]byte
+	line := func(slot string, localHex, remHex, state string, uid int) string {
+		return strings.Join([]string{" " + slot + ":", strings.ToUpper(localHex), strings.ToUpper(remHex), state, "00000000:00000000", "00:00000000", "00000000", itoa(uid), "0", "12345"}, " ")
+	}
+	r1 := formatProcAddr([]byte{1, 1, 1, 1}, 443)
+	r2 := formatProcAddr([]byte{8, 8, 8, 8}, 443)
+	body := strings.Join([]string{
+		procHeader,
+		// Stale TIME_WAIT belonging to UID 10099 to remote 1.1.1.1 on same local port
+		line("0", formatProcAddr(v4b[:], 40000), r1, "06", 10099),
+		// Live ESTABLISHED belonging to UID 10123 to 8.8.8.8 on same local port
+		line("1", formatProcAddr(v4b[:], 40000), r2, "01", 10123),
+		// Ambiguous UDP wildcard same port held by two UIDs
+		line("2", formatProcAddr(z4[:], 53000), "00000000:0000", "07", 10201),
+		line("3", formatProcAddr(z4[:], 53000), "00000000:0000", "07", 10202),
+	}, "\n") + "\n"
+	for _, name := range []string{"tcp", "tcp6", "udp", "udp6"} {
+		_ = os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600)
+	}
+
+	src := netip.AddrPortFrom(v4, 40000)
+	dst := netip.MustParseAddrPort("8.8.8.8:443")
+	if got := ResolveSocketByProcSearch(N.NetworkTCP, src, dst); got != 10123 {
+		t.Fatalf("got UID %d, want 10123 (TIME_WAIT UID 10099 must be ignored)", got)
+	}
+	if got := ResolveSocketByProcSearch(N.NetworkUDP, netip.AddrPortFrom(v4, 53000), netip.MustParseAddrPort("9.9.9.9:53")); got != -1 {
+		t.Fatalf("ambiguous wildcard UDP got UID %d, want -1", got)
+	}
+}

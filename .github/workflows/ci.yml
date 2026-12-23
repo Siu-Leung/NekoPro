@@ -476,3 +476,4 @@ jobs:
             NekoBox/app/build/outputs/apk/oss/release/checksums/*.txt
           draft: false
           prerelease: ${{ steps.release_meta.outputs.is_prerelease == 'true' }}
+          overwrite_files: false

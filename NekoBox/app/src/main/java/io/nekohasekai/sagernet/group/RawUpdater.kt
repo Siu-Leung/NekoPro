@@ -75,6 +75,53 @@ object RawUpdater : GroupUpdater() {
         "inet4_bind_address",
         "inet6_bind_address",
     )
+    // Local filesystem path/directory options must NEVER be accepted from an untrusted
+    // subscription: sing-box filemanager allows absolute paths and CWD is no_backup/
+    // (where clash_api.secret lives). Match EXACT key names so URL paths like
+    // "path", "xhttp_path", "ws_path" remain untouched.
+    private val SUBSCRIPTION_STRIPPED_FILE_PATH_FIELDS = setOf(
+        "certificate_path",
+        "certificate_directory_path",
+        "client_certificate_path",
+        "client_key_path",
+        "certificate_authority_path",
+        "key_path",
+        "crl_path",
+        "static_key_path",
+        "secret_path",
+        "private_key_path",
+        "config_path",
+        "config_file_path",
+        "state_directory",
+        "taildrop_directory",
+        "data_directory",
+        "cache_path",
+        "cache_file",
+        "executable_path",
+        "mesh_psk_file",
+        "protect_path",
+        "pid_file",
+        "wrapper_path",
+    )
+
+    private fun stripSubscriptionFilePathFields(node: com.google.gson.JsonElement) {
+        when {
+            node.isJsonObject -> {
+                val obj = node.asJsonObject
+                val keys = ArrayList(obj.keySet())
+                for (k in keys) {
+                    if (k in SUBSCRIPTION_STRIPPED_FILE_PATH_FIELDS) {
+                        obj.remove(k)
+                    } else {
+                        obj.get(k)?.let { stripSubscriptionFilePathFields(it) }
+                    }
+                }
+            }
+            node.isJsonArray -> {
+                node.asJsonArray.forEach { stripSubscriptionFilePathFields(it) }
+            }
+        }
+    }
 
     internal fun sanitizeSubscriptionBeans(beans: List<AbstractBean>): List<AbstractBean> {
         val sanitized = ArrayList<AbstractBean>(beans.size)
@@ -2187,6 +2234,7 @@ object RawUpdater : GroupUpdater() {
         for (field in SUBSCRIPTION_STRIPPED_OUTBOUND_FIELDS) {
             copy.remove(field)
         }
+        stripSubscriptionFilePathFields(copy)
         return copy
     }
 

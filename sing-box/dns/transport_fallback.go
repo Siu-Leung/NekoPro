@@ -22,8 +22,9 @@ import (
 // that follows resolution while accommodating cold proxy TLS/QUIC handshakes.
 const fallbackAttemptTimeout = 1800 * time.Millisecond
 
-// Reported instead of a sub-millisecond budget when the caller's deadline is nearly spent.
-const fallbackMinimumAttempt = 250 * time.Millisecond
+// Minimum remaining caller budget required to start a non-final attempt so it
+// does not steal budget that the backup members will need.
+const fallbackMinimumRemaining = 20 * time.Millisecond
 
 type fallbackTransport struct {
 	TransportAdapter
@@ -138,12 +139,11 @@ func (t *fallbackTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*m
 		)
 		if deadline, ok := ctx.Deadline(); ok {
 			remaining := time.Until(deadline)
-			share := remaining / time.Duration(remainingMembers)
-			// Keep a floor only while the caller still has that much time left;
-			// otherwise fail fast instead of starting a query that cannot finish.
-			if remaining >= fallbackMinimumAttempt {
-				share = max(share, fallbackMinimumAttempt)
+			if remainingMembers > 1 && remaining < fallbackMinimumRemaining {
+				// Too little time to query this member without starving the next one.
+				return nil, context.DeadlineExceeded
 			}
+			share := remaining / time.Duration(remainingMembers)
 			budget := share
 			if remainingMembers > 1 {
 				budget = min(budget, fallbackAttemptTimeout)

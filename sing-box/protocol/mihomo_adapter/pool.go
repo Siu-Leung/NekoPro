@@ -26,12 +26,16 @@ type ProxyPool struct {
 }
 
 type generation struct {
-	proxy    C.ProxyAdapter
-	ctx      context.Context
-	cancel   context.CancelFunc
-	used     bool
-	failures int
-	streams  int
+	proxy     C.ProxyAdapter
+	ctx       context.Context
+	cancel    context.CancelFunc
+	used      bool
+	failures  int
+	streams   int
+	inFlight  int
+	retired   bool
+	retireGraceful bool
+	closeOnce sync.Once
 }
 
 func newGeneration(proxy C.ProxyAdapter) *generation {
@@ -69,39 +73,58 @@ func (p *ProxyPool) SetKeepIdleConnections(keep bool) {
 
 // CloseIdle retires the current used generation gracefully so unreferenced
 // multiplexing outbounds do not hold background sessions or dead sockets while
-// still letting any in-flight tracked streams finish cleanly.
+// still letting any in-flight tracked streams and active dials finish cleanly.
 func (p *ProxyPool) CloseIdle() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.current != nil && p.current.used {
+	if p.current != nil && p.current.used && !p.current.retired {
 		p.retireLocked(true)
 	}
 }
 
 func (p *ProxyPool) retireLocked(graceful bool) {
 	old := p.current
+	if old == nil {
+		return
+	}
+	if old.retired {
+		return
+	}
+	old.retired = true
 	p.current = nil
-	old.cancel()
-	if graceful && old.streams > 0 {
+	if graceful && (old.streams > 0 || old.inFlight > 0) {
+		old.retireGraceful = true
 		if p.draining == nil {
 			p.draining = make(map[*generation]struct{})
 		}
 		p.draining[old] = struct{}{}
+		// Keep old.ctx alive until in-flight dials and tracked streams finish.
 		return
 	}
+	old.cancel()
 	p.closeAsyncLocked(old)
 }
 
 func (p *ProxyPool) flushDrainingLocked() {
 	for old := range p.draining {
+		old.cancel()
 		p.closeAsyncLocked(old)
 	}
 }
 
 func (p *ProxyPool) closeAsyncLocked(old *generation) {
 	delete(p.draining, old)
-	p.retiring.Add(1)
-	go func() { defer p.retiring.Done(); _ = old.proxy.Close() }()
+	old.closeOnce.Do(func() {
+		p.retiring.Add(1)
+		go func() { defer p.retiring.Done(); _ = old.proxy.Close() }()
+	})
+}
+
+func (p *ProxyPool) checkDrainCompleteLocked(g *generation) {
+	if _, ok := p.draining[g]; ok && g.streams == 0 && g.inFlight == 0 {
+		g.cancel()
+		p.closeAsyncLocked(g)
+	}
 }
 
 func (p *ProxyPool) Close(timeout time.Duration) error {
@@ -144,10 +167,11 @@ func (p *ProxyPool) Close(timeout time.Duration) error {
 type Lease struct {
 	deferredHandshake bool
 	*generation
-	pool    *ProxyPool
-	Context context.Context
-	cancel  context.CancelFunc
-	stop    func() bool
+	pool     *ProxyPool
+	Context  context.Context
+	cancel   context.CancelFunc
+	stop     func() bool
+	finishOnce sync.Once
 }
 
 func (p *ProxyPool) Acquire(ctx context.Context) (*Lease, error) {
@@ -171,12 +195,30 @@ func (p *ProxyPool) Acquire(ctx context.Context) (*Lease, error) {
 	}
 	g := p.current
 	g.used = true
+	g.inFlight++
 	dialCtx, cancel := context.WithCancel(ctx)
 	return &Lease{generation: g, pool: p, Context: dialCtx, cancel: cancel, stop: context.AfterFunc(g.ctx, cancel)}, nil
 }
 
 func (l *Lease) Proxy() C.ProxyAdapter { return l.proxy }
-func (l *Lease) Release()              { l.stop(); l.cancel() }
+
+func (l *Lease) endLease() {
+	l.finishOnce.Do(func() {
+		p, g := l.pool, l.generation
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if g.inFlight > 0 {
+			g.inFlight--
+		}
+		p.checkDrainCompleteLocked(g)
+	})
+}
+
+func (l *Lease) Release() {
+	l.endLease()
+	l.stop()
+	l.cancel()
+}
 
 // Finish discards a late result, including successful dials from a stale network.
 // Only consecutive transport failures in the same generation trigger retirement.
@@ -194,10 +236,11 @@ func (l *Lease) FinishStream(conn io.Closer, err error, transportFailure bool) (
 	return sync.OnceFunc(func() {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		g.streams--
-		if _, ok := p.draining[g]; ok && g.streams == 0 {
-			p.closeAsyncLocked(g)
-		} else if p.current == g && g.streams == 0 && p.disableKeepIdle.Load() {
+		if g.streams > 0 {
+			g.streams--
+		}
+		p.checkDrainCompleteLocked(g)
+		if p.current == g && g.streams == 0 && p.disableKeepIdle.Load() {
 			p.retireLocked(false)
 		}
 	}), nil
@@ -211,13 +254,16 @@ func (l *Lease) DeferHandshake() func(bool) {
 	return func(failed bool) {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		if p.current == g {
+		if p.current == g && !g.retired {
 			p.recordHandshakeLocked(failed)
 		}
 	}
 }
 
 func (p *ProxyPool) recordHandshakeLocked(failed bool) {
+	if p.current == nil || p.current.retired {
+		return
+	}
 	if !failed {
 		p.current.failures = 0
 		return
@@ -231,26 +277,39 @@ func (p *ProxyPool) recordHandshakeLocked(failed bool) {
 func (l *Lease) finish(conn io.Closer, err error, transportFailure, track bool) error {
 	p := l.pool
 	p.mu.Lock()
-	if p.current != l.generation {
+	if p.current != l.generation && !l.generation.retireGraceful {
+		// Hard retirement (network Reset / pool Close): isolate old generation strictly.
 		err = net.ErrClosed
 	} else if ctxErr := l.Context.Err(); ctxErr != nil {
-		if transportFailure && errors.Is(ctxErr, context.DeadlineExceeded) {
+		// If generation was gracefully retired (not cancelled by CloseIdle), ctxErr
+		// only occurs for a genuine caller-side timeout/cancellation.
+		if transportFailure && errors.Is(ctxErr, context.DeadlineExceeded) && p.current == l.generation {
 			p.recordHandshakeLocked(true)
 		}
 		err = ctxErr
+	} else if err != nil {
+		if transportFailure && p.current == l.generation {
+			p.recordHandshakeLocked(true)
+		}
+		// Preserve caller's original error when non-nil (only replace nil if needed).
+		if err == nil {
+			err = net.ErrClosed
+		}
 	} else if transportFailure {
 		p.recordHandshakeLocked(true)
-	} else if err == nil {
-		if !l.deferredHandshake {
+	} else {
+		if !l.deferredHandshake && p.current == l.generation {
 			p.recordHandshakeLocked(false)
 		}
-		if track {
-			l.streams++
-		}
+	}
+	if err == nil && track {
+		l.streams++
 	}
 	p.mu.Unlock()
+	l.endLease()
 	if err != nil && conn != nil {
 		_ = conn.Close()
 	}
 	return err
 }
+

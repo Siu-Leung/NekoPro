@@ -71,10 +71,17 @@ func (c *L4Client) dialConn(ctx context.Context) (*http3.ClientConn, *quic.Conn,
 	if err != nil {
 		return nil, nil, err
 	}
-	defer c.runLock.Release(1)
-	if c.clientConn != nil {
-		return c.clientConn, c.quicConn, nil
+	if c.clientConn != nil && (c.clientConn.Context().Err() != nil || c.quicConn == nil || c.quicConn.Context().Err() != nil) {
+		// Stale cached client connection (server GOAWAY / idle timeout): drop it under
+		// the lock before establishing a fresh underlay connection.
+		_ = c.closeConn(c.clientConn)
 	}
+	if c.clientConn != nil {
+		clientConn, quicConn := c.clientConn, c.quicConn
+		c.runLock.Release(1)
+		return clientConn, quicConn, nil
+	}
+	c.runLock.Release(1)
 
 	if err = c.runCtx.Err(); err != nil {
 		return nil, nil, err
@@ -89,12 +96,47 @@ func (c *L4Client) dialConn(ctx context.Context) (*http3.ClientConn, *quic.Conn,
 	if err != nil {
 		return nil, nil, err
 	}
+
+	// Publish the new clientConn under runLock and double-check another racer or
+	// concurrent Close() did not already populate/close it in the meantime.
+	_ = c.runLock.Acquire(context.Background(), 1)
+	if c.clientConn != nil {
+		existing := c.clientConn
+		existingQuic := c.quicConn
+		c.runLock.Release(1)
+		_ = quicConn.CloseWithError(0, "superseded")
+		return existing, existingQuic, nil
+	}
+	if c.runCtx.Err() != nil {
+		c.runLock.Release(1)
+		_ = quicConn.CloseWithError(0, "client closed")
+		return nil, nil, net.ErrClosed
+	}
 	tr := &http3.Transport{}
 	clientConn := tr.NewClientConn(quicConn)
 	c.transport = tr
 	c.clientConn = clientConn
 	c.quicConn = quicConn
+	c.runLock.Release(1)
 	return clientConn, quicConn, nil
+}
+
+func (c *L4Client) cleanUpIfConnDead(clientConn *http3.ClientConn) {
+	if clientConn != nil && clientConn.Context().Err() != nil {
+		// Only close/evict if this exact clientConn is still the cached one (avoid
+		// closing a freshly reconnected clientConn from a stale error path).
+		_ = c.closeConnIfCurrent(clientConn)
+	}
+}
+
+func (c *L4Client) closeConnIfCurrent(expected *http3.ClientConn) error {
+	_ = c.runLock.Acquire(context.Background(), 1)
+	if c.clientConn != expected {
+		c.runLock.Release(1)
+		return nil
+	}
+	c.runLock.Release(1)
+	return c.closeConn(expected)
 }
 
 func (c *L4Client) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
@@ -104,7 +146,9 @@ func (c *L4Client) DialContext(ctx context.Context, network, address string) (ne
 	}
 	stream, err := clientConn.OpenRequestStream(ctx)
 	if err != nil {
-		_ = c.closeConn(clientConn) // close underlay connection if we failed to open a stream
+		// A caller ctx timeout/cancellation or single-stream refusal must NOT close
+		// the shared HTTP/3 connection; only evict it if the underlay itself died.
+		c.cleanUpIfConnDead(clientConn)
 		return nil, err
 	}
 	closeStream := func() {
@@ -122,17 +166,13 @@ func (c *L4Client) DialContext(ctx context.Context, network, address string) (ne
 	req.Host = address
 	if err = stream.SendRequestHeader(req); err != nil {
 		closeStream()
-		if ctx.Err() == nil || clientConn.Context().Err() != nil {
-			_ = c.closeConn(clientConn)
-		}
+		c.cleanUpIfConnDead(clientConn)
 		return nil, err
 	}
 	response, err := stream.ReadResponse()
 	if err != nil {
 		closeStream()
-		if ctx.Err() == nil || clientConn.Context().Err() != nil {
-			_ = c.closeConn(clientConn)
-		}
+		c.cleanUpIfConnDead(clientConn)
 		return nil, err
 	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {

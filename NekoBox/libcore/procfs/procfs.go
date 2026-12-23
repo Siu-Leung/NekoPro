@@ -32,7 +32,7 @@ func init() {
 	}
 }
 
-func ResolveSocketByProcSearch(network string, source, _ netip.AddrPort) int32 {
+func ResolveSocketByProcSearch(network string, source, destination netip.AddrPort) int32 {
 	if !source.IsValid() {
 		return -1
 	}
@@ -45,6 +45,18 @@ func ResolveSocketByProcSearch(network string, source, _ netip.AddrPort) int32 {
 
 	addr := source.Addr().Unmap()
 	port := source.Port()
+	var remoteHex string
+	remoteSpecified := destination.IsValid() && destination.Port() != 0
+	if remoteSpecified {
+		dest := destination.Addr().Unmap()
+		if dest.Is4() {
+			b := dest.As4()
+			remoteHex = formatProcAddr(b[:], destination.Port())
+		} else {
+			b := dest.As16()
+			remoteHex = formatProcAddr(b[:], destination.Port())
+		}
+	}
 
 	if addr.Is4() {
 		v4Bytes := addr.As4()
@@ -53,7 +65,7 @@ func ResolveSocketByProcSearch(network string, source, _ netip.AddrPort) int32 {
 		if allowWildcard {
 			wild4 = formatProcAddr([]byte{0, 0, 0, 0}, port)
 		}
-		uid4, wildUID4 := searchProcFile(filepath.Join(procNetRoot, proto), exact4, wild4)
+		uid4, wildUID4 := searchProcFile(filepath.Join(procNetRoot, proto), exact4, wild4, remoteHex, isTCP)
 		if uid4 >= 0 {
 			return uid4
 		}
@@ -68,14 +80,14 @@ func ResolveSocketByProcSearch(network string, source, _ netip.AddrPort) int32 {
 			var zero16 [16]byte
 			wild6 = formatProcAddr(zero16[:], port)
 		}
-		uid6, wildUID6 := searchProcFile(filepath.Join(procNetRoot, proto+"6"), exact6, wild6)
+		uid6, wildUID6 := searchProcFile(filepath.Join(procNetRoot, proto+"6"), exact6, wild6, remoteHex, isTCP)
 		if uid6 >= 0 {
 			return uid6
 		}
-		if wildUID4 >= 0 {
+		if wildUID4 >= 0 && (wildUID6 < 0 || wildUID4 == wildUID6) {
 			return wildUID4
 		}
-		if wildUID6 >= 0 {
+		if wildUID6 >= 0 && (wildUID4 < 0 || wildUID4 == wildUID6) {
 			return wildUID6
 		}
 		return -1
@@ -88,7 +100,7 @@ func ResolveSocketByProcSearch(network string, source, _ netip.AddrPort) int32 {
 		var zero16 [16]byte
 		wild6 = formatProcAddr(zero16[:], port)
 	}
-	uid6, wildUID6 := searchProcFile(filepath.Join(procNetRoot, proto+"6"), exact6, wild6)
+	uid6, wildUID6 := searchProcFile(filepath.Join(procNetRoot, proto+"6"), exact6, wild6, remoteHex, isTCP)
 	if uid6 >= 0 {
 		return uid6
 	}
@@ -142,7 +154,45 @@ func parseHeaderIndices(header string) (localIdx, uidIdx int) {
 	return localIdx, uidIdx
 }
 
-func searchProcFile(path, exactLocal, wildcardLocal string) (exactUID, wildcardUID int32) {
+func parseHeaderIndicesFull(header string) (localIdx, uidIdx, remIdx, stateIdx int) {
+	localIdx, uidIdx = parseHeaderIndices(header)
+	remIdx, stateIdx = 2, 3
+	columns := strings.Fields(header)
+	var txQueue, rxQueue, tr, tmWhen bool
+	parsedRem, parsedState := -1, -1
+	for idx, col := range columns {
+		offset := 0
+		if txQueue && rxQueue {
+			offset--
+		}
+		if tr && tmWhen {
+			offset--
+		}
+		switch col {
+		case "tx_queue":
+			txQueue = true
+		case "rx_queue":
+			rxQueue = true
+		case "tr":
+			tr = true
+		case "tm->when":
+			tmWhen = true
+		case "rem_address":
+			parsedRem = idx + offset
+		case "st":
+			parsedState = idx + offset
+		}
+	}
+	if parsedRem >= 0 {
+		remIdx = parsedRem
+	}
+	if parsedState >= 0 {
+		stateIdx = parsedState
+	}
+	return
+}
+
+func searchProcFile(path, exactLocal, wildcardLocal, remoteHex string, isTCP bool) (exactUID, wildcardUID int32) {
 	exactUID = -1
 	wildcardUID = -1
 
@@ -156,29 +206,88 @@ func searchProcFile(path, exactLocal, wildcardLocal string) (exactUID, wildcardU
 	if !scanner.Scan() {
 		return -1, -1
 	}
-	localIdx, uidIdx := parseHeaderIndices(scanner.Text())
+	localIdx, uidIdx, remIdx, stateIdx := parseHeaderIndicesFull(scanner.Text())
 	if localIdx < 0 || uidIdx < 0 {
 		return -1, -1
 	}
+	maxIdx := localIdx
+	if uidIdx > maxIdx {
+		maxIdx = uidIdx
+	}
+	if remIdx > maxIdx {
+		maxIdx = remIdx
+	}
+	if stateIdx > maxIdx {
+		maxIdx = stateIdx
+	}
+
+	exactSet := make(map[int32]struct{})
+	wildSet := make(map[int32]struct{})
 
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
-		if len(fields) <= localIdx || len(fields) <= uidIdx {
+		if len(fields) <= maxIdx {
 			continue
 		}
-		candidate := fields[localIdx]
-		if strings.EqualFold(exactLocal, candidate) {
-			if uid, convErr := strconv.Atoi(fields[uidIdx]); convErr == nil {
-				return int32(uid), wildcardUID
+		state := strings.ToUpper(fields[stateIdx])
+		if isTCP && (state == "06" || state == "07" || state == "0A") {
+			// Skip TIME_WAIT, CLOSE and LISTEN sockets — never live outbound flows.
+			continue
+		}
+		// Accept wildcard rem_address (unconnected UDP or older fixtures); when a
+		// concrete remote endpoint is recorded, it must match the flow's destination.
+		remMatch := true
+		if remoteHex != "" {
+			remCandidate := strings.ToUpper(fields[remIdx])
+			wantRemote := strings.ToUpper(remoteHex)
+			// Accept exact match, or wildcard/unspecified remote (unconnected UDP).
+			remMatch = remCandidate == wantRemote
+			if !remMatch {
+				if idxColon := strings.Index(remCandidate, ":"); idxColon > 0 && strings.HasSuffix(remCandidate[idxColon:], ":0000") {
+					remMatch = isAllZeroHex(remCandidate[:idxColon])
+				}
 			}
 		}
-		if wildcardLocal != "" && wildcardUID < 0 && strings.EqualFold(wildcardLocal, candidate) {
-			if uid, convErr := strconv.Atoi(fields[uidIdx]); convErr == nil {
-				wildcardUID = int32(uid)
-			}
+		if !remMatch {
+			continue
+		}
+		candidate := strings.ToUpper(fields[localIdx])
+		uid, convErr := strconv.Atoi(fields[uidIdx])
+		if convErr != nil || uid < 0 {
+			continue
+		}
+		if exactLocal != "" && candidate == strings.ToUpper(exactLocal) {
+			exactSet[int32(uid)] = struct{}{}
+		} else if wildcardLocal != "" && candidate == strings.ToUpper(wildcardLocal) {
+			wildSet[int32(uid)] = struct{}{}
 		}
 	}
-	return -1, wildcardUID
+	if len(exactSet) == 1 {
+		for uid := range exactSet {
+			exactUID = uid
+		}
+		return exactUID, -1
+	}
+	if len(exactSet) == 0 && len(wildSet) == 1 {
+		for uid := range wildSet {
+			wildcardUID = uid
+		}
+		return -1, wildcardUID
+	}
+	// Ambiguous (>1 distinct UIDs sharing the same local port): refuse to guess.
+	return -1, -1
+}
+
+func isAllZeroHex(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		if c != '0' {
+			return false
+		}
+	}
+	return true
 }
 
 func nativeEndianIP(ip net.IP) []byte {

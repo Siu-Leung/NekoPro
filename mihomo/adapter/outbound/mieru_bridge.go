@@ -2,8 +2,10 @@ package outbound
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -136,15 +138,16 @@ func (c *mieruBridgeClient) DialContext(ctx context.Context, addr net.Addr) (net
 // protocol must be able to start the handshake with no application payload.
 type mieruEarlyConn struct {
 	net.Conn
-	once         sync.Once
-	err          error
-	localClosed  atomic.Bool
-	mu           sync.Mutex
-	readDeadline time.Time
-	request      []byte
-	report       func(error)
-	timer        *time.Timer
-	abort        context.CancelFunc
+	once          sync.Once
+	err           error
+	localClosed   atomic.Bool
+	deadlineFired atomic.Bool
+	mu            sync.Mutex
+	readDeadline  time.Time
+	request       []byte
+	report        func(error)
+	timer         *time.Timer
+	abort         context.CancelFunc
 }
 
 func (c *mieruEarlyConn) Close() error {
@@ -187,6 +190,7 @@ func (c *mieruEarlyConn) updateDeadline(t time.Time) {
 		return
 	}
 	if !t.After(time.Now()) {
+		c.deadlineFired.Store(true)
 		c.abort()
 		return
 	}
@@ -194,6 +198,7 @@ func (c *mieruEarlyConn) updateDeadline(t time.Time) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if c.abort != nil && c.readDeadline.Equal(t) {
+			c.deadlineFired.Store(true)
 			c.abort()
 		}
 	})
@@ -219,16 +224,24 @@ func (c *mieruEarlyConn) handshake(b []byte) (n int, first bool) {
 		}
 		c.mu.Unlock()
 		c.err = exchangeMieruReply(ctx, c.Conn, append(c.request, b...))
-		localClosed := c.localClosed.Load()
 		c.mu.Lock()
+		// Re-read localClosed and deadlineFired under the lock after abort/timer are
+		// detached so a concurrent Close() cannot race between snapshot and report,
+		// and every deadline expiry deterministically maps to ErrMieruHandshakeFailure
+		// regardless of whether the underlying Conn returned "TIMEOUT", "i/o timeout",
+		// or ctx.Err() was context.Canceled from our own timer abort.
+		localClosed := c.localClosed.Load()
+		deadlineFired := c.deadlineFired.Load()
 		c.abort = nil
 		if c.timer != nil {
 			c.timer.Stop()
 			c.timer = nil
 		}
-		if localClosed && c.err != nil {
+		if localClosed {
 			c.err = net.ErrClosed
-		} else if !localClosed && ctx.Err() != nil {
+		} else if deadlineFired {
+			c.err = fmt.Errorf("failed to read socks5 connection response from the server: %w: %w", ErrMieruHandshakeFailure, context.DeadlineExceeded)
+		} else if isMieruTimeoutErr(c.err) {
 			c.err = fmt.Errorf("failed to read socks5 connection response from the server: %w: %w", ErrMieruHandshakeFailure, context.DeadlineExceeded)
 		}
 		if !localClosed {
@@ -249,6 +262,18 @@ func (c *mieruEarlyConn) handshake(b []byte) (n int, first bool) {
 		}
 	})
 	return
+}
+
+func isMieruTimeoutErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.HasSuffix(msg, "timeout")
 }
 
 func (c *mieruEarlyConn) Read(b []byte) (int, error) {

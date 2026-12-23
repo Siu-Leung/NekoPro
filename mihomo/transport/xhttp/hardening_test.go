@@ -337,3 +337,66 @@ func TestPacketUpWriterCloseUnblocksBlockedWrite(t *testing.T) {
 		t.Fatalf("post-Close Write returned %v, want net.ErrClosed", err)
 	}
 }
+
+func TestRC3PacketUpWriterCloseIsAtomicAgainstLateWrites(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	enterRT := make(chan struct{})
+	releaseRT := make(chan struct{})
+	rt := funcRoundTripper(func(req *http.Request) (*http.Response, error) {
+		select {
+		case enterRT <- struct{}{}:
+		default:
+		}
+		select {
+		case <-releaseRT:
+		case <-time.After(2 * time.Second):
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(bytes.NewReader(nil)),
+			Header:     make(http.Header),
+		}, nil
+	})
+
+	w := &PacketUpWriter{
+		ctx:                  ctx,
+		cancel:               cancel,
+		cfg:                  &Config{Host: "example.com"},
+		scMaxEachPostBytes:   4,
+		scMinPostsIntervalMs: Range{Min: 60000, Max: 60000},
+		sessionID:            "sess-rc3",
+		transport:            rt,
+	}
+	w.writeCond = sync.Cond{L: &w.writeMu}
+
+	// Trigger timer-driven flush that blocks inside RoundTrip (in background since full buffer blocks Write).
+	go func() { _, _ = w.Write([]byte("1234")) }()
+	time.Sleep(20 * time.Millisecond)
+	w.writeMu.Lock()
+	if w.timer != nil {
+		w.timer.Stop()
+		w.timer = nil
+	}
+	w.writeMu.Unlock()
+	go w.flush()
+
+	select {
+	case <-enterRT:
+	case <-time.After(time.Second):
+		t.Fatal("flush did not reach RoundTrip")
+	}
+
+	// While RoundTrip is blocked in network I/O, Write() and Close() must not be blocked
+	// on writeMu (proving we no longer hold writeMu across network I/O).
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- w.Close() }()
+	close(releaseRT)
+	select {
+	case <-closeDone:
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("Close timed out unexpectedly")
+	}
+	if _, err := w.Write([]byte("late")); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("post-Close Write err = %v, want net.ErrClosed", err)
+	}
+}

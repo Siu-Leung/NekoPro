@@ -30,6 +30,9 @@ type slowOpenConn struct {
 	done        chan struct{}
 	access      sync.Mutex
 	stateAccess sync.Mutex
+	deadline    time.Time
+	readDeadline  time.Time
+	writeDeadline time.Time
 	closed      bool
 	closeOnce   sync.Once
 	err         error
@@ -106,6 +109,7 @@ func (c *slowOpenConn) Write(b []byte) (n int, err error) {
 		close(c.create)
 		return 0, os.ErrClosed
 	}
+	c.applyCachedDeadlinesToConn(conn.(*net.TCPConn))
 	c.conn.Store(conn.(*net.TCPConn))
 	c.stateAccess.Unlock()
 	close(c.create)
@@ -143,26 +147,48 @@ func (c *slowOpenConn) RemoteAddr() net.Addr {
 	return conn.RemoteAddr()
 }
 
+func (c *slowOpenConn) applyCachedDeadlinesToConn(conn *net.TCPConn) {
+	// Runs with stateAccess held.
+	if !c.deadline.IsZero() {
+		_ = conn.SetDeadline(c.deadline)
+	}
+	if !c.readDeadline.IsZero() {
+		_ = conn.SetReadDeadline(c.readDeadline)
+	}
+	if !c.writeDeadline.IsZero() {
+		_ = conn.SetWriteDeadline(c.writeDeadline)
+	}
+}
+
 func (c *slowOpenConn) SetDeadline(t time.Time) error {
+	c.stateAccess.Lock()
+	defer c.stateAccess.Unlock()
+	c.deadline = t
 	conn := c.conn.Load()
 	if conn == nil {
-		return os.ErrInvalid
+		return nil
 	}
 	return conn.SetDeadline(t)
 }
 
 func (c *slowOpenConn) SetReadDeadline(t time.Time) error {
+	c.stateAccess.Lock()
+	defer c.stateAccess.Unlock()
+	c.readDeadline = t
 	conn := c.conn.Load()
 	if conn == nil {
-		return os.ErrInvalid
+		return nil
 	}
 	return conn.SetReadDeadline(t)
 }
 
 func (c *slowOpenConn) SetWriteDeadline(t time.Time) error {
+	c.stateAccess.Lock()
+	defer c.stateAccess.Unlock()
+	c.writeDeadline = t
 	conn := c.conn.Load()
 	if conn == nil {
-		return os.ErrInvalid
+		return nil
 	}
 	return conn.SetWriteDeadline(t)
 }

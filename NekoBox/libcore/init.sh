@@ -8,7 +8,7 @@ if [ -z "${GOPATH:-}" ]; then
     GOPATH=$(go env GOPATH)
 fi
 
-# Immutable gomobile input; never execute a moving branch.
+# Immutable gomobile input; never execute a moving branch or fetch @latest tools.
 GOMOBILE_REPOSITORY="https://github.com/MatsuriDayo/gomobile.git"
 GOMOBILE_COMMIT="17d6af34f6bd6d7e1e428e0c652c8b54a46bda4f"
 GOMOBILE_STAMP="$GOPATH/bin/gomobile-matsuri.commit"
@@ -32,5 +32,10 @@ if [ ! -f "$GOPATH/bin/gomobile-matsuri" ] || [ ! -f "$GOPATH/bin/gobind-matsuri
     printf '%s\n' "$GOMOBILE_COMMIT" > "$GOMOBILE_STAMP"
 fi
 
-export PATH="$GOPATH/bin:$PATH"
-GOBIND="$GOPATH/bin/gobind-matsuri" "$GOPATH/bin/gomobile-matsuri" init
+# NOTE: Do NOT run `gomobile init` here. In gomobile, `init` ignores GOBIND and runs
+# `go install golang.org/x/mobile/cmd/gobind@latest`, which breaks commit pinning
+# and drops an unpinned gobind binary into $GOPATH/bin. `libcore` uses no OpenAL
+# support and only needs the fixed-commit gomobile-matsuri / gobind-matsuri binaries.
+GOBIND_PATH="$GOPATH/bin/gobind-matsuri"
+go version -m "$GOBIND_PATH" | grep -q "$GOMOBILE_COMMIT"
+echo "Verified pinned gobind-matsuri built from $GOMOBILE_COMMIT"

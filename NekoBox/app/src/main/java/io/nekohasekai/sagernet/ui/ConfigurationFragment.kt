@@ -113,6 +113,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -304,10 +305,32 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
 
     fun getCurrentGroupFragment(): GroupFragment? {
         return try {
-            findGroupFragment(DataStore.selectedGroup)
+            // Resolve by the visible ViewPager2 page so picker mode (select=true, where
+            // DataStore.selectedGroup is intentionally not updated) filters the tab on screen.
+            val visibleId = if (::groupPager.isInitialized && ::adapter.isInitialized) {
+                adapter.groupList.getOrNull(groupPager.currentItem)?.id
+            } else {
+                null
+            }
+            findGroupFragment(visibleId ?: DataStore.selectedGroup)
         } catch (e: Exception) {
             Logs.e(e)
             null
+        }
+    }
+
+    private val filterCurrentTabOnPageSelected = object : ViewPager2.OnPageChangeCallback() {
+        override fun onPageSelected(position: Int) {
+            val activeQuery = surgeSearchInput?.text?.toString().orEmpty()
+            val visibleFragment = if (::adapter.isInitialized) {
+                adapter.groupList.getOrNull(position)?.let { findGroupFragment(it.id) }
+            } else {
+                null
+            }
+            val currentAdapter = (visibleFragment ?: getCurrentGroupFragment())?.adapter ?: return
+            if (activeQuery.isNotEmpty() || currentAdapter.isFilterActive) {
+                currentAdapter.filter(activeQuery)
+            }
         }
     }
 
@@ -321,11 +344,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
         }
 
         override fun onPageSelected(position: Int) {
-            val activeQuery = surgeSearchInput?.text?.toString().orEmpty()
-            val currentAdapter = getCurrentGroupFragment()?.adapter ?: return
-            if (activeQuery.isNotEmpty() || currentAdapter.isFilterActive) {
-                currentAdapter.filter(activeQuery)
-            }
+            filterCurrentTabOnPageSelected.onPageSelected(position)
         }
     }
 
@@ -1555,6 +1574,13 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
         }
 
         try {
+            // Immediately tear down the temporary test box when the coroutine is cancelled
+            // so a blocking JNI start/probe cannot outlive cancellation until its timeout.
+            kotlinx.coroutines.currentCoroutineContext().job.invokeOnCompletion { cause ->
+                if (cause is kotlinx.coroutines.CancellationException) {
+                    runCatching { box?.close() }
+                }
+            }
             val isBoxStarted = if (box != null) {
                 runCatching { box.start(); true }.onFailure { Logs.w(it) }.getOrDefault(false)
             } else {
@@ -2832,6 +2858,11 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                         toolbar.elevation = 0F
                         if (!select) {
                             groupPager.registerOnPageChangeCallback(updateSelectedCallback)
+                        } else {
+                            // Picker mode keeps the inline search bar visible too: re-apply
+                            // the active query when switching group tabs without mutating
+                            // the main screen's persisted selectedGroup.
+                            groupPager.registerOnPageChangeCallback(filterCurrentTabOnPageSelected)
                         }
                     }
                 }

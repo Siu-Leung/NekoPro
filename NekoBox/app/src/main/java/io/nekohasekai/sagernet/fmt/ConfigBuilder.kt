@@ -1579,84 +1579,174 @@ internal data class ReconciledUserRouteRule(
     val emitDnsRules: Boolean,
 )
 
+// Keys understood by sing-box 1.14.10 rule actions (beyond matching conditions):
+private val ROUTE_ACTION_OPTION_KEYS = setOf(
+    "outbound", "override_address", "override_port", "network_strategy", "fallback_delay",
+    "udp_disable_domain_unmapping", "udp_connect", "udp_timeout", "tls_fragment",
+    "tls_fragment_fallback_delay", "tls_record_fragment", "tls_spoof", "tls_spoof_method",
+)
+private val ACTION_SPECIFIC_ALLOWED_KEYS: Map<String, Set<String>> = mapOf(
+    "route" to ROUTE_ACTION_OPTION_KEYS,
+    "bypass" to ROUTE_ACTION_OPTION_KEYS,
+    "route-options" to (ROUTE_ACTION_OPTION_KEYS - "outbound"),
+    "reject" to setOf("method", "no_drop"),
+    "hijack-dns" to emptySet(),
+    "sniff" to setOf("sniffer", "timeout", "sniff_override_destination"),
+    "resolve" to setOf("server", "timeout", "strategy", "disable_cache", "disable_optimistic_cache", "rewrite_ttl", "client_subnet"),
+)
+private val VALID_RULE_ACTIONS = ACTION_SPECIFIC_ALLOWED_KEYS.keys
+
 internal fun reconcileUserRouteRule(
     ruleObj: Rule_DefaultOptions,
     ruleOutboundId: Long,
     resolvedOutboundTag: String,
     rawCustomConfig: String?,
 ): ReconciledUserRouteRule {
-    val directives = parseCustomRuleDirectives(rawCustomConfig)
-    ruleObj._hack_custom_config = rawCustomConfig
-
-    if (directives.usesNonRouteAction) {
-        // Non-route actions ("route-options", "reject", "hijack-dns", "sniff", "resolve", "bypass")
-        // forbid a stray default `"outbound"` in sing-box 1.14.10+. If `"bypass"` explicitly sets
-        // `"outbound"` in `rawCustomConfig`, `SingBoxOptions` `mergeJSON` will populate it directly.
-        ruleObj.outbound = null
-        if (ruleObj.checkEmpty()) {
-            return ReconciledUserRouteRule(
-                rule = null,
-                warnMissingOutbound = false,
-                recordReferencedOutbound = false,
-                emitDnsRules = false,
-            )
+    // 1. Parse custom JSON into a map first (never attach raw string to _hack_custom_config).
+    val customMap: Map<String, Any?> = runCatching {
+        if (rawCustomConfig.isNullOrBlank()) emptyMap()
+        else {
+            val parsed = com.google.gson.JsonParser.parseString(rawCustomConfig)
+            if (!parsed.isJsonObject) return ReconciledUserRouteRule(null, false, false, false)
+            gson.fromJson<Map<String, Any?>>(rawCustomConfig, Map::class.java) ?: emptyMap()
         }
-        return ReconciledUserRouteRule(
-            rule = ruleObj,
-            warnMissingOutbound = false,
-            recordReferencedOutbound = false,
-            emitDnsRules = false,
-        )
-    }
+    }.getOrDefault(emptyMap())
 
-    if (directives.hasCustomOutbound) {
-        // Custom JSON supplies its own `"outbound"` (with default/explicit `"action": "route"`).
-        // Clear `ruleObj.outbound` and never emit `"action": "reject"` even if GUI outbound was Block (-2L).
-        ruleObj.outbound = null
-        if (ruleObj.checkEmpty()) {
-            return ReconciledUserRouteRule(
-                rule = null,
-                warnMissingOutbound = false,
-                recordReferencedOutbound = false,
-                emitDnsRules = false,
-            )
+    // 2. Build GUI baseline action + outbound without raw custom overwrite.
+    val guiOutbound = resolvedOutboundTag.takeIf { it.isNotBlank() }
+    val guiIsBlock = guiOutbound == TAG_BLOCK
+    val guiBaseMap = LinkedHashMap<String, Any?>(ruleObj.apply {
+        outbound = guiOutbound
+        action = when {
+            !action.isNullOrBlank() && action in VALID_RULE_ACTIONS -> action
+            guiIsBlock -> "reject"
+            else -> null
         }
-        return ReconciledUserRouteRule(
-            rule = ruleObj,
-            warnMissingOutbound = false,
-            recordReferencedOutbound = false,
-            emitDnsRules = false,
-        )
+    }.asMap())
+    ruleObj._hack_config_map = mutableMapOf()
+    ruleObj._hack_custom_config = null
+
+    // GUI action baseline: Block maps to reject, else any GUI preset action, else route.
+    val guiAction = (guiBaseMap["action"] as? String)?.trim().orEmpty().ifEmpty {
+        if (guiIsBlock) "reject" else "route"
     }
 
-    ruleObj.outbound = resolvedOutboundTag
-    if (ruleObj.checkEmpty()) {
-        return ReconciledUserRouteRule(
-            rule = null,
-            warnMissingOutbound = false,
-            recordReferencedOutbound = false,
-            emitDnsRules = false,
-        )
+    // 3. Determine effective action: custom wins if valid non-blank; explicit custom outbound overrides GUI's derived reject.
+    val customHasActionKey = customMap.containsKey("action")
+    val customActionStr = (customMap["action"] as? String)?.trim()
+    val customOutStr = (customMap["outbound"] as? String)?.trim()?.takeIf { it.isNotBlank() }
+    val effectiveAction = when {
+        customActionStr != null && customActionStr in VALID_RULE_ACTIONS -> customActionStr
+        customOutStr != null && customActionStr.isNullOrEmpty() -> "route"
+        customActionStr.isNullOrEmpty() -> guiAction
+        customHasActionKey -> guiAction
+        else -> guiAction
     }
-    if (ruleObj.outbound.isNullOrBlank()) {
-        return ReconciledUserRouteRule(
-            rule = null,
-            warnMissingOutbound = true,
-            recordReferencedOutbound = false,
-            emitDnsRules = false,
-        )
+
+    // 4. Merge condition/other keys (strip action/outbound from merge first; handle them explicitly below).
+    val merged = LinkedHashMap<String, Any?>(guiBaseMap)
+    merged.remove("action")
+    merged.remove("outbound")
+    merged.remove("_hack_config_map")
+    merged.remove("_hack_custom_config")
+    val filteredCustom = LinkedHashMap<String, Any?>(customMap)
+    filteredCustom.remove("action")
+    filteredCustom.remove("outbound")
+    filteredCustom.remove("+outbound")
+    filteredCustom.remove("outbound+")
+    Util.mergeMap(merged as MutableMap<String, Any?>, filteredCustom as Map<String, Any?>)
+    merged.remove("outbound")
+    merged.remove("action")
+
+
+
+    if (effectiveAction == "route") {
+        // Canonical route rule: omit "action" (legacy form) and always provide non-blank string outbound.
+        val chosenOutbound = customOutStr ?: (guiOutbound?.takeIf { !guiIsBlock })
+        if (chosenOutbound == null) {
+            // GUI was Block (or missing) and custom explicitly forced action:"route":
+            // use the main proxy selector so explicit user intent to route is not silently turned into reject.
+            if (customActionStr == "route") {
+                merged["outbound"] = TAG_PROXY
+            } else {
+                return ReconciledUserRouteRule(
+                    rule = null,
+                    warnMissingOutbound = true,
+                    recordReferencedOutbound = false,
+                    emitDnsRules = false,
+                )
+            }
+        } else {
+            merged["outbound"] = chosenOutbound
+        }
+        // Strip non-route-only option keys that are invalid on plain route rules:
+        merged.remove("sniff_override_destination")
+        merged.remove("method")
+        merged.remove("no_drop")
+        merged.entries.removeIf { it.key.startsWith("_") || it.value == null }
+    } else {
+        // Non-route action (reject / route-options / bypass / hijack-dns / sniff / resolve).
+        val allowed = ACTION_SPECIFIC_ALLOWED_KEYS[effectiveAction].orEmpty()
+        merged.entries.removeIf { (k, v) ->
+            k.startsWith("_") || v == null ||
+                (k !in CONDITION_KEYS_FOR_RULE && k != "action" && k !in allowed)
+        }
+        if (effectiveAction == "bypass" && customOutStr != null) {
+            // Only bypass may carry an explicit custom outbound (RouteActionOptions).
+            merged["outbound"] = customOutStr
+        } else {
+            merged.remove("outbound")
+        }
+        if (effectiveAction == "route-options") {
+            if (merged["tls_fragment"] == true && merged["tls_record_fragment"] == true) {
+                merged["tls_record_fragment"] = false
+            }
+            val hasAny = (ROUTE_ACTION_OPTION_KEYS - "outbound").any { k ->
+                val v = merged[k]
+                v != null && v != false
+            }
+            if (!hasAny) {
+                // Empty route-options is rejected by sing-box; fall back to a plain route rule.
+                merged.remove("action")
+                val out = customOutStr ?: (guiOutbound?.takeIf { !guiIsBlock }) ?: TAG_PROXY
+                merged["outbound"] = out
+                return finalizeReconciledRule(ruleObj, merged, isRoute = true, ruleOutboundId = ruleOutboundId, resolvedOutboundTag = resolvedOutboundTag)
+            }
+        }
+        merged["action"] = effectiveAction
     }
-    if (ruleObj.outbound == TAG_BLOCK) {
-        ruleObj.outbound = null
-        ruleObj.action = "reject"
-    }
+
+    merged.entries.removeIf { it.key.startsWith("_") || it.value == null }
+    return finalizeReconciledRule(ruleObj, merged, isRoute = (effectiveAction == "route"), ruleOutboundId = ruleOutboundId, resolvedOutboundTag = resolvedOutboundTag)
+}
+
+private fun finalizeReconciledRule(
+    ruleObj: Rule_DefaultOptions,
+    merged: MutableMap<String, Any?>,
+    isRoute: Boolean,
+    ruleOutboundId: Long,
+    resolvedOutboundTag: String,
+): ReconciledUserRouteRule {
+    ruleObj._hack_config_map = LinkedHashMap(merged)
+    ruleObj._hack_custom_config = null
+    ruleObj.action = merged["action"] as? String
+    ruleObj.outbound = merged["outbound"] as? String
     return ReconciledUserRouteRule(
         rule = ruleObj,
         warnMissingOutbound = false,
-        recordReferencedOutbound = ruleOutboundId > 0L && resolvedOutboundTag.isNotEmpty(),
-        emitDnsRules = true,
+        recordReferencedOutbound = isRoute && ruleOutboundId > 0L && resolvedOutboundTag.isNotEmpty(),
+        emitDnsRules = isRoute,
     )
 }
+
+
+
+private val CONDITION_KEYS_FOR_RULE = setOf(
+    "inbound", "ip_version", "network", "auth_user", "protocol", "domain", "domain_suffix",
+    "domain_keyword", "domain_regex", "rule_set", "source_ip_is_private", "ip_is_private",
+    "source_ip_cidr", "ip_cidr", "source_port", "source_port_range", "port", "port_range",
+    "process_name", "process_path", "package_name", "user", "user_id", "clash_mode", "invert", "type",
+)
 
 internal fun resolveRuleOutboundTag(
     outId: Long,

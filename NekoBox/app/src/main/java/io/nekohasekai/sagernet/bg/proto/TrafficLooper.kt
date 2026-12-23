@@ -454,13 +454,13 @@ internal suspend fun persistSettledTraffic(
             }
         }
         if (dirtyUpdates.isNotEmpty()) {
+            val committed = ArrayList<SettledProfileTraffic>(dirtyUpdates.size)
             runInTx {
                 for (item in dirtyUpdates) {
                     val stillDirty = synchronized(stateLock) {
                         if (tracker.isStaleSettlement(item.profileId, item.groupId, item.clearGeneration, item.settlementSeq)) {
                             false
                         } else if (!tracker.needsPersistence(item.profileId, item.tx, item.rx)) {
-                            tracker.markSettlementPersisted(item.profileId, item.settlementSeq, item.tx, item.rx)
                             false
                         } else {
                             true
@@ -468,14 +468,19 @@ internal suspend fun persistSettledTraffic(
                     }
                     if (!stillDirty) continue
                     updateTraffic(item.profileId, item.tx, item.rx)
-                    synchronized(stateLock) {
-                        tracker.markSettlementPersisted(item.profileId, item.settlementSeq, item.tx, item.rx)
-                    }
+                    committed.add(item)
                     traffic[item.profileId] = TrafficData(
                         id = item.profileId,
                         rx = item.rx,
                         tx = item.tx,
                     )
+                }
+            }
+            // Only advance in-memory persisted watermarks AFTER the transaction commits
+            // successfully; on rollback runInTx throws and nothing is marked persisted.
+            synchronized(stateLock) {
+                for (item in committed) {
+                    tracker.markSettlementPersisted(item.profileId, item.settlementSeq, item.tx, item.rx)
                 }
             }
         }
@@ -622,6 +627,7 @@ class TrafficLooper(
                         }
                     }
                     if (dirtyRecords.isNotEmpty()) {
+                        val committed = ArrayList<SettledProfileTraffic>(dirtyRecords.size)
                         SagerDatabase.instance.withTransaction {
                             for (settled in dirtyRecords) {
                                 val stillValid = synchronized(stateLock) {
@@ -634,15 +640,19 @@ class TrafficLooper(
                                 }
                                 if (stillValid) {
                                     ProfileManager.updateTraffic(settled.profileId, settled.tx, settled.rx)
-                                    synchronized(stateLock) {
-                                        tracker.markSettlementPersisted(
-                                            settled.profileId,
-                                            settled.settlementSeq,
-                                            settled.tx,
-                                            settled.rx,
-                                        )
-                                    }
+                                    committed.add(settled)
                                 }
+                            }
+                        }
+                        // Advance persisted watermarks only after withTransaction commits.
+                        synchronized(stateLock) {
+                            for (settled in committed) {
+                                tracker.markSettlementPersisted(
+                                    settled.profileId,
+                                    settled.settlementSeq,
+                                    settled.tx,
+                                    settled.rx,
+                                )
                             }
                         }
                     }
