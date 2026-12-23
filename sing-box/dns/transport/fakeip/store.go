@@ -123,13 +123,15 @@ func (s *Store) Start() error {
 		v6Match := metadata.Inet6Range == s.inet6.addressRange
 		v4RangeChanged := metadata.Inet4Range.IsValid() && s.inet4.addressRange.IsValid() && !v4Match
 		v6RangeChanged := metadata.Inet6Range.IsValid() && s.inet6.addressRange.IsValid() && !v6Match
+		v4Reenabled := !metadata.Inet4Range.IsValid() && s.inet4.addressRange.IsValid()
+		v6Reenabled := !metadata.Inet6Range.IsValid() && s.inet6.addressRange.IsValid()
 		switch {
 		case v4Match && v6Match:
 			s.inet4.current = metadata.Inet4Current
 			s.inet6.current = metadata.Inet6Current
 			s.inet4.reservedEnd = s.inet4.current
 			s.inet6.reservedEnd = s.inet6.current
-		case v4RangeChanged || v6RangeChanged || (!v4Match && !v6Match):
+		case v4RangeChanged || v6RangeChanged || v4Reenabled || v6Reenabled || (!v4Match && !v6Match):
 			s.inet4.resetCurrent()
 			s.inet6.resetCurrent()
 			_ = storage.FakeIPReset()
@@ -193,7 +195,17 @@ func (s *Store) Create(domain string, isIPv6 bool) (netip.Addr, error) {
 	if s.closed.Load() || s.storage == nil {
 		return netip.Addr{}, E.New("fakeip store is not started")
 	}
-	if address, loaded := s.storage.FakeIPLoadDomain(domain, isIPv6); loaded {
+	pool := &s.inet4
+	if isIPv6 {
+		pool = &s.inet6
+	}
+	if !pool.addressRange.IsValid() {
+		if isIPv6 {
+			return netip.Addr{}, E.New("missing IPv6 fakeip address range")
+		}
+		return netip.Addr{}, E.New("missing IPv4 fakeip address range")
+	}
+	if address, loaded := s.storage.FakeIPLoadDomain(domain, isIPv6); loaded && pool.addressRange.Contains(address) {
 		return address, nil
 	}
 
@@ -205,14 +217,10 @@ func (s *Store) Create(domain string, isIPv6 bool) (netip.Addr, error) {
 	}
 
 	// Double-check after acquiring lock
-	if address, loaded := s.storage.FakeIPLoadDomain(domain, isIPv6); loaded {
+	if address, loaded := s.storage.FakeIPLoadDomain(domain, isIPv6); loaded && pool.addressRange.Contains(address) {
 		return address, nil
 	}
 
-	pool := &s.inet4
-	if isIPv6 {
-		pool = &s.inet6
-	}
 	if !pool.current.IsValid() {
 		if isIPv6 {
 			return netip.Addr{}, E.New("missing IPv6 fakeip address range")
@@ -254,7 +262,7 @@ func (s *Store) Create(domain string, isIPv6 bool) (netip.Addr, error) {
 }
 
 func (s *Store) Lookup(address netip.Addr) (string, bool) {
-	if s.closed.Load() || s.storage == nil {
+	if s.closed.Load() || s.storage == nil || !s.Contains(address) {
 		return "", false
 	}
 	return s.storage.FakeIPLoad(address)

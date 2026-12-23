@@ -171,6 +171,7 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 	onClose, err = registerInterrupt(chain, interruptCloser{closer: conn, cancel: cancelDial}, onClose)
 	if err != nil {
 		cancelDial()
+		_ = conn.Close()
 		return err
 	}
 	outbound := chain[len(chain)-1]
@@ -374,6 +375,7 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 	onClose, err = registerInterrupt(chain, interruptCloser{closer: conn, cancel: cancelDial}, onClose)
 	if err != nil {
 		cancelDial()
+		_ = conn.Close()
 		return err
 	}
 	outbound := chain[len(chain)-1]

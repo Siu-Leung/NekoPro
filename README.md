@@ -17,10 +17,10 @@ NekoPro 是一个独立维护、面向 Android 的个人代理客户端开源派
 ## 主要特性
 
 - 基于上游 [`SagerNet/sing-box`](https://github.com/SagerNet/sing-box) `v1.14.10` 源码集成构建并维护本地适配补丁的核心网络栈（原生 Snell v4–v6 / 原生 AnyTLS / 原生 `uTLS v1.9.0-alpha.1` 与 REALITY 后量子 `X25519MLKEM768` / Typed DNS Schema / 乐观 DNS 缓存 / `quic-go v0.61`；本地补丁清单见 [`docs/VENDORED_PATCHES.md`](docs/VENDORED_PATCHES.md)）
-- 基于上游 [`MetaCubeX/mihomo`](https://github.com/MetaCubeX/mihomo) `v1.19.34+`（同步至上游 `Alpha@5807ee08`）源码集成的协议桥接层（内置 `mieru v3.40.0`、XHTTP HTTP/2 接收窗口扩展与时钟初始化修复、Hysteria UDP 分片重组修复）
+- 基于上游 [`MetaCubeX/mihomo`](https://github.com/MetaCubeX/mihomo) `v1.19.34+`（同步至上游 `Alpha@5807ee08`）源码集成的协议桥接层（内置 `mieru v3.41.0`、XHTTP HTTP/2 接收窗口扩展与时钟初始化修复、Hysteria UDP 分片重组修复）
 - **MASQUE (CONNECT-IP over HTTP/3 / Cloudflare WARP)** 协议集成
 - **VLESS-XHTTP + REALITY** 完整支持（兼容 `splithttp`、`mode`、`extra` XMUX、自定义证书与 ECH）
-- **Mieru `v3.40.0` 协议内置原生出站**（无需外部 `mieru-plugin`）
+- **Mieru `v3.41.0` 协议内置原生出站**（无需外部 `mieru-plugin`）
 - **Snell 原生集成**（采用上游 `SagerNet/sing-box v1.14.10` 原生 `protocol/snell` 与最新 `SagerNet/sing-snell`，支持 v4/v5 兼容客户端与 v6）
 - **Juicity 协议原生集成**（升级 `sing-juicity v0.3.1`，支持拥塞控制算法配置）
 - **真·速度测试与五源 BGP/ASN 拓扑探测**（支持按下载/上传速度排序、一键重测失败节点与出入口 IP/服务商持久化展示）
@@ -37,6 +37,13 @@ NekoPro 是一个独立维护、面向 Android 的个人代理客户端开源派
 - [最新正式版及 APK 下载](https://github.com/Siu-Leung/NekoPro/releases/latest)
 - 主力推荐：选择 `arm64-v8a` APK。
 - 历史版本完整记录：[`CHANGELOG.md`](CHANGELOG.md)
+
+### v1.5.10-rc2 预览版改动日志 (2026-12-23)
+
+- **`sing-box 1.14.10` 严格规则兼容与配置链路修复（`A-01` / `A-12`）**：修复自定义路由规则 JSON（`rule.config` 声明 `route-options` / `reject` / `hijack-dns` / `sniff` / `resolve` 或覆盖 `outbound`）时残留默认 `outbound` / `action: "reject"` 导致 `1.14.10` 严格解析启动失败的回归；修复 `Hysteria v1 FakeTCP` / `NekoBean` 作为链式出口跳时 `pastInboundTag` 未初始化崩溃。
+- **Go 双内核连接、DNS 与协议栈修复（`A-02` / `A-03` / `A-04` / `A-14` / `A-15` / `A-16` / `A-24` / `A-25` / `A-26`）**：修复 `v2rayquic` / `v2raygrpc` 首次切网 `InterfaceUpdated` 后永久 `net.ErrClosed` 变砖；为 `masque` / `vless_xhttp` / `anytls` 补齐活跃流引用计数，防止切组或 `CloseIdleConnections` 硬杀进行中的连接及未引用节点探测泄漏；DoQ 读写超时透传 `ctx.Err()` 并优雅退役黑洞 QUIC 连接；修复并发切节点 `registerInterrupt` 失败时的 `trafficcontrol` 僵尸连接泄漏、跨会话 FakeIP 地址段禁用重开越界缓存、`fallback` DNS 未引用时误 `Reset()` 共享成员、Mieru `HANDSHAKE_NO_WAIT` 本地提前关闭误轮换健康 mux、Clash API `/group/{name}/delay` 嵌套组 `direct` SSRF 校验遗漏，以及 `sing-box` REALITY 证书签名改为常量时间 `hmac.Equal`。
+- **`libcore` 跨层边界、启动与旧系统分应用路由（`A-08` / `A-09` / `A-13` / `A-17` / `A-20` / `A-27`）**：统一 Android 10+ 本地 DNS 的 VPN 物理网缺失哨兵（`-1L`），消除 UI 测速切网期间向 `tun0`/FakeIP 的 DNS 泄露，同时放行仅代理模式（`ProxyService`）与第三方 VPN/局域网共存时的本地 DNS；`queryDNSOverSocks5` 区分本地 SOCKS5 握手失联与远端 `1.1.1.1:53` 失败，确保自动回退 `8.8.8.8:53` 且不触发 `TrySocks5` 直连泄露；`InitCore` 先初始化日志再异步解压资产（消除主线程跨进程 `flock` 阻塞）；`SpeedTestSession` 取消/关闭时即时打断阻塞中的 `box.Start()`；`procfs` 补齐双栈 `::ffff:` 与通配符 UDP 查找以修复 Android 5–9 分应用路由；保留服务上下文修复 `ResetAllConnections(false)`。
+- **Android `:bg` 服务生命周期、订阅、流量与 UI 调度（`A-05` / `A-06` / `A-07` / `A-10` / `A-11` / `A-18` / `A-19` / `A-21` / `A-22` / `A-23` / `A-28` / `A-29` / `A-30`）**：阻止 `Stopping`/已停止状态收到 `RELOAD` 时复活用户主动停止的服务并处理 Android 12–15 前台异常；加锁同步 `BoxInstance` 创建/关闭与 `VpnService.startProcesses` 销毁回滚，并在 `stopRunner` 等待前主动中断阻塞启动；消除 `TileService` `bindService` 失败时的同步无限递归 `StackOverflowError`；`TrafficLooper` 引入脏标记按增量广播并在单事务内批量落盘；修复订阅端点指纹匹配的纯改名节点被 `AbstractBean.equals` 丢弃及自定义 JSON 破坏指纹匹配；串行化 Doze 休眠唤醒、修复在线切换 VPN↔Proxy 重启目标与 `:bg` `Executable.killAll` 误杀 UI 测速插件；修复节点搜索乱序/主线程查库/被刷新覆盖、单节点 IP 探测与测速并发冲突、全局自定义配置修改重载提示及关于页重复版本前缀（`VERSION_CODE=101`）。
 
 ### v1.5.10-rc1 预览版改动日志 (2026-12-22)
 

@@ -1,5 +1,6 @@
 package io.nekohasekai.sagernet.bg.proto
 
+import androidx.room.withTransaction
 import io.nekohasekai.sagernet.aidl.SpeedDisplayData
 import io.nekohasekai.sagernet.aidl.TrafficData
 import io.nekohasekai.sagernet.bg.BaseService
@@ -7,6 +8,7 @@ import io.nekohasekai.sagernet.bg.SagerConnection
 import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.database.ProfileManager
 import io.nekohasekai.sagernet.database.ProxyEntity
+import io.nekohasekai.sagernet.database.SagerDatabase
 import io.nekohasekai.sagernet.fmt.TAG_BYPASS
 import io.nekohasekai.sagernet.fmt.TAG_DIRECT
 import io.nekohasekai.sagernet.fmt.TAG_PROXY
@@ -69,6 +71,8 @@ internal class SelectorTrafficTracker(
     private var nextSettlementSeq: Long = 0L
     private val latestSettlementSeq = HashMap<Long, Long>()
     private val persistedSettlementSeq = HashMap<Long, Long>()
+    private val lastEmittedTotals = HashMap<Long, Pair<Long, Long>>()
+    private val lastPersistedTotals = HashMap<Long, Pair<Long, Long>>()
 
     private var selectorMemberTags: Set<String>? = null
     private val sessionTagTx = HashMap<String, Long>()
@@ -115,11 +119,19 @@ internal class SelectorTrafficTracker(
         return settlementSeq <= persisted
     }
 
+    fun needsPersistence(profileId: Long, tx: Long, rx: Long): Boolean =
+        lastPersistedTotals[profileId] != (tx to rx)
+
     fun markSettlementPersisted(profileId: Long, settlementSeq: Long) {
         val prev = persistedSettlementSeq[profileId] ?: 0L
         if (settlementSeq > prev) {
             persistedSettlementSeq[profileId] = settlementSeq
         }
+    }
+
+    fun markSettlementPersisted(profileId: Long, settlementSeq: Long, tx: Long, rx: Long) {
+        markSettlementPersisted(profileId, settlementSeq)
+        lastPersistedTotals[profileId] = tx to rx
     }
 
     private fun allocateSettlementSeq(profileId: Long): Long {
@@ -146,6 +158,8 @@ internal class SelectorTrafficTracker(
         idMap.clear()
         tagMap.clear()
         tagsByProfile.clear()
+        lastEmittedTotals.clear()
+        lastPersistedTotals.clear()
         memberTagsById = profileTags
         sessionTagTx.clear()
         sessionTagRx.clear()
@@ -186,6 +200,9 @@ internal class SelectorTrafficTracker(
                 )
                 idMap[ent.id] = item
                 tagMap[tag] = item
+                val initialTotals = ent.tx to ent.rx
+                lastEmittedTotals[ent.id] = initialTotals
+                lastPersistedTotals[ent.id] = initialTotals
                 Logs.d("traffic count $tag to ${ent.id}")
             }
         }
@@ -277,9 +294,16 @@ internal class SelectorTrafficTracker(
         }
 
         val perProfileSnapshots = if (includeProfileSnapshots) {
-            idMap.mapNotNull { (id, item) ->
-                if (id >= 0L) TrafficData(id = id, rx = item.rx, tx = item.tx) else null
+            val dirtySnapshots = ArrayList<TrafficData>()
+            for ((id, item) in idMap) {
+                if (id < 0L) continue
+                val totals = item.tx to item.rx
+                if (lastEmittedTotals[id] != totals) {
+                    lastEmittedTotals[id] = totals
+                    dirtySnapshots.add(TrafficData(id = id, rx = item.rx, tx = item.tx))
+                }
             }
+            dirtySnapshots
         } else {
             emptyList()
         }
@@ -331,6 +355,8 @@ internal class SelectorTrafficTracker(
                         rxRate = 0L
                         lastUpdate = clearedAt
                     }
+                    lastEmittedTotals.remove(ent.id)
+                    lastPersistedTotals.remove(ent.id)
                     val seq = allocateSettlementSeq(ent.id)
                     markSettlementPersisted(ent.id, seq)
                 }
@@ -361,6 +387,24 @@ internal suspend fun persistSettledTraffic(
     trafficMap: Map<String, List<ProxyEntity>>,
     ensureInitialized: () -> Boolean,
     updateTraffic: suspend (profileId: Long, tx: Long, rx: Long) -> Unit,
+): Map<Long, TrafficData> = persistSettledTraffic(
+    tracker = tracker,
+    stateLock = stateLock,
+    persistMutex = persistMutex,
+    trafficMap = trafficMap,
+    ensureInitialized = ensureInitialized,
+    runInTx = { block -> block() },
+    updateTraffic = updateTraffic,
+)
+
+internal suspend fun persistSettledTraffic(
+    tracker: SelectorTrafficTracker,
+    stateLock: Any,
+    persistMutex: Mutex,
+    trafficMap: Map<String, List<ProxyEntity>>,
+    ensureInitialized: () -> Boolean,
+    runInTx: suspend (suspend () -> Unit) -> Unit,
+    updateTraffic: suspend (profileId: Long, tx: Long, rx: Long) -> Unit,
 ): Map<Long, TrafficData> {
     val (snapshots, capturedGroupGens) = synchronized(stateLock) {
         if (!ensureInitialized()) return emptyMap()
@@ -378,26 +422,61 @@ internal suspend fun persistSettledTraffic(
     val traffic = mutableMapOf<Long, TrafficData>()
     persistMutex.withLock {
         val handledIds = HashSet<Long>()
+        val dirtyUpdates = ArrayList<SettledProfileTraffic>()
         trafficMap.forEach { (_, ents) ->
             for (ent in ents) {
                 if (!handledIds.add(ent.id)) continue
                 val (txVal, rxVal, seq) = snapshots[ent.id] ?: continue
                 val capturedGen = capturedGroupGens[ent.groupId] ?: 0L
-                val isStale = synchronized(stateLock) {
-                    tracker.isStaleSettlement(ent.id, ent.groupId, capturedGen, seq)
+                val shouldPersist = synchronized(stateLock) {
+                    if (tracker.isStaleSettlement(ent.id, ent.groupId, capturedGen, seq)) {
+                        false
+                    } else if (!tracker.needsPersistence(ent.id, txVal, rxVal)) {
+                        tracker.markSettlementPersisted(ent.id, seq, txVal, rxVal)
+                        false
+                    } else {
+                        true
+                    }
                 }
-                if (isStale) continue
+                if (!shouldPersist) continue
                 ent.rx = rxVal
                 ent.tx = txVal
-                updateTraffic(ent.id, txVal, rxVal)
-                synchronized(stateLock) {
-                    tracker.markSettlementPersisted(ent.id, seq)
-                }
-                traffic[ent.id] = TrafficData(
-                    id = ent.id,
-                    rx = rxVal,
-                    tx = txVal,
+                dirtyUpdates.add(
+                    SettledProfileTraffic(
+                        profileId = ent.id,
+                        tx = txVal,
+                        rx = rxVal,
+                        groupId = ent.groupId,
+                        clearGeneration = capturedGen,
+                        settlementSeq = seq,
+                    )
                 )
+            }
+        }
+        if (dirtyUpdates.isNotEmpty()) {
+            runInTx {
+                for (item in dirtyUpdates) {
+                    val stillDirty = synchronized(stateLock) {
+                        if (tracker.isStaleSettlement(item.profileId, item.groupId, item.clearGeneration, item.settlementSeq)) {
+                            false
+                        } else if (!tracker.needsPersistence(item.profileId, item.tx, item.rx)) {
+                            tracker.markSettlementPersisted(item.profileId, item.settlementSeq, item.tx, item.rx)
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                    if (!stillDirty) continue
+                    updateTraffic(item.profileId, item.tx, item.rx)
+                    synchronized(stateLock) {
+                        tracker.markSettlementPersisted(item.profileId, item.settlementSeq, item.tx, item.rx)
+                    }
+                    traffic[item.profileId] = TrafficData(
+                        id = item.profileId,
+                        rx = item.rx,
+                        tx = item.tx,
+                    )
+                }
             }
         }
     }
@@ -460,6 +539,7 @@ class TrafficLooper(
             persistMutex = persistMutex,
             trafficMap = trafficMap,
             ensureInitialized = ::ensureInitializedLocked,
+            runInTx = { block -> SagerDatabase.instance.withTransaction { block() } },
             updateTraffic = ProfileManager::updateTraffic,
         )
     }
@@ -480,6 +560,7 @@ class TrafficLooper(
             persistMutex = persistMutex,
             trafficMap = trafficMap,
             ensureInitialized = ::ensureInitializedLocked,
+            runInTx = { block -> SagerDatabase.instance.withTransaction { block() } },
             updateTraffic = ProfileManager::updateTraffic,
         )
         if (data.proxy !== proxy) return // No callbacks to a detached or replacement service.
@@ -513,19 +594,55 @@ class TrafficLooper(
         if (persistEnabled && settledRecords.isNotEmpty()) {
             sc.launch {
                 persistMutex.withLock {
+                    val dirtyRecords = ArrayList<SettledProfileTraffic>()
                     for (settled in settledRecords) {
-                        val isStale = synchronized(stateLock) {
-                            tracker.isStaleSettlement(
-                                profileId = settled.profileId,
-                                groupId = settled.groupId,
-                                capturedGroupGeneration = settled.clearGeneration,
-                                settlementSeq = settled.settlementSeq,
-                            )
+                        val shouldPersist = synchronized(stateLock) {
+                            if (tracker.isStaleSettlement(
+                                    profileId = settled.profileId,
+                                    groupId = settled.groupId,
+                                    capturedGroupGeneration = settled.clearGeneration,
+                                    settlementSeq = settled.settlementSeq,
+                                )
+                            ) {
+                                false
+                            } else if (!tracker.needsPersistence(settled.profileId, settled.tx, settled.rx)) {
+                                tracker.markSettlementPersisted(
+                                    settled.profileId,
+                                    settled.settlementSeq,
+                                    settled.tx,
+                                    settled.rx,
+                                )
+                                false
+                            } else {
+                                true
+                            }
                         }
-                        if (!isStale) {
-                            ProfileManager.updateTraffic(settled.profileId, settled.tx, settled.rx)
-                            synchronized(stateLock) {
-                                tracker.markSettlementPersisted(settled.profileId, settled.settlementSeq)
+                        if (shouldPersist) {
+                            dirtyRecords.add(settled)
+                        }
+                    }
+                    if (dirtyRecords.isNotEmpty()) {
+                        SagerDatabase.instance.withTransaction {
+                            for (settled in dirtyRecords) {
+                                val stillValid = synchronized(stateLock) {
+                                    !tracker.isStaleSettlement(
+                                        profileId = settled.profileId,
+                                        groupId = settled.groupId,
+                                        capturedGroupGeneration = settled.clearGeneration,
+                                        settlementSeq = settled.settlementSeq,
+                                    ) && tracker.needsPersistence(settled.profileId, settled.tx, settled.rx)
+                                }
+                                if (stillValid) {
+                                    ProfileManager.updateTraffic(settled.profileId, settled.tx, settled.rx)
+                                    synchronized(stateLock) {
+                                        tracker.markSettlementPersisted(
+                                            settled.profileId,
+                                            settled.settlementSeq,
+                                            settled.tx,
+                                            settled.rx,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

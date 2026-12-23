@@ -39,6 +39,9 @@ class VpnService : BaseVpnService(),
     private val protectServerOwner = AtomicLong()
 
     @Volatile
+    private var serviceDestroyed = false
+
+    @Volatile
     override var upstreamInterfaceName: String? = null
     @Volatile
     override var lastConnectedInterfaceName: String? = null
@@ -47,9 +50,23 @@ class VpnService : BaseVpnService(),
         DataStore.serviceMode == Key.MODE_VPN && prepare(this) == null
 
     override suspend fun startProcesses() {
-        DataStore.vpnService = this
-        protectServerOwner.set(libcore.Libcore.startProtectServer())
-        super.startProcesses() // launch proxy instance
+        if (serviceDestroyed || data.state != BaseService.State.Connecting || data.proxy == null) {
+            throw kotlinx.coroutines.CancellationException("VpnService destroyed or no longer connecting")
+        }
+        try {
+            DataStore.vpnService = this
+            protectServerOwner.set(libcore.Libcore.startProtectServer())
+            super.startProcesses() // launch proxy instance
+            if (serviceDestroyed) {
+                closeVpnInterface()
+                releaseProtectServer()
+                throw kotlinx.coroutines.CancellationException("VpnService destroyed during startup")
+            }
+        } catch (t: Throwable) {
+            closeVpnInterface()
+            releaseProtectServer()
+            throw t
+        }
     }
 
     @Volatile
@@ -61,12 +78,17 @@ class VpnService : BaseVpnService(),
             .apply { acquire() }
     }
 
-    override fun onDestroyPlatformCleanup() {
+    private fun closeVpnInterface() {
         runCatching { conn?.close() }.onFailure { Logs.w(it) }
         conn = null
         if (DataStore.vpnService === this) {
             DataStore.vpnService = null
         }
+    }
+
+    override fun onDestroyPlatformCleanup() {
+        serviceDestroyed = true
+        closeVpnInterface()
     }
 
     override fun onDestroyPlatformAsyncCleanup() {
@@ -75,7 +97,7 @@ class VpnService : BaseVpnService(),
 
     @Suppress("EXPERIMENTAL_API_USAGE")
     override fun killProcesses() {
-        onDestroyPlatformCleanup()
+        closeVpnInterface()
         try {
             super.killProcesses()
         } finally {
@@ -111,7 +133,10 @@ class VpnService : BaseVpnService(),
                         ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     )
                 }.onFailure { Logs.w(it) }
-            } else return super<BaseService.Interface>.onStartCommand(intent, flags, startId)
+            } else {
+                serviceDestroyed = false
+                return super<BaseService.Interface>.onStartCommand(intent, flags, startId)
+            }
         }
         // We were started via startForegroundService(): satisfy startForeground() safely
         // before stopping so Android 8+/14+ neither throws ForegroundServiceDidNotStartInTimeException
@@ -262,7 +287,14 @@ class VpnService : BaseVpnService(),
 
         metered = DataStore.meteredNetwork
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(metered)
+        if (serviceDestroyed || data.state != BaseService.State.Connecting) {
+            throw kotlinx.coroutines.CancellationException("VpnService destroyed or no longer connecting")
+        }
         conn = builder.establish() ?: throw NullConnectionException()
+        if (serviceDestroyed) {
+            closeVpnInterface()
+            throw kotlinx.coroutines.CancellationException("VpnService destroyed during TUN establish")
+        }
         // Re-apply latest underlying network in case onAvailable arrived while establish() ran.
         if (SagerNet.underlyingNetwork != null) {
             updateUnderlyingNetwork()

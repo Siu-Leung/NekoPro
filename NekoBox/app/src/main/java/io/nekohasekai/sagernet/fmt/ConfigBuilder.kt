@@ -155,7 +155,9 @@ fun buildConfig(
     val extraRules = if (forTest || isGlobalMode) listOf() else SagerDatabase.rulesDao.enabledRules()
     val extraProxies =
         if (forTest) mapOf() else SagerDatabase.proxyDao.getEntities(extraRules.mapNotNull { rule ->
-            rule.outbound.takeIf { it > 0 && it != proxy.id }
+            rule.outbound.takeIf {
+                it > 0 && it != proxy.id && !parseCustomRuleDirectives(rule.config).overridesGuiOutbound
+            }
         }.toHashSet().toList()).associateBy { it.id }
     val buildSelector = !forTest && group?.isSelector == true && !forExport
     val userDNSRuleList = mutableListOf<DNSRule_DefaultOptions>()
@@ -326,6 +328,7 @@ fun buildConfig(
                     )
                 }
             }
+            validateExternalChainHopMapping(profileList)
 
             // Stage all mutations locally and snapshot allocator/DNS plan so a broken chain
             // never pollutes shared outbounds, endpoints, route rules, or globalOutbounds.
@@ -347,7 +350,7 @@ fun buildConfig(
 
             var currentOutbound: SingBoxOption
             lateinit var pastOutbound: SingBoxOption
-            lateinit var pastInboundTag: String
+            var pastInboundTag: String? = null
             var pastEntity: ProxyEntity? = null
             val externalChainMap = LinkedHashMap<Int, ProxyEntity>()
             val stagedOutbounds = ArrayList<SingBoxOption>()
@@ -431,8 +434,11 @@ fun buildConfig(
                     if (index > 0) {
                         // chain route/proxy rules
                         if (pastEntity!!.needExternal()) {
+                            val inboundTag = pastInboundTag ?: throw IllegalStateException(
+                                "Profile '${pastEntity!!.displayName()}' does not support upstream proxy chaining"
+                            )
                             stagedRouteRules.add(Rule_DefaultOptions().apply {
-                                inbound = listOf(pastInboundTag)
+                                inbound = listOf(inboundTag)
                                 outbound = tagOut
                             })
                         } else {
@@ -600,6 +606,7 @@ fun buildConfig(
                     } else {
                         null
                     }
+                    var currentInboundTag: String? = null
                     if (bean.canMapping() && proxyEntity.needExternal()) {
                         // With ss protect, don't use mapping
                         var needExternal = true
@@ -628,7 +635,7 @@ fun buildConfig(
                                 override_address = bean.serverAddress
                                 override_port = bean.serverPort
 
-                                pastInboundTag = tag
+                                currentInboundTag = tag
 
                                 // no chain rule and not outbound, so need to set to direct
                                 if (index == profileList.lastIndex) {
@@ -661,6 +668,7 @@ fun buildConfig(
                     } else {
                         stagedOutbounds.add(currentOutbound)
                     }
+                    pastInboundTag = currentInboundTag
                     pastOutbound = currentOutbound
                     pastEntity = proxyEntity
                 }
@@ -772,15 +780,15 @@ fun buildConfig(
                 continue
             }
             val ruleSets = mutableListOf<RuleSet>()
+            var domainList: List<String>? = null
 
             val ruleObj = Rule_DefaultOptions().apply {
                 if (uidList.isNotEmpty()) {
                     user_id = uidList
                 }
-                var domainList: List<String>? = null
                 if (rule.domains.isNotBlank()) {
                     domainList = rule.domains.listByLineOrComma()
-                    makeSingBoxRule(domainList, false)
+                    makeSingBoxRule(domainList!!, false)
                 }
                 if (rule.ip.isNotBlank()) {
                     makeSingBoxRule(rule.ip.listByLineOrComma(), true)
@@ -809,65 +817,59 @@ fun buildConfig(
                 if (rule.protocol.isNotBlank()) {
                     protocol = rule.protocol.listByLineOrComma()
                 }
-
-                fun makeDnsRuleObj(): DNSRule_DefaultOptions {
-                    return DNSRule_DefaultOptions().apply {
-                        if (uidList.isNotEmpty()) user_id = uidList
-                        domainList?.let { makeSingBoxRule(it) }
-                    }
-                }
-
-                val hasNonDnsConditions =
-                    rule.ip.isNotBlank() ||
-                        rule.port.isNotBlank() ||
-                        rule.sourcePort.isNotBlank() ||
-                        rule.network.isNotBlank() ||
-                        rule.source.isNotBlank() ||
-                        rule.protocol.isNotBlank() ||
-                        rule.config.isNotBlank()
-
-                val resolvedOutboundTag = resolveRuleOutboundTag(
-                    outId = rule.outbound,
-                    mainProxyId = proxy.id,
-                    buildSelector = buildSelector,
-                    tagMap = tagMap,
-                )
-                if (rule.outbound > 0L && resolvedOutboundTag.isNotEmpty()) {
-                    referencedProfileIds.add(rule.outbound)
-                }
-
-                if (!hasNonDnsConditions) {
-                    userDNSRuleList += buildUserRuleDnsRules(
-                        outId = rule.outbound,
-                        resolvedOutboundTag = resolvedOutboundTag,
-                        useFakeDns = useFakeDns,
-                        makeBaseRule = ::makeDnsRuleObj,
-                    )
-                }
-
-                outbound = resolvedOutboundTag
-
-                _hack_custom_config = rule.config
             }
 
-            if (!ruleObj.checkEmpty()) {
-                if (ruleObj.outbound.isNullOrBlank()) {
-                    runOnMainDispatcher {
-                        Toast.makeText(
-                            SagerNet.application,
-                            "Warning: " + rule.displayName() + ": A non-existent outbound was specified.",
-                            Toast.LENGTH_LONG
-                        ).show()
-                    }
-                } else {
-                    // block 改用新的写法
-                    if (ruleObj.outbound == TAG_BLOCK) {
-                        ruleObj.outbound = null
-                        ruleObj.action = "reject"
-                    }
-                    route.rules.add(ruleObj)
-                    route.rule_set.addAll(ruleSets)
+            fun makeDnsRuleObj(): DNSRule_DefaultOptions {
+                return DNSRule_DefaultOptions().apply {
+                    if (uidList.isNotEmpty()) user_id = uidList
+                    domainList?.let { makeSingBoxRule(it) }
                 }
+            }
+
+            val hasNonDnsConditions =
+                rule.ip.isNotBlank() ||
+                    rule.port.isNotBlank() ||
+                    rule.sourcePort.isNotBlank() ||
+                    rule.network.isNotBlank() ||
+                    rule.source.isNotBlank() ||
+                    rule.protocol.isNotBlank() ||
+                    rule.config.isNotBlank()
+
+            val resolvedOutboundTag = resolveRuleOutboundTag(
+                outId = rule.outbound,
+                mainProxyId = proxy.id,
+                buildSelector = buildSelector,
+                tagMap = tagMap,
+            )
+
+            val reconciled = reconcileUserRouteRule(
+                ruleObj = ruleObj,
+                ruleOutboundId = rule.outbound,
+                resolvedOutboundTag = resolvedOutboundTag,
+                rawCustomConfig = rule.config,
+            )
+            if (reconciled.recordReferencedOutbound) {
+                referencedProfileIds.add(rule.outbound)
+            }
+            if (reconciled.emitDnsRules && !hasNonDnsConditions) {
+                userDNSRuleList += buildUserRuleDnsRules(
+                    outId = rule.outbound,
+                    resolvedOutboundTag = resolvedOutboundTag,
+                    useFakeDns = useFakeDns,
+                    makeBaseRule = ::makeDnsRuleObj,
+                )
+            }
+            if (reconciled.warnMissingOutbound) {
+                runOnMainDispatcher {
+                    Toast.makeText(
+                        SagerNet.application,
+                        "Warning: " + rule.displayName() + ": A non-existent outbound was specified.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            } else if (reconciled.rule != null) {
+                route.rules.add(reconciled.rule)
+                route.rule_set.addAll(ruleSets)
             }
         }
 
@@ -1029,7 +1031,13 @@ fun buildConfig(
             selectorGroupMetaDigest = if (buildSelector) computeGroupMetaDigest(group) else "",
             referencedProfileIds = referencedProfileIds.toSet(),
             selectorCandidateTags = if (buildSelector) {
-                selectorOnlyTrafficTags(selectorCandidateTags, tagMap, extraRules.asSequence().map { it.outbound })
+                selectorOnlyTrafficTags(
+                    selectorCandidateTags,
+                    tagMap,
+                    extraRules.asSequence()
+                        .filter { !parseCustomRuleDirectives(it.config).overridesGuiOutbound }
+                        .map { it.outbound },
+                )
             } else null,
         )
     }
@@ -1519,6 +1527,135 @@ internal fun shouldSkipPackageScopedRule(
 ): Boolean {
     if (packages.isEmpty()) return false
     return !isVPN || resolvedUids.isEmpty()
+}
+
+internal fun validateExternalChainHopMapping(profileList: List<ProxyEntity>) {
+    if (profileList.size <= 1) return
+    for (index in 0 until profileList.lastIndex) {
+        val hop = profileList[index]
+        val hopBean = hop.requireBean()
+        if (hop.needExternal() && !hopBean.canMapping()) {
+            throw IllegalStateException(
+                "Profile '${hop.displayName()}' does not support upstream proxy chaining"
+            )
+        }
+    }
+}
+
+internal data class CustomRuleActionDirectives(
+    val customAction: String?,
+    val hasCustomOutbound: Boolean,
+) {
+    val usesNonRouteAction: Boolean
+        get() = !customAction.isNullOrEmpty() && customAction != "route"
+
+    val overridesGuiOutbound: Boolean
+        get() = usesNonRouteAction || hasCustomOutbound
+}
+
+internal fun parseCustomRuleDirectives(rawJson: String?): CustomRuleActionDirectives {
+    if (rawJson.isNullOrBlank()) {
+        return CustomRuleActionDirectives(customAction = null, hasCustomOutbound = false)
+    }
+    val map = runCatching { gson.fromJson(rawJson, Map::class.java) }.getOrNull()
+        ?: return CustomRuleActionDirectives(customAction = null, hasCustomOutbound = false)
+    val customAction = (map["action"] as? String)?.trim()
+    val rawOutbound = map["outbound"]
+    val hasCustomOutbound = when (rawOutbound) {
+        is String -> rawOutbound.isNotBlank()
+        is Collection<*> -> rawOutbound.any { (it as? String)?.isNotBlank() == true }
+        else -> false
+    }
+    return CustomRuleActionDirectives(
+        customAction = customAction,
+        hasCustomOutbound = hasCustomOutbound,
+    )
+}
+
+internal data class ReconciledUserRouteRule(
+    val rule: Rule_DefaultOptions?,
+    val warnMissingOutbound: Boolean,
+    val recordReferencedOutbound: Boolean,
+    val emitDnsRules: Boolean,
+)
+
+internal fun reconcileUserRouteRule(
+    ruleObj: Rule_DefaultOptions,
+    ruleOutboundId: Long,
+    resolvedOutboundTag: String,
+    rawCustomConfig: String?,
+): ReconciledUserRouteRule {
+    val directives = parseCustomRuleDirectives(rawCustomConfig)
+    ruleObj._hack_custom_config = rawCustomConfig
+
+    if (directives.usesNonRouteAction) {
+        // Non-route actions ("route-options", "reject", "hijack-dns", "sniff", "resolve", "bypass")
+        // forbid a stray default `"outbound"` in sing-box 1.14.10+. If `"bypass"` explicitly sets
+        // `"outbound"` in `rawCustomConfig`, `SingBoxOptions` `mergeJSON` will populate it directly.
+        ruleObj.outbound = null
+        if (ruleObj.checkEmpty()) {
+            return ReconciledUserRouteRule(
+                rule = null,
+                warnMissingOutbound = false,
+                recordReferencedOutbound = false,
+                emitDnsRules = false,
+            )
+        }
+        return ReconciledUserRouteRule(
+            rule = ruleObj,
+            warnMissingOutbound = false,
+            recordReferencedOutbound = false,
+            emitDnsRules = false,
+        )
+    }
+
+    if (directives.hasCustomOutbound) {
+        // Custom JSON supplies its own `"outbound"` (with default/explicit `"action": "route"`).
+        // Clear `ruleObj.outbound` and never emit `"action": "reject"` even if GUI outbound was Block (-2L).
+        ruleObj.outbound = null
+        if (ruleObj.checkEmpty()) {
+            return ReconciledUserRouteRule(
+                rule = null,
+                warnMissingOutbound = false,
+                recordReferencedOutbound = false,
+                emitDnsRules = false,
+            )
+        }
+        return ReconciledUserRouteRule(
+            rule = ruleObj,
+            warnMissingOutbound = false,
+            recordReferencedOutbound = false,
+            emitDnsRules = false,
+        )
+    }
+
+    ruleObj.outbound = resolvedOutboundTag
+    if (ruleObj.checkEmpty()) {
+        return ReconciledUserRouteRule(
+            rule = null,
+            warnMissingOutbound = false,
+            recordReferencedOutbound = false,
+            emitDnsRules = false,
+        )
+    }
+    if (ruleObj.outbound.isNullOrBlank()) {
+        return ReconciledUserRouteRule(
+            rule = null,
+            warnMissingOutbound = true,
+            recordReferencedOutbound = false,
+            emitDnsRules = false,
+        )
+    }
+    if (ruleObj.outbound == TAG_BLOCK) {
+        ruleObj.outbound = null
+        ruleObj.action = "reject"
+    }
+    return ReconciledUserRouteRule(
+        rule = ruleObj,
+        warnMissingOutbound = false,
+        recordReferencedOutbound = ruleOutboundId > 0L && resolvedOutboundTag.isNotEmpty(),
+        emitDnsRules = true,
+    )
 }
 
 internal fun resolveRuleOutboundTag(

@@ -762,110 +762,22 @@ object RawUpdater : GroupUpdater() {
 
             val previousEffectiveDns = liveGroup.effectiveNodeDnsList()
             val exists = SagerDatabase.proxyDao.getByGroup(liveGroup.id)
-            // Clone each incoming bean before copying existing custom JSON overrides so retrying or
-            // inspecting prepared beans never leaks mutated state across attempts.
-            val nameMap = proxies.associate { bean -> bean.displayName() to bean.clone() }
-            Logs.d("Unique profiles: ${nameMap.size}")
-
-            val unmatchedOld = ArrayList<ProxyEntity>()
-            val toReplace = HashMap<String, ProxyEntity>()
-            for (entity in exists) {
-                val name = entity.displayName()
-                if (nameMap.contains(name) && !toReplace.containsKey(name)) {
-                    toReplace[name] = entity
-                } else {
-                    unmatchedOld.add(entity)
-                }
-            }
-
-            // Secondary match by unique endpoint fingerprint so simple provider renames preserve
-            // profile IDs instead of breaking frontProxy / landingProxy / chain / routing rules.
-            val unmatchedNewNames = nameMap.keys.filter { it !in toReplace }
-            val toDelete = ArrayList<ProxyEntity>()
-            if (unmatchedOld.isNotEmpty() && unmatchedNewNames.isNotEmpty()) {
-                val oldByFp = HashMap<String, MutableList<ProxyEntity>>()
-                for (oldEnt in unmatchedOld) {
-                    val fp = oldEnt.endpointFingerprint()
-                    if (fp.isNotEmpty()) {
-                        oldByFp.getOrPut(fp) { ArrayList() }.add(oldEnt)
-                    }
-                }
-                val newByFp = HashMap<String, MutableList<String>>()
-                for (newName in unmatchedNewNames) {
-                    val bean = nameMap[newName] ?: continue
-                    val probe = ProxyEntity(groupId = liveGroup.id).apply { putBean(bean) }
-                    val fp = probe.endpointFingerprint()
-                    if (fp.isNotEmpty()) {
-                        newByFp.getOrPut(fp) { ArrayList() }.add(newName)
-                    }
-                }
-                val matchedOldIds = HashSet<Long>()
-                for ((fp, oldList) in oldByFp) {
-                    val newList = newByFp[fp]
-                    if (oldList.size == 1 && newList != null && newList.size == 1) {
-                        val oldEnt = oldList[0]
-                        val newName = newList[0]
-                        toReplace[newName] = oldEnt
-                        matchedOldIds.add(oldEnt.id)
-                    }
-                }
-                for (oldEnt in unmatchedOld) {
-                    if (oldEnt.id !in matchedOldIds) {
-                        toDelete.add(oldEnt)
-                    }
-                }
-            } else {
-                toDelete.addAll(unmatchedOld)
-            }
-
-            val toUpdate = ArrayList<ProxyEntity>()
-            val toReorderOnly = ArrayList<Pair<Long, Long>>()
-            val toAdd = ArrayList<ProxyEntity>()
-            val added = mutableListOf<String>()
-            val updated = mutableMapOf<String, String>()
-            val deleted = toDelete.map { it.displayName() }
-
-            val modifiedBeanIds = HashSet<Long>()
-            val deletedIds = toDelete.map { it.id }.filter { it > 0L }.toHashSet()
-
-            var userOrder = 1L
-            var changed = toDelete.size
-            for ((name, bean) in nameMap.entries) {
-                if (toReplace.contains(name)) {
-                    val entity = toReplace[name]!!
-                    val existsBean = entity.requireBean()
-                    val previousName = entity.displayName()
-                    bean.customOutboundJson = existsBean.customOutboundJson
-                    bean.customConfigJson = existsBean.customConfigJson
-                    when {
-                        existsBean != bean -> {
-                            changed++
-                            modifiedBeanIds.add(entity.id)
-                            val previousFingerprint = entity.endpointFingerprint()
-                            entity.userOrder = userOrder
-                            entity.putBean(bean)
-                            if (previousFingerprint != entity.endpointFingerprint()) entity.invalidateTestResults()
-                            toUpdate.add(entity)
-                            updated[previousName] = name
-                        }
-                        entity.userOrder != userOrder -> {
-                            toReorderOnly.add(entity.id to userOrder)
-                        }
-                    }
-                } else {
-                    changed++
-                    toAdd.add(
-                        ProxyEntity(
-                            groupId = liveGroup.id,
-                            userOrder = userOrder,
-                        ).apply {
-                            putBean(bean)
-                        }
-                    )
-                    added.add(name)
-                }
-                userOrder++
-            }
+            val reconciled = reconcileSubscriptionProxies(
+                groupId = liveGroup.id,
+                exists = exists,
+                proxies = proxies,
+            )
+            Logs.d("Unique profiles: ${reconciled.uniqueCount}")
+            val toAdd = reconciled.toAdd
+            val toUpdate = reconciled.toUpdate
+            val toReorderOnly = reconciled.toReorderOnly
+            val toDelete = reconciled.toDelete
+            val added = reconciled.added
+            val updated = reconciled.updated
+            val deleted = reconciled.deleted
+            val modifiedBeanIds = reconciled.modifiedBeanIds
+            val deletedIds = reconciled.deletedIds
+            val changed = reconciled.changed
 
             val serviceCanStop = DataStore.serviceState.canStop
             val activeSelectedBefore = DataStore.selectedProxy
@@ -2444,4 +2356,142 @@ object RawUpdater : GroupUpdater() {
         return proxies
     }
 
+}
+
+internal data class ReconciledSubscriptionDiff(
+    val uniqueCount: Int,
+    val toAdd: List<ProxyEntity>,
+    val toUpdate: List<ProxyEntity>,
+    val toReorderOnly: List<Pair<Long, Long>>,
+    val toDelete: List<ProxyEntity>,
+    val added: List<String>,
+    val updated: Map<String, String>,
+    val deleted: List<String>,
+    val modifiedBeanIds: Set<Long>,
+    val deletedIds: Set<Long>,
+    val changed: Int,
+)
+
+internal fun reconcileSubscriptionProxies(
+    groupId: Long,
+    exists: List<ProxyEntity>,
+    proxies: List<AbstractBean>,
+): ReconciledSubscriptionDiff {
+    // Clone each incoming bean before copying existing custom JSON overrides so retrying or
+    // inspecting prepared beans never leaks mutated state across attempts.
+    val nameMap = proxies.associate { bean -> bean.displayName() to bean.clone() }
+
+    val unmatchedOld = ArrayList<ProxyEntity>()
+    val toReplace = HashMap<String, ProxyEntity>()
+    for (entity in exists) {
+        val name = entity.displayName()
+        if (nameMap.contains(name) && !toReplace.containsKey(name)) {
+            toReplace[name] = entity
+        } else {
+            unmatchedOld.add(entity)
+        }
+    }
+
+    // Secondary match by unique subscription endpoint fingerprint (ignoring local custom JSON
+    // overrides) so simple provider renames preserve profile IDs, custom JSON, and references.
+    val unmatchedNewNames = nameMap.keys.filter { it !in toReplace }
+    val toDelete = ArrayList<ProxyEntity>()
+    if (unmatchedOld.isNotEmpty() && unmatchedNewNames.isNotEmpty()) {
+        val oldByFp = HashMap<String, MutableList<ProxyEntity>>()
+        for (oldEnt in unmatchedOld) {
+            val fp = oldEnt.subscriptionEndpointFingerprint()
+            if (fp.isNotEmpty()) {
+                oldByFp.getOrPut(fp) { ArrayList() }.add(oldEnt)
+            }
+        }
+        val newByFp = HashMap<String, MutableList<String>>()
+        for (newName in unmatchedNewNames) {
+            val bean = nameMap[newName] ?: continue
+            val probe = ProxyEntity(groupId = groupId).apply { putBean(bean) }
+            val fp = probe.subscriptionEndpointFingerprint()
+            if (fp.isNotEmpty()) {
+                newByFp.getOrPut(fp) { ArrayList() }.add(newName)
+            }
+        }
+        val matchedOldIds = HashSet<Long>()
+        for ((fp, oldList) in oldByFp) {
+            val newList = newByFp[fp]
+            if (oldList.size == 1 && newList != null && newList.size == 1) {
+                val oldEnt = oldList[0]
+                val newName = newList[0]
+                toReplace[newName] = oldEnt
+                matchedOldIds.add(oldEnt.id)
+            }
+        }
+        for (oldEnt in unmatchedOld) {
+            if (oldEnt.id !in matchedOldIds) {
+                toDelete.add(oldEnt)
+            }
+        }
+    } else {
+        toDelete.addAll(unmatchedOld)
+    }
+
+    val toUpdate = ArrayList<ProxyEntity>()
+    val toReorderOnly = ArrayList<Pair<Long, Long>>()
+    val toAdd = ArrayList<ProxyEntity>()
+    val added = mutableListOf<String>()
+    val updated = mutableMapOf<String, String>()
+    val deleted = toDelete.map { it.displayName() }
+
+    val modifiedBeanIds = HashSet<Long>()
+    val deletedIds = toDelete.map { it.id }.filter { it > 0L }.toHashSet()
+
+    var userOrder = 1L
+    var changed = toDelete.size
+    for ((name, bean) in nameMap.entries) {
+        if (toReplace.contains(name)) {
+            val entity = toReplace[name]!!
+            val existsBean = entity.requireBean()
+            val previousName = entity.displayName()
+            bean.customOutboundJson = existsBean.customOutboundJson
+            bean.customConfigJson = existsBean.customConfigJson
+            when {
+                existsBean != bean || previousName != name || existsBean.name != bean.name -> {
+                    changed++
+                    modifiedBeanIds.add(entity.id)
+                    val previousFingerprint = entity.endpointFingerprint()
+                    entity.userOrder = userOrder
+                    entity.putBean(bean)
+                    if (previousFingerprint != entity.endpointFingerprint()) entity.invalidateTestResults()
+                    toUpdate.add(entity)
+                    updated[previousName] = name
+                }
+                entity.userOrder != userOrder -> {
+                    toReorderOnly.add(entity.id to userOrder)
+                }
+            }
+        } else {
+            changed++
+            toAdd.add(
+                ProxyEntity(
+                    groupId = groupId,
+                    userOrder = userOrder,
+                ).apply {
+                    putBean(bean)
+                }
+            )
+            added.add(name)
+        }
+        userOrder++
+    }
+
+    return ReconciledSubscriptionDiff(
+        uniqueCount = nameMap.size,
+        toAdd = toAdd,
+        toUpdate = toUpdate,
+        toReorderOnly = toReorderOnly,
+        toDelete = toDelete,
+        added = added,
+        updated = updated,
+        deleted = deleted,
+        modifiedBeanIds = modifiedBeanIds,
+        deletedIds = deletedIds,
+        changed = changed,
+    )
 }

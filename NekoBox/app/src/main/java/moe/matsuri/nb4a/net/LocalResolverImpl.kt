@@ -10,8 +10,10 @@ import android.system.OsConstants
 import androidx.annotation.RequiresApi
 import io.nekohasekai.sagernet.Key
 import io.nekohasekai.sagernet.SagerNet
+import io.nekohasekai.sagernet.bg.BaseService
 import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.ktx.Logs
+import io.nekohasekai.sagernet.ktx.app
 import io.nekohasekai.sagernet.ktx.runOnIoDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asExecutor
@@ -25,15 +27,65 @@ object LocalResolverImpl : LocalDNSTransport {
     // new local
 
     private const val RCODE_NXDOMAIN = 3
+    internal const val MISSING_PHYSICAL_NETWORK_HANDLE = -1L
 
     internal fun shouldFailFastForMissingPhysicalNetwork(
         vpnActive: Boolean,
         hasPhysicalNetwork: Boolean,
     ): Boolean = vpnActive && !hasPhysicalNetwork
 
+    internal fun computeIsVpnActive(
+        hasVpnServiceInstance: Boolean,
+        isBgProcess: Boolean,
+        serviceMode: String,
+        serviceState: BaseService.State,
+        hasSystemVpnTransport: Boolean,
+    ): Boolean {
+        if (hasVpnServiceInstance) return true
+        if (isBgProcess) return false
+        if (serviceMode != Key.MODE_VPN) return false
+        if (serviceState.started) return true
+        if (serviceState == BaseService.State.Idle) return hasSystemVpnTransport
+        return false
+    }
+
+    internal fun selectRawNetworkHandle(
+        vpnActive: Boolean,
+        physicalNetworkHandle: Long?,
+    ): Long {
+        val hasPhysical = physicalNetworkHandle != null && physicalNetworkHandle != 0L
+        return if (shouldFailFastForMissingPhysicalNetwork(vpnActive, hasPhysical)) {
+            MISSING_PHYSICAL_NETWORK_HANDLE
+        } else {
+            physicalNetworkHandle ?: 0L
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun hasActiveVpnTransport(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return false
+        val connectivity = runCatching { SagerNet.connectivity }.getOrNull() ?: return false
+        val networks = runCatching { connectivity.allNetworks }.getOrNull().orEmpty()
+        return networks.any { net ->
+            val caps = runCatching { connectivity.getNetworkCapabilities(net) }.getOrNull()
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        }
+    }
+
     private fun isVpnActive(): Boolean = runCatching {
-        DataStore.vpnService != null ||
-            (DataStore.serviceState.started && DataStore.serviceMode == Key.MODE_VPN)
+        val hasVpnInstance = DataStore.vpnService != null
+        val isBg = app.isBgProcess
+        val mode = if (hasVpnInstance || isBg) "" else DataStore.serviceMode
+        val state = if (hasVpnInstance || isBg) BaseService.State.Stopped else DataStore.serviceState
+        val sysVpn = !hasVpnInstance && !isBg && mode == Key.MODE_VPN &&
+            state == BaseService.State.Idle && hasActiveVpnTransport()
+        computeIsVpnActive(
+            hasVpnServiceInstance = hasVpnInstance,
+            isBgProcess = isBg,
+            serviceMode = mode,
+            serviceState = state,
+            hasSystemVpnTransport = sysVpn,
+        )
     }.getOrDefault(false)
 
     /**
@@ -79,7 +131,7 @@ object LocalResolverImpl : LocalDNSTransport {
 
     override fun networkHandle(): Long {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            return resolvePhysicalNetwork()?.networkHandle ?: 0
+            return selectRawNetworkHandle(isVpnActive(), resolvePhysicalNetwork()?.networkHandle)
         }
         return 0
     }

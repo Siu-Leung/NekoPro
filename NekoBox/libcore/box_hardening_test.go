@@ -284,26 +284,30 @@ func TestUnxzAtomicPreservesExistingTargetOnCorruptArchive(t *testing.T) {
 	}
 }
 
-type zeroHandleRawLocal struct{}
+type fixedHandleRawLocal int64
 
-func (zeroHandleRawLocal) Raw() bool                                     { return true }
-func (zeroHandleRawLocal) NetworkHandle() int64                          { return 0 }
-func (zeroHandleRawLocal) Lookup(*ExchangeContext, string, string) error { return nil }
-func (zeroHandleRawLocal) Exchange(*ExchangeContext, []byte) error       { return nil }
+func (fixedHandleRawLocal) Raw() bool                                     { return true }
+func (h fixedHandleRawLocal) NetworkHandle() int64                        { return int64(h) }
+func (fixedHandleRawLocal) Lookup(*ExchangeContext, string, string) error { return nil }
+func (fixedHandleRawLocal) Exchange(*ExchangeContext, []byte) error       { return nil }
 
 func TestPlatformLocalDNSTransportBlocksZeroNetworkHandleWhenMainActive(t *testing.T) {
 	prevBg := isBgProcess
 	prevRawQuery := rawQueryFunc
 	mainInstanceAccess.Lock()
 	prevMain := mainInstance
-	mainInstance = &BoxInstance{state: boxStateStarted}
+	mainInstance = &BoxInstance{state: boxStateStarted, hasTunInbound: true}
 	mainInstanceAccess.Unlock()
 
 	called := false
+	var lastHandle int64
 	isBgProcess = true
 	rawQueryFunc = func(ctx context.Context, networkHandle int64, request []byte) ([]byte, error) {
 		called = true
-		return nil, nil
+		lastHandle = networkHandle
+		resp := new(mDNS.Msg)
+		resp.SetReply(new(mDNS.Msg).SetQuestion("example.com.", mDNS.TypeA))
+		return resp.Pack()
 	}
 	t.Cleanup(func() {
 		isBgProcess = prevBg
@@ -313,14 +317,37 @@ func TestPlatformLocalDNSTransportBlocksZeroNetworkHandleWhenMainActive(t *testi
 		mainInstanceAccess.Unlock()
 	})
 
-	tr := newPlatformTransport(zeroHandleRawLocal{}, "dns-local", option.LocalDNSServerOptions{})
+	// 1. :bg with active VPN TUN mainInstance + handle=0 -> ENETUNREACH.
+	trZero := newPlatformTransport(fixedHandleRawLocal(0), "dns-local", option.LocalDNSServerOptions{})
 	query := new(mDNS.Msg).SetQuestion("example.com.", mDNS.TypeA)
-	_, err := tr.Exchange(context.Background(), query)
+	_, err := trZero.Exchange(context.Background(), query)
 	if !errors.Is(err, syscall.ENETUNREACH) {
-		t.Fatalf("Exchange err = %v, want ENETUNREACH", err)
+		t.Fatalf("Exchange(:bg VPN, handle=0) err = %v, want ENETUNREACH", err)
 	}
 	if called {
 		t.Fatal("rawQueryFunc must not be called with networkHandle=0 when VPN mainInstance is active")
+	}
+
+	// 2. UI process (!isBgProcess) with sentinel missingPhysicalNetworkHandle (-1) -> ENETUNREACH.
+	isBgProcess = false
+	trMissing := newPlatformTransport(fixedHandleRawLocal(missingPhysicalNetworkHandle), "dns-local", option.LocalDNSServerOptions{})
+	if _, err := trMissing.Exchange(context.Background(), query); !errors.Is(err, syscall.ENETUNREACH) {
+		t.Fatalf("Exchange(UI VPN sentinel -1) err = %v, want ENETUNREACH", err)
+	}
+	if called {
+		t.Fatal("rawQueryFunc must not be called on missingPhysicalNetworkHandle sentinel")
+	}
+
+	// 3. :bg in Proxy-only mode (hasTunInbound == false) + handle=0 -> allowed (e.g. chained 3rd-party VPN / LAN).
+	isBgProcess = true
+	mainInstanceAccess.Lock()
+	mainInstance = &BoxInstance{state: boxStateStarted, hasTunInbound: false}
+	mainInstanceAccess.Unlock()
+	if _, err := trZero.Exchange(context.Background(), query); err != nil {
+		t.Fatalf("Exchange(:bg Proxy-only, handle=0) unexpected err = %v", err)
+	}
+	if !called || lastHandle != 0 {
+		t.Fatalf("expected rawQueryFunc called with handle=0 in Proxy-only mode, called=%v handle=%d", called, lastHandle)
 	}
 }
 

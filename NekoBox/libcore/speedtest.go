@@ -447,15 +447,20 @@ func (s *SpeedTestSession) GetResult() *SpeedTestResult {
 	return &result
 }
 
-// Cancel stops the current request and all remaining phase work.
+// Cancel stops the current request, aborts any in-progress box startup, and cancels remaining phase work.
 func (s *SpeedTestSession) Cancel() {
-	if s == nil || s.cancel == nil {
+	if s == nil {
 		return
 	}
-	s.cancel()
+	if s.cancel != nil {
+		s.cancel()
+	}
+	if s.box != nil {
+		s.box.cancelStart()
+	}
 }
 
-// Close cancels the session, waits for an active run and releases its box.
+// Close cancels the session, aborts any in-progress box startup, waits for an active run and releases its box.
 func (s *SpeedTestSession) Close() error {
 	if s == nil {
 		return nil
@@ -468,6 +473,9 @@ func (s *SpeedTestSession) Close() error {
 
 		if s.cancel != nil {
 			s.cancel()
+		}
+		if s.box != nil {
+			s.box.cancelStart()
 		}
 		if started && s.done != nil {
 			<-s.done

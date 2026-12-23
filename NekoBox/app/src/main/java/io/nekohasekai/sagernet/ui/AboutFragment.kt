@@ -159,7 +159,7 @@ class AboutFragment : ToolbarFragment(R.layout.layout_about) {
                         .addItem(
                             MaterialAboutActionItem.Builder()
                                 .icon(R.drawable.ic_action_dns)
-                                .text("Neko-Pro-${SagerNet.appVersionNameForDisplay}")
+                                .text(formatBranchVersionTitle(SagerNet.appVersionNameForDisplay))
                                 .subText(
                                     activityContext.getString(
                                         R.string.branch_desc_detail,
@@ -304,4 +304,13 @@ class AboutFragment : ToolbarFragment(R.layout.layout_about) {
 
     }
 
+}
+
+internal fun formatBranchVersionTitle(displayVersion: String): String {
+    val trimmed = displayVersion.trim()
+    return if (trimmed.startsWith("Neko-Pro-", ignoreCase = true)) {
+        trimmed
+    } else {
+        "Neko-Pro-$trimmed"
+    }
 }

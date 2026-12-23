@@ -12,12 +12,14 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/group"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
 )
 
@@ -169,5 +171,87 @@ func TestV159MetaMountRegistersDebugGCRoute(t *testing.T) {
 	rNoDebug.ServeHTTP(rec2, httptest.NewRequest(http.MethodPut, "/gc", nil))
 	if rec2.Code != http.StatusNotFound {
 		t.Fatalf("PUT /gc with logDebug=false: got %d, want 404", rec2.Code)
+	}
+}
+
+func TestGetGroupDelayValidatesDirectDNSForNestedSelectorAndGlobal(t *testing.T) {
+	ctx := service.ContextWithDefaultRegistry(context.Background())
+	history := urltest.NewHistoryStorage()
+	service.MustRegisterPtr(ctx, history)
+	dnsMgr := &fakeDNSTransportMgrForSSRF{tr: &fakeDNSTransportForSSRF{typ: C.DNSTypeHTTPS, tag: "dns-remote"}}
+	service.MustRegister[adapter.DNSTransportManager](ctx, dnsMgr)
+
+	nodeA := newTestDialerOutbound("node-a", func(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+		t.Errorf("node-a must not be dialed when group delay URL fails direct DNS validation: %s", destination)
+		return nil, net.ErrClosed
+	})
+	directNode := &testDialerOutbound{
+		Adapter: outbound.NewAdapter(C.TypeDirect, "direct", []string{N.NetworkTCP, N.NetworkUDP}, nil),
+		dialFn: func(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+			t.Errorf("direct must not be dialed when group delay URL resolves to loopback: %s", destination)
+			return nil, net.ErrClosed
+		},
+	}
+
+	mgr := newFakeDelayOutboundManager(nodeA, nodeA, directNode)
+	service.MustRegister[adapter.OutboundManager](ctx, mgr)
+
+	// inner-select contains "direct", even though "node-a" is currently selected!
+	innerAdapter, err := group.NewSelector(ctx, nil, log.NewNOPFactory().Logger(), "inner-select", option.SelectorOutboundOptions{
+		Outbounds: []string{"node-a", "direct"},
+		Default:   "node-a",
+	})
+	if err != nil {
+		t.Fatalf("NewSelector inner: %v", err)
+	}
+	innerSel := innerAdapter.(*group.Selector)
+	if err := innerSel.Start(adapter.StartStateStart, nil); err != nil {
+		t.Fatalf("innerSel.Start: %v", err)
+	}
+	mgr.list = append(mgr.list, innerSel)
+	mgr.byTag[innerSel.Tag()] = innerSel
+
+	// outer-select contains "node-a" and "inner-select" (nested Selector containing "direct").
+	outerAdapter, err := group.NewSelector(ctx, nil, log.NewNOPFactory().Logger(), "outer-select", option.SelectorOutboundOptions{
+		Outbounds: []string{"node-a", "inner-select"},
+		Default:   "node-a",
+	})
+	if err != nil {
+		t.Fatalf("NewSelector outer: %v", err)
+	}
+	outerSel := outerAdapter.(*group.Selector)
+	if err := outerSel.Start(adapter.StartStateStart, nil); err != nil {
+		t.Fatalf("outerSel.Start: %v", err)
+	}
+	mgr.list = append(mgr.list, outerSel)
+	mgr.byTag[outerSel.Tag()] = outerSel
+
+	srv := &Server{
+		ctx:            ctx,
+		outbound:       mgr,
+		dnsRouter:      &fakeDNSRouterForSSRF{answers: map[string][]netip.Addr{"rebind.example": {netip.MustParseAddr("127.0.0.1")}}},
+		urlTestHistory: history,
+		logger:         log.NewNOPFactory().Logger(),
+	}
+	gRouter := groupRouter(srv)
+
+	testURL := url.QueryEscape("http://rebind.example/secret")
+
+	// (a) Nested Selector containing direct (not currently selected) must enforce checkDirectDNS=true and return 400.
+	recNested := httptest.NewRecorder()
+	gRouter.ServeHTTP(recNested, httptest.NewRequest(http.MethodGet, "/outer-select/delay?url="+testURL+"&timeout=2000", nil))
+	if recNested.Code != http.StatusBadRequest {
+		t.Fatalf("/group/outer-select/delay status = %d, want 400 (body=%s)", recNested.Code, recNested.Body.String())
+	}
+
+	// (b) /group/GLOBAL/delay when a Selector includes direct must also enforce checkDirectDNS=true and return 400.
+	recGlobal := httptest.NewRecorder()
+	gRouter.ServeHTTP(recGlobal, httptest.NewRequest(http.MethodGet, "/GLOBAL/delay?url="+testURL+"&timeout=2000", nil))
+	if recGlobal.Code != http.StatusBadRequest {
+		t.Fatalf("/group/GLOBAL/delay status = %d, want 400 (body=%s)", recGlobal.Code, recGlobal.Body.String())
+	}
+
+	if nodeA.dials.Load() != 0 || directNode.dials.Load() != 0 {
+		t.Fatalf("expected 0 dials on rejected group delay URL, got nodeA=%d direct=%d", nodeA.dials.Load(), directNode.dials.Load())
 	}
 }

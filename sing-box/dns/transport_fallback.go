@@ -71,7 +71,24 @@ func (t *fallbackTransport) Start(stage adapter.StartStage, _ *adapter.Scope) er
 	return nil
 }
 
-var _ adapter.DNSTransportWithEnvironment = (*fallbackTransport)(nil)
+var (
+	_ adapter.DNSTransportWithEnvironment = (*fallbackTransport)(nil)
+	_ adapter.IdleConnectionKeeper        = (*fallbackTransport)(nil)
+)
+
+func (t *fallbackTransport) SetKeepIdleConnections(keep bool) {}
+
+func (t *fallbackTransport) CloseIdleConnections() {
+	members := t.members.Load()
+	if members == nil {
+		return
+	}
+	for _, member := range *members {
+		if keeper, ok := member.(adapter.IdleConnectionKeeper); ok {
+			keeper.CloseIdleConnections()
+		}
+	}
+}
 
 func (t *fallbackTransport) Environment() []string {
 	members := t.members.Load()

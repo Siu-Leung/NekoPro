@@ -55,12 +55,15 @@ object GroupManager {
 
     suspend fun clearGroup(groupId: Long) {
         val preDeleteDeps = ProfileManager.collectActiveServiceGraphDependencies()
-        val existingIds = SagerDatabase.proxyDao.getByGroup(groupId).map { it.id }.toSet()
+        var existingIds: Set<Long> = emptySet()
+        SagerDatabase.instance.runInTransaction {
+            existingIds = SagerDatabase.proxyDao.getIdsByGroup(groupId).toSet()
+            SagerDatabase.proxyDao.deleteAll(groupId)
+        }
         val selected = DataStore.selectedProxy
         if (selected != 0L && selected in existingIds) {
             DataStore.selectedProxy = 0L
         }
-        SagerDatabase.proxyDao.deleteAll(groupId)
         ProfileManager.cleanupDanglingProfileReferences(
             deletedIds = existingIds,
             affectedGroupIds = setOf(groupId),
@@ -136,14 +139,15 @@ object GroupManager {
 
     suspend fun deleteGroup(groupId: Long) {
         val preDeleteDeps = ProfileManager.collectActiveServiceGraphDependencies()
-        val deletedProxyIds = SagerDatabase.proxyDao.getByGroup(groupId).map { it.id }.toSet()
+        var deletedProxyIds: Set<Long> = emptySet()
+        SagerDatabase.instance.runInTransaction {
+            deletedProxyIds = SagerDatabase.proxyDao.getIdsByGroup(groupId).toSet()
+            SagerDatabase.groupDao.deleteById(groupId)
+            SagerDatabase.proxyDao.deleteByGroup(groupId)
+        }
         val selected = DataStore.selectedProxy
         if (selected != 0L && selected in deletedProxyIds) {
             DataStore.selectedProxy = 0L
-        }
-        SagerDatabase.instance.runInTransaction {
-            SagerDatabase.groupDao.deleteById(groupId)
-            SagerDatabase.proxyDao.deleteByGroup(groupId)
         }
         ProfileManager.cleanupDanglingProfileReferences(
             deletedIds = deletedProxyIds,
@@ -158,16 +162,18 @@ object GroupManager {
     suspend fun deleteGroup(group: List<ProxyGroup>) {
         val preDeleteDeps = ProfileManager.collectActiveServiceGraphDependencies()
         val deletedGroupIds = group.map { it.id }.toHashSet()
-        val deletedProxyIds = deletedGroupIds.flatMap { gid ->
-            SagerDatabase.proxyDao.getByGroup(gid).map { it.id }
-        }.toSet()
+        val groupIdsArray = group.map { it.id }.toLongArray()
+        var deletedProxyIds: Set<Long> = emptySet()
+        SagerDatabase.instance.runInTransaction {
+            deletedProxyIds = deletedGroupIds.flatMap { gid ->
+                SagerDatabase.proxyDao.getIdsByGroup(gid)
+            }.toSet()
+            SagerDatabase.groupDao.deleteGroup(group)
+            SagerDatabase.proxyDao.deleteByGroup(groupIdsArray)
+        }
         val selected = DataStore.selectedProxy
         if (selected != 0L && selected in deletedProxyIds) {
             DataStore.selectedProxy = 0L
-        }
-        SagerDatabase.instance.runInTransaction {
-            SagerDatabase.groupDao.deleteGroup(group)
-            SagerDatabase.proxyDao.deleteByGroup(group.map { it.id }.toLongArray())
         }
         ProfileManager.cleanupDanglingProfileReferences(
             deletedIds = deletedProxyIds,

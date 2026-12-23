@@ -27,6 +27,22 @@ object Protocols {
             return copy.toString() + "|" + type
         }
 
+        /**
+         * Computes endpoint identity for subscription refresh matching, ignoring `"name"`,
+         * `"customOutboundJson"`, and `"customConfigJson"` so local user JSON overrides do
+         * not break provider rename matching.
+         */
+        fun subscriptionHash(): String {
+            if (bean is ConfigBean) {
+                return bean.config!!
+            }
+            val copy = moe.matsuri.nb4a.utils.JavaUtil.gson.toJsonTree(bean).asJsonObject
+            copy.remove("name")
+            copy.remove("customOutboundJson")
+            copy.remove("customConfigJson")
+            return copy.toString() + "|" + type
+        }
+
         override fun hashCode(): Int {
             return hash().toByteArray().contentHashCode()
         }

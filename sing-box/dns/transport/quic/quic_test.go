@@ -238,3 +238,186 @@ func TestDoQRetryInvalidatesOnlyStaleConnNotReplacementConn(t *testing.T) {
 		t.Fatalf("dials after stale invalidate = %d, want 2", got)
 	}
 }
+
+func TestDoQSingleQueryTimeoutPropagatesCtxErrAndRetiresConnGracefully(t *testing.T) {
+	t.Parallel()
+
+	serverTLS := generateTestQUICTLSConfig(t)
+	listener, err := quic.ListenAddr("127.0.0.1:0", serverTLS, &quic.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	healthyArrived := make(chan struct{})
+	var healthyOnce sync.Once
+	releaseHealthy := make(chan struct{})
+	stalledArrived := make(chan struct{})
+	var stalledOnce sync.Once
+	cancelArrived := make(chan struct{})
+	var cancelOnce sync.Once
+
+	go func() {
+		for {
+			qConn, acceptErr := listener.Accept(context.Background())
+			if acceptErr != nil {
+				return
+			}
+			go func(c *quic.Conn) {
+				for {
+					stream, streamErr := c.AcceptStream(context.Background())
+					if streamErr != nil {
+						return
+					}
+					go func(s *quic.Stream) {
+						defer s.Close()
+						req, readErr := transport.ReadMessage(s)
+						if readErr != nil {
+							return
+						}
+						var qName string
+						if len(req.Question) > 0 {
+							qName = req.Question[0].Name
+						}
+						switch qName {
+						case "healthy-inflight.example.":
+							healthyOnce.Do(func() { close(healthyArrived) })
+							<-releaseHealthy
+						case "stalled-timeout.example.":
+							stalledOnce.Do(func() { close(stalledArrived) })
+							<-c.Context().Done()
+							return
+						case "canceled.example.":
+							cancelOnce.Do(func() { close(cancelArrived) })
+							<-c.Context().Done()
+							return
+						}
+						resp := new(mDNS.Msg)
+						resp.SetReply(req)
+						_ = transport.WriteMessage(s, 0, resp)
+					}(stream)
+				}
+			}(qConn)
+		}
+	}()
+
+	clientTLS, err := tls.NewClientWithOptions(tls.ClientOptions{
+		Context:       context.Background(),
+		Logger:        log.NewNOPFactory().Logger(),
+		ServerAddress: "127.0.0.1",
+		Options: option.OutboundTLSOptions{
+			Enabled:  true,
+			Insecure: true,
+			ALPN:     []string{"doq"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var closedConns atomic.Int32
+	udpDialer := &countingUDPPacketDialer{}
+	tr := &Transport{
+		TransportAdapter: dns.NewTransportAdapter(C.DNSTypeQUIC, "doq-timeout-test", nil),
+		dialer:           udpDialer,
+		serverAddr:       M.SocksaddrFromNet(listener.Addr()),
+		tlsConfig:        clientTLS,
+		connection: transport.NewConnPool(transport.ConnPoolOptions[*quic.Conn]{
+			Mode: transport.ConnPoolSingle,
+			IsAlive: func(conn *quic.Conn) bool {
+				return conn != nil && !common.Done(conn.Context())
+			},
+			Close: func(conn *quic.Conn, _ error) {
+				closedConns.Add(1)
+				conn.CloseWithError(0, "")
+			},
+		}),
+	}
+	defer tr.connection.Close()
+
+	// Warm up conn1.
+	warmupCtx, warmupCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer warmupCancel()
+	if _, err := tr.Exchange(warmupCtx, new(mDNS.Msg).SetQuestion("warmup.example.", mDNS.TypeA)); err != nil {
+		t.Fatalf("warmup exchange: %v", err)
+	}
+	if got := udpDialer.dials.Load(); got != 1 {
+		t.Fatalf("dials after warmup = %d, want 1", got)
+	}
+
+	// Start a healthy concurrent query on conn1 and hold it in flight.
+	healthyDone := make(chan error, 1)
+	go func() {
+		qCtx, qCancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer qCancel()
+		_, qErr := tr.Exchange(qCtx, new(mDNS.Msg).SetQuestion("healthy-inflight.example.", mDNS.TypeA))
+		healthyDone <- qErr
+	}()
+	select {
+	case <-healthyArrived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("healthy query did not arrive on conn1")
+	}
+
+	// Run a stalled query on conn1 that hits context.DeadlineExceeded.
+	stalledCtx, stalledCancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer stalledCancel()
+	_, stalledErr := tr.Exchange(stalledCtx, new(mDNS.Msg).SetQuestion("stalled-timeout.example.", mDNS.TypeA))
+	if stalledErr != context.DeadlineExceeded {
+		t.Fatalf("stalled query err = %v (%T), want context.DeadlineExceeded", stalledErr, stalledErr)
+	}
+
+	// conn1 must NOT be closed yet while healthy-inflight is still running!
+	if got := closedConns.Load(); got != 0 {
+		t.Fatalf("conn1 was closed while healthy stream was still in flight (closedConns=%d)", got)
+	}
+
+	// A new query must dial a fresh conn2 instead of reusing the timed-out conn1.
+	nextCtx, nextCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer nextCancel()
+	if _, err := tr.Exchange(nextCtx, new(mDNS.Msg).SetQuestion("next.example.", mDNS.TypeA)); err != nil {
+		t.Fatalf("next query on conn2 failed: %v", err)
+	}
+	if got := udpDialer.dials.Load(); got != 2 {
+		t.Fatalf("dials after timeout retirement = %d, want 2", got)
+	}
+
+	// Now release healthy-inflight on conn1: it must succeed AND conn1 must then close automatically!
+	close(releaseHealthy)
+	select {
+	case hErr := <-healthyDone:
+		if hErr != nil {
+			t.Fatalf("healthy concurrent query on conn1 failed: %v", hErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("healthy concurrent query did not finish")
+	}
+	if got := closedConns.Load(); got != 1 {
+		t.Fatalf("retired conn1 closedConns = %d, want 1 after last in-flight stream finished", got)
+	}
+
+	// Verify context.Canceled also propagates cleanly from exchange() without retiring conn2.
+	cancelCtx, cancelFn := context.WithCancel(context.Background())
+	cancelDone := make(chan error, 1)
+	go func() {
+		_, cErr := tr.Exchange(cancelCtx, new(mDNS.Msg).SetQuestion("canceled.example.", mDNS.TypeA))
+		cancelDone <- cErr
+	}()
+	select {
+	case <-cancelArrived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled query did not arrive on conn2")
+	}
+	cancelFn()
+	select {
+	case cErr := <-cancelDone:
+		if cErr != context.Canceled {
+			t.Fatalf("canceled query err = %v (%T), want context.Canceled", cErr, cErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled query did not return")
+	}
+	if got := closedConns.Load(); got != 1 {
+		t.Fatalf("conn2 should remain alive after context.Canceled, closedConns = %d, want 1", got)
+	}
+}

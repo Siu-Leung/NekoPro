@@ -45,6 +45,8 @@ type Outbound struct {
 	client          *anytls.Client
 	clientMetadata  string
 	sessionClient   *session.Client
+	currentGen      *clientGeneration
+	draining        map[*clientGeneration]struct{}
 	closed          bool
 	disableKeepIdle atomic.Bool
 	closeState      *outboundCloseState
@@ -53,9 +55,49 @@ type Outbound struct {
 	logger          log.ContextLogger
 }
 
+type clientGeneration struct {
+	client        *anytls.Client
+	sessionClient *session.Client
+	streams       int
+	retired       bool
+	closed        bool
+}
+
 type outboundCloseState struct {
 	done chan struct{}
 	err  error
+}
+
+func closeAnyTLSClient(client *anytls.Client, closeFn func(*anytls.Client) error) error {
+	if client == nil {
+		return nil
+	}
+	if closeFn != nil {
+		return closeFn(client)
+	}
+	return client.Close()
+}
+
+func (h *Outbound) newClientGeneration(client *anytls.Client) *clientGeneration {
+	var sc *session.Client
+	if h.clientMetadata != "" {
+		sc = sessionClientOf(client)
+	}
+	return &clientGeneration{
+		client:        client,
+		sessionClient: sc,
+	}
+}
+
+func (h *Outbound) setCurrentGenLocked(gen *clientGeneration) {
+	h.currentGen = gen
+	if gen != nil {
+		h.client = gen.client
+		h.sessionClient = gen.sessionClient
+	} else {
+		h.client = nil
+		h.sessionClient = nil
+	}
 }
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.AnyTLSOutboundOptions) (adapter.Outbound, error) {
@@ -108,6 +150,10 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		Logger:                   logger,
 	}
 	outbound.clientMetadata = options.ClientMetadata
+	outbound.uotClient = &uot.Client{
+		Dialer:  anytlsDialer(outbound.createProxy),
+		Version: uot.Version,
+	}
 	return outbound, nil
 }
 
@@ -120,10 +166,8 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		return err
 	}
 	h.clientAccess.Lock()
-	h.client = client
-	if h.clientMetadata != "" {
-		h.sessionClient = sessionClientOf(client)
-	}
+	h.setCurrentGenLocked(h.newClientGeneration(client))
+	h.draining = nil
 	h.closed = false
 	h.closeState = nil
 	h.clientAccess.Unlock()
@@ -151,18 +195,31 @@ func (h *Outbound) Close() error {
 	h.closed = true
 	state := &outboundCloseState{done: make(chan struct{})}
 	h.closeState = state
-	client := h.client
-	h.client = nil
-	h.sessionClient = nil
+	var toClose []*anytls.Client
+	if h.currentGen != nil {
+		h.currentGen.retired = true
+		if !h.currentGen.closed {
+			h.currentGen.closed = true
+			toClose = append(toClose, h.currentGen.client)
+		}
+	} else if h.client != nil {
+		toClose = append(toClose, h.client)
+	}
+	h.setCurrentGenLocked(nil)
+	for gen := range h.draining {
+		delete(h.draining, gen)
+		if !gen.closed {
+			gen.closed = true
+			toClose = append(toClose, gen.client)
+		}
+	}
 	closeClient := h.closeClient
 	h.clientAccess.Unlock()
 
 	defer close(state.done)
-	if client != nil {
-		if closeClient != nil {
-			state.err = closeClient(client)
-		} else {
-			state.err = client.Close()
+	for _, client := range toClose {
+		if err := closeAnyTLSClient(client, closeClient); err != nil && state.err == nil {
+			state.err = err
 		}
 	}
 	return state.err
@@ -177,100 +234,192 @@ func (h *Outbound) SetKeepIdleConnections(keep bool) {
 
 func (h *Outbound) CloseIdleConnections() {
 	h.clientAccess.Lock()
-	if h.closed || h.client == nil {
+	if h.closed {
 		h.clientAccess.Unlock()
 		return
 	}
-	oldClient := h.client
-	h.client = nil
-	h.sessionClient = nil
+	if h.currentGen == nil {
+		if h.client == nil {
+			h.clientAccess.Unlock()
+			return
+		}
+		oldClient := h.client
+		h.client = nil
+		h.sessionClient = nil
+		closeClient := h.closeClient
+		h.clientAccess.Unlock()
+		_ = closeAnyTLSClient(oldClient, closeClient)
+		return
+	}
+	gen := h.currentGen
+	h.setCurrentGenLocked(nil)
+	gen.retired = true
+	if gen.streams > 0 {
+		if h.draining == nil {
+			h.draining = make(map[*clientGeneration]struct{})
+		}
+		h.draining[gen] = struct{}{}
+		h.clientAccess.Unlock()
+		return
+	}
+	gen.closed = true
+	oldClient := gen.client
 	closeClient := h.closeClient
 	h.clientAccess.Unlock()
-	if closeClient != nil {
-		_ = closeClient(oldClient)
-	} else {
-		_ = oldClient.Close()
-	}
+	_ = closeAnyTLSClient(oldClient, closeClient)
 }
 
 func (h *Outbound) InterfaceUpdated(ctx context.Context) {
 	h.clientAccess.Lock()
-	if h.closed || h.client == nil {
+	if h.closed || (h.currentGen == nil && h.client == nil && len(h.draining) == 0) {
 		h.clientAccess.Unlock()
 		return
 	}
-	oldClient := h.client
-	newClient, err := anytls.NewClient(h.ctx, h.clientOptions)
-	if err != nil {
-		h.client = nil
-		h.sessionClient = nil
-		h.clientAccess.Unlock()
-		h.logger.WarnContext(ctx, "recreate anytls client after interface update: ", err)
-		_ = oldClient.Close()
-		return
+	var toClose []*anytls.Client
+	hadActiveClient := h.currentGen != nil || h.client != nil
+	if h.currentGen != nil {
+		h.currentGen.retired = true
+		if !h.currentGen.closed {
+			h.currentGen.closed = true
+			toClose = append(toClose, h.currentGen.client)
+		}
+	} else if h.client != nil {
+		toClose = append(toClose, h.client)
 	}
-	h.client = newClient
-	if h.clientMetadata != "" {
-		h.sessionClient = sessionClientOf(newClient)
+	for gen := range h.draining {
+		delete(h.draining, gen)
+		if !gen.closed {
+			gen.closed = true
+			toClose = append(toClose, gen.client)
+		}
+	}
+	closeClient := h.closeClient
+	if hadActiveClient {
+		newClient, err := anytls.NewClient(h.ctx, h.clientOptions)
+		if err != nil {
+			h.setCurrentGenLocked(nil)
+			h.clientAccess.Unlock()
+			h.logger.WarnContext(ctx, "recreate anytls client after interface update: ", err)
+			for _, c := range toClose {
+				_ = closeAnyTLSClient(c, closeClient)
+			}
+			return
+		}
+		h.setCurrentGenLocked(h.newClientGeneration(newClient))
 	} else {
-		h.sessionClient = nil
+		h.setCurrentGenLocked(nil)
 	}
 	h.clientAccess.Unlock()
-	_ = oldClient.Close()
+	for _, c := range toClose {
+		_ = closeAnyTLSClient(c, closeClient)
+	}
 }
 
-func (h *Outbound) ensureClient() (*anytls.Client, *session.Client, error) {
-	h.clientAccess.RLock()
-	client := h.client
-	sessionClient := h.sessionClient
-	closed := h.closed
-	h.clientAccess.RUnlock()
-	if closed {
-		return nil, nil, net.ErrClosed
-	}
-	if client != nil {
-		return client, sessionClient, nil
-	}
+func (h *Outbound) acquireClient() (*clientGeneration, error) {
 	h.clientAccess.Lock()
 	defer h.clientAccess.Unlock()
 	if h.closed {
-		return nil, nil, net.ErrClosed
+		return nil, net.ErrClosed
 	}
-	if h.client != nil {
-		return h.client, h.sessionClient, nil
+	if h.currentGen == nil && h.client != nil {
+		h.currentGen = &clientGeneration{
+			client:        h.client,
+			sessionClient: h.sessionClient,
+		}
+	}
+	if h.currentGen != nil && !h.currentGen.closed && !h.currentGen.retired {
+		h.currentGen.streams++
+		return h.currentGen, nil
 	}
 	newClient, err := anytls.NewClient(h.ctx, h.clientOptions)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	h.client = newClient
-	if h.clientMetadata != "" {
-		h.sessionClient = sessionClientOf(newClient)
-	} else {
-		h.sessionClient = nil
+	gen := h.newClientGeneration(newClient)
+	gen.streams = 1
+	h.setCurrentGenLocked(gen)
+	return gen, nil
+}
+
+func (h *Outbound) releaseClientStream(gen *clientGeneration) {
+	h.clientAccess.Lock()
+	gen.streams--
+	var toClose *anytls.Client
+	var closeFn func(*anytls.Client) error
+	if gen.streams == 0 && !gen.closed {
+		if gen.retired {
+			gen.closed = true
+			delete(h.draining, gen)
+			toClose = gen.client
+			closeFn = h.closeClient
+		} else if h.disableKeepIdle.Load() {
+			gen.retired = true
+			gen.closed = true
+			if h.currentGen == gen {
+				h.setCurrentGenLocked(nil)
+			}
+			toClose = gen.client
+			closeFn = h.closeClient
+		}
 	}
-	return h.client, h.sessionClient, nil
+	h.clientAccess.Unlock()
+	if toClose != nil {
+		_ = closeAnyTLSClient(toClose, closeFn)
+	}
 }
 
 func (h *Outbound) createProxy(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
-	client, sessionClient, err := h.ensureClient()
+	gen, err := h.acquireClient()
 	if err != nil {
 		return nil, err
 	}
-	if sessionClient == nil {
-		return client.CreateProxy(ctx, destination)
+	var conn net.Conn
+	if gen.sessionClient == nil {
+		conn, err = gen.client.CreateProxy(ctx, destination)
+		if err != nil {
+			h.releaseClientStream(gen)
+			return nil, err
+		}
+	} else {
+		conn, err = gen.sessionClient.CreateStream(ctx)
+		if err != nil {
+			h.releaseClientStream(gen)
+			return nil, err
+		}
+		h.rewriteClientMetadata(conn)
+		err = M.SocksaddrSerializer.WriteAddrPort(conn, destination)
+		if err != nil {
+			conn.Close()
+			h.releaseClientStream(gen)
+			return nil, err
+		}
 	}
-	conn, err := sessionClient.CreateStream(ctx)
-	if err != nil {
-		return nil, err
+	h.clientAccess.RLock()
+	forceClosed := h.closed || gen.closed
+	h.clientAccess.RUnlock()
+	if forceClosed {
+		_ = conn.Close()
+		h.releaseClientStream(gen)
+		return nil, net.ErrClosed
 	}
-	h.rewriteClientMetadata(conn)
-	err = M.SocksaddrSerializer.WriteAddrPort(conn, destination)
-	if err != nil {
-		conn.Close()
-		return nil, err
-	}
-	return conn, nil
+	return &trackedConn{
+		Conn:    conn,
+		release: sync.OnceFunc(func() { h.releaseClientStream(gen) }),
+	}, nil
+}
+
+type trackedConn struct {
+	net.Conn
+	release func()
+}
+
+func (c *trackedConn) Close() error {
+	defer c.release()
+	return c.Conn.Close()
+}
+
+func (c *trackedConn) Upstream() any {
+	return c.Conn
 }
 
 type anytlsDialer func(ctx context.Context, destination M.Socksaddr) (net.Conn, error)

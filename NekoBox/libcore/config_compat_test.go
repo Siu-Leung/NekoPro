@@ -109,10 +109,25 @@ func TestSingBox114ConfigSchemaDecode(t *testing.T) {
 	}
 
 	// sing-box 1.14.10 rejects unknown fields in reject/route-options actions;
-	// keep this guard so ConfigBuilder never emits stray fields on such rules.
+	// keep these guards so ConfigBuilder never emits stray fields on such rules.
+	const cleanRouteOptionsAndReject = `{"route": {"rules": [
+		{"domain": ["fragment.example"], "action": "route-options", "tls_fragment": true},
+		{"domain": ["drop.example"], "action": "reject", "method": "drop"}
+	]}}`
+	var cleanOpts option.Options
+	if err := cleanOpts.UnmarshalJSONContext(ctx, []byte(cleanRouteOptionsAndReject)); err != nil {
+		t.Fatalf("expected clean route-options and reject rules to decode, got: %v", err)
+	}
+
 	const strictReject = `{"route": {"rules": [{"ip_cidr": ["224.0.0.0/3"], "action": "reject", "outbound": "block"}]}}`
 	var strictOpts option.Options
 	if err := strictOpts.UnmarshalJSONContext(ctx, []byte(strictReject)); err == nil {
 		t.Fatalf("expected unknown field on reject action to be rejected")
+	}
+
+	const strictRouteOptions = `{"route": {"rules": [{"domain": ["fragment.example"], "action": "route-options", "tls_fragment": true, "outbound": "proxy"}]}}`
+	var strictRouteOpt option.Options
+	if err := strictRouteOpt.UnmarshalJSONContext(ctx, []byte(strictRouteOptions)); err == nil {
+		t.Fatalf("expected stray outbound on route-options action to be rejected")
 	}
 }

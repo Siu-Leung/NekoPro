@@ -34,7 +34,9 @@ type Client struct {
 	dialOptions     []grpc.DialOption
 	conn            atomic.Pointer[grpc.ClientConn]
 	connAccess      sync.Mutex
-	closed          bool
+	resetGen        uint64
+	resetCtx        context.Context
+	resetCancel     context.CancelFunc
 	disableKeepIdle atomic.Bool
 	activeStreams   atomic.Int64
 }
@@ -84,16 +86,20 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 }
 
 func (c *Client) connect(ctx context.Context) (*grpc.ClientConn, error) {
-	c.connAccess.Lock()
-	if c.closed {
-		c.connAccess.Unlock()
-		return nil, net.ErrClosed
+	if err := c.ctx.Err(); err != nil {
+		return nil, err
 	}
+	c.connAccess.Lock()
 	conn := c.conn.Load()
 	if conn != nil && conn.GetState() != connectivity.Shutdown {
 		c.connAccess.Unlock()
 		return conn, nil
 	}
+	if c.resetCtx == nil {
+		c.resetCtx, c.resetCancel = context.WithCancel(context.Background())
+	}
+	gen := c.resetGen
+	resetCtx := c.resetCtx
 	c.connAccess.Unlock()
 
 	if err := ctx.Err(); err != nil {
@@ -101,18 +107,36 @@ func (c *Client) connect(ctx context.Context) (*grpc.ClientConn, error) {
 	}
 	dialCtx, cancelDial := context.WithCancel(ctx)
 	stopParent := context.AfterFunc(c.ctx, cancelDial)
+	stopReset := context.AfterFunc(resetCtx, cancelDial)
 	//nolint:staticcheck
 	newConn, err := grpc.DialContext(dialCtx, c.serverAddr, c.dialOptions...)
+	stopReset()
 	stopParent()
 	cancelDial()
 	if err != nil {
+		if ctxErr := c.ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		c.connAccess.Lock()
+		aborted := c.resetGen != gen
+		c.connAccess.Unlock()
+		if aborted {
+			return nil, net.ErrClosed
+		}
 		return nil, err
 	}
 
 	c.connAccess.Lock()
-	if c.closed {
+	if c.resetGen != gen || c.ctx.Err() != nil {
+		ctxErr := c.ctx.Err()
 		c.connAccess.Unlock()
 		_ = newConn.Close()
+		if ctxErr != nil {
+			return nil, ctxErr
+		}
 		return nil, net.ErrClosed
 	}
 	if existing := c.conn.Load(); existing != nil && existing.GetState() != connectivity.Shutdown {
@@ -179,9 +203,15 @@ func (c *Client) CloseIdleConnections() {
 
 func (c *Client) Close() error {
 	c.connAccess.Lock()
-	c.closed = true
+	c.resetGen++
+	resetCancel := c.resetCancel
+	c.resetCtx = nil
+	c.resetCancel = nil
 	conn := c.conn.Swap(nil)
 	c.connAccess.Unlock()
+	if resetCancel != nil {
+		resetCancel()
+	}
 	if conn != nil {
 		return conn.Close()
 	}

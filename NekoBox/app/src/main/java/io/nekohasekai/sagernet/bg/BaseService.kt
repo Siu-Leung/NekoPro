@@ -79,15 +79,17 @@ class BaseService {
                 // Action.SWITCH_WAKE_LOCK -> runOnDefaultDispatcher { service.switchWakeLock() }
                 PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        val activeProxy = proxy?.takeIf { it.isInitialized() }
-                        val idle = SagerNet.power.isDeviceIdleMode
                         serviceScope.launch(Dispatchers.IO) {
-                            if (idle) {
-                                runCatching { activeProxy?.box?.sleep() }.onFailure { Logs.w(it) }
-                            } else {
-                                runCatching { activeProxy?.box?.wake() }.onFailure { Logs.w(it) }
-                                if (DataStore.wakeResetConnections) {
-                                    runCatching { Libcore.resetAllConnections(true) }.onFailure { Logs.w(it) }
+                            dozeMutex.withLock {
+                                val activeProxy = proxy?.takeIf { it.isInitialized() } ?: return@withLock
+                                val idle = SagerNet.power.isDeviceIdleMode
+                                if (idle) {
+                                    runCatching { activeProxy.box.sleep() }.onFailure { Logs.w(it) }
+                                } else {
+                                    runCatching { activeProxy.box.wake() }.onFailure { Logs.w(it) }
+                                    if (DataStore.wakeResetConnections) {
+                                        runCatching { Libcore.resetAllConnections(true) }.onFailure { Logs.w(it) }
+                                    }
                                 }
                             }
                         }
@@ -109,6 +111,7 @@ class BaseService {
         var closeReceiverRegistered = false
 
         val binder = Binder(this)
+        val dozeMutex = Mutex()
         val selectorMutex = Mutex()
         internal val selectorCoordinator = SelectorSwitchCoordinator(selectorMutex)
         @Volatile var connectingJob: Job? = null
@@ -117,6 +120,8 @@ class BaseService {
         @Volatile var generation = 0L
         @Volatile
         var pendingRestart = false
+        @Volatile
+        var stoppingForShutdown = false
         @Volatile
         var pendingReloadProfileId = 0L
         val uiSwitchSeq = AtomicLong(0L)
@@ -294,13 +299,23 @@ class BaseService {
             if (intent.action == Action.SERVICE) data.binder else null
 
         fun reload(reason: ReloadReason = ReloadReason.CoreConfigChanged) {
+            if (shouldIgnoreReload(data.state, data.stoppingForShutdown)) {
+                Logs.d("Ignore reload($reason) in state=${data.state} stoppingForShutdown=${data.stoppingForShutdown}")
+                return
+            }
             val requestedProfileId = (reason as? ReloadReason.SelectorOnly)?.profileId?.takeIf { it > 0L } ?: 0L
             val requestSeq = data.uiSwitchSeq.incrementAndGet()
             if (requestedProfileId > 0L) {
                 data.pendingReloadProfileId = requestedProfileId
             }
             data.serviceScope.launch {
+                if (shouldIgnoreReload(data.state, data.stoppingForShutdown)) {
+                    return@launch
+                }
                 val selectedInStore = withContext(Dispatchers.IO) { DataStore.selectedProxy }
+                if (shouldIgnoreReload(data.state, data.stoppingForShutdown)) {
+                    return@launch
+                }
                 if (requestedProfileId == 0L && selectedInStore == 0L) {
                     stopRunner(false, (this@Interface as Context).getString(R.string.profile_empty))
                     return@launch
@@ -395,8 +410,10 @@ class BaseService {
                     return@launch
                 }
                 val currentState = data.state
+                if (shouldIgnoreReload(currentState, data.stoppingForShutdown)) {
+                    return@launch
+                }
                 when {
-                    currentState == State.Stopped -> startRunner()
                     currentState == State.Stopping -> data.pendingRestart = true
                     currentState.canStop -> stopRunner(true)
                     else -> Logs.w("Illegal state $currentState when invoking use")
@@ -410,14 +427,41 @@ class BaseService {
 
         fun startRunner() {
             this as Context
+            val targetClass = SagerConnection.serviceClass
+            if (targetClass == VpnService::class.java && android.net.VpnService.prepare(this) != null) {
+                data.pendingRestart = false
+                data.stoppingForShutdown = false
+                data.pendingReloadProfileId = 0L
+                data.changeState(State.Stopped)
+                runCatching {
+                    startActivity(
+                        Intent(this, io.nekohasekai.sagernet.ui.VpnRequestActivity::class.java)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                }.onFailure {
+                    Logs.w("Failed to launch VpnRequestActivity from service runner", it)
+                }
+                if (this is Service) {
+                    stopSelf()
+                }
+                return
+            }
             try {
-                if (Build.VERSION.SDK_INT >= 26) startForegroundService(Intent(this, javaClass))
-                else startService(Intent(this, javaClass))
+                val intent = Intent(this, targetClass)
+                if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent)
+                else startService(intent)
+                if (targetClass != javaClass && this is Service) {
+                    stopSelf()
+                }
             } catch (e: Exception) {
                 Logs.w("Failed to start service runner", e)
                 data.pendingRestart = false
+                data.stoppingForShutdown = false
                 data.pendingReloadProfileId = 0L
                 data.changeState(State.Stopped, Protocols.sanitizeErrorMessage(e.readableMessage))
+                if (this is Service) {
+                    stopSelf()
+                }
             }
         }
 
@@ -468,6 +512,8 @@ class BaseService {
             data.lastConnectedNetwork = null
             data.hadNetworkLoss = false
             data.lastNetworkResetAtMs = 0L
+            data.pendingRestart = false
+            data.stoppingForShutdown = false
             data.pendingReloadProfileId = 0L
             data.state = State.Stopped
             if (DataStore.baseService == null) DataStore.serviceState = State.Stopped
@@ -479,6 +525,7 @@ class BaseService {
             // traffic totals while this session is still settling on IO.
             val cleanup = serviceTeardown.track()
             runOnIoDispatcher {
+                runCatching { proxyToClose?.cancelPendingStartup() }.onFailure { Logs.w(it) }
                 cleanup.finish {
                     runCatching { proxyToClose?.close() }.onFailure { Logs.w(it) }
                     runCatching { serviceInterface.onDestroyPlatformAsyncCleanup() }.onFailure { Logs.w(it) }
@@ -497,9 +544,14 @@ class BaseService {
                 // WHY: Honor explicit user Stop (`restart = false`) even if a reload had previously
                 // set `pendingRestart = true`.
                 data.pendingRestart = restart
+                data.stoppingForShutdown = !restart
+                if (!restart) {
+                    data.pendingReloadProfileId = 0L
+                }
                 return
             }
             data.pendingRestart = restart
+            data.stoppingForShutdown = !restart
             if (!restart) {
                 data.notification?.destroy()
                 data.notification = null
@@ -510,7 +562,14 @@ class BaseService {
             data.generation++
 
             data.serviceScope.launch {
-                data.connectingJob?.cancelAndJoin() // ensure stop connecting first
+                val connecting = data.connectingJob
+                val proxyToAbort = data.proxy
+                if (connecting?.isActive == true && proxyToAbort != null) {
+                    withContext(Dispatchers.IO) {
+                        runCatching { proxyToAbort.cancelPendingStartup() }.onFailure { Logs.w(it) }
+                    }
+                }
+                connecting?.cancelAndJoin() // ensure stop connecting first
                 // run blocking teardown off the main thread
                 withContext(Dispatchers.IO) {
                     runCatching { killProcesses() }.onFailure { Logs.w(it) }
@@ -519,7 +578,7 @@ class BaseService {
                 val data = data
                 data.proxy = null
 
-                val shouldRestart = data.pendingRestart
+                var shouldRestart = data.pendingRestart
                 data.pendingRestart = false
                 if (shouldRestart && canRestartInPlace()) {
                     // WHY: Keep the active foreground Service & notification intact during reloads
@@ -527,16 +586,25 @@ class BaseService {
                     // from the background (which throws ForegroundServiceStartNotAllowedException
                     // on Android 12-15 / targetSdk 35).
                     DataStore.baseService = this@Interface
+                    var foregroundReady = true
                     if (data.notification == null) {
-                        data.notification = createNotification(getString(R.string.app_name)).apply {
-                            showImmediate()
+                        val created = createNotification(getString(R.string.app_name))
+                        if (created.showImmediate()) {
+                            data.notification = created
+                        } else {
+                            created.destroy()
+                            foregroundReady = false
                         }
                     } else {
                         data.notification?.postNotificationTitle(getString(R.string.app_name))
                     }
-                    ensureCloseReceiverRegistered()
-                    launchConnectingJob()
-                    return@launch
+                    if (foregroundReady) {
+                        data.stoppingForShutdown = false
+                        ensureCloseReceiverRegistered()
+                        launchConnectingJob()
+                        return@launch
+                    }
+                    shouldRestart = false
                 }
 
                 if (data.closeReceiverRegistered) {
@@ -549,6 +617,7 @@ class BaseService {
                 if (!shouldRestart) {
                     data.pendingReloadProfileId = 0L
                 }
+                data.stoppingForShutdown = false
                 // change the state
                 if (DataStore.baseService === this@Interface) DataStore.baseService = null
                 data.changeState(State.Stopped, msg)
@@ -809,24 +878,46 @@ class BaseService {
                 // WHY: If `startForegroundService()` was called while `State.Stopping` had already
                 // destroyed the previous notification, we MUST call `startForeground()` synchronously
                 // before returning so Android 8+ never throws `ForegroundServiceDidNotStartInTimeException`.
-                if (data.notification == null) {
-                    data.notification = createNotification("").apply { showImmediate() }
+                val foregroundReady = if (data.notification == null) {
+                    val created = createNotification("")
+                    if (created.showImmediate()) {
+                        data.notification = created
+                        true
+                    } else {
+                        created.destroy()
+                        false
+                    }
                 } else {
-                    data.notification?.showImmediate()
+                    data.notification?.showImmediate() ?: false
                 }
                 if (data.state == State.Stopping) {
-                    data.pendingRestart = true
+                    if (foregroundReady) {
+                        data.stoppingForShutdown = false
+                        data.pendingRestart = true
+                    } else {
+                        data.pendingRestart = false
+                    }
                 }
                 return Service.START_NOT_STICKY
             }
             this as Context
+            data.stoppingForShutdown = false
             // WHY: Satisfy Android 8+/14+ startForeground() synchronously with a lightweight
             // placeholder BEFORE touching Room / SQLite so slow DB I/O on :bg can never trigger
             // ForegroundServiceDidNotStartInTimeException or ANR on the main thread.
             data.notification?.destroy()
-            data.notification = createNotification(getString(R.string.app_name)).apply {
-                showImmediate()
+            val created = createNotification(getString(R.string.app_name))
+            if (!created.showImmediate()) {
+                created.destroy()
+                data.notification = null
+                data.pendingRestart = false
+                data.pendingReloadProfileId = 0L
+                if (DataStore.baseService === this) DataStore.baseService = null
+                data.changeState(State.Stopped)
+                (this as Service).stopSelf(startId)
+                return Service.START_NOT_STICKY
             }
+            data.notification = created
 
             ensureCloseReceiverRegistered()
             launchConnectingJob()
@@ -834,4 +925,14 @@ class BaseService {
         }
     }
 
+}
+
+internal fun shouldIgnoreReload(
+    state: BaseService.State,
+    stoppingForShutdown: Boolean,
+): Boolean = when (state) {
+    BaseService.State.Stopped,
+    BaseService.State.Idle -> true
+    BaseService.State.Stopping -> stoppingForShutdown
+    else -> false
 }

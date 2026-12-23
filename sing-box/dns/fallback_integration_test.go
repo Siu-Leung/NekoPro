@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
@@ -14,6 +16,7 @@ import (
 	"github.com/sagernet/sing-box/adapter/outbound"
 	boxService "github.com/sagernet/sing-box/adapter/service"
 	"github.com/sagernet/sing-box/dns"
+	"github.com/sagernet/sing-box/experimental/clashmode"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/anytls"
@@ -28,11 +31,12 @@ import (
 
 type fallbackFixture struct {
 	dns.TransportAdapter
-	query func(*mDNS.Msg) (*mDNS.Msg, error)
+	resets atomic.Int32
+	query  func(*mDNS.Msg) (*mDNS.Msg, error)
 }
 
 func (*fallbackFixture) Start(adapter.StartStage, *adapter.Scope) error { return nil }
-func (*fallbackFixture) Reset()                                         {}
+func (f *fallbackFixture) Reset()                                       { f.resets.Add(1) }
 func (f *fallbackFixture) Exchange(_ context.Context, m *mDNS.Msg) (*mDNS.Msg, error) {
 	return f.query(m)
 }
@@ -100,4 +104,70 @@ func TestFallbackDNSNativeBridgeAndTun(t *testing.T) {
 	<-done
 	require.NoError(t, exchangeErr)
 	require.Equal(t, []netip.Addr{addr}, dns.MessageToAddresses(actual))
+}
+
+type nopPlatformWriter struct{}
+
+func (nopPlatformWriter) WriteMessage(log.Level, string) {}
+
+func TestUnreferencingFallbackDoesNotResetSharedReferencedMember(t *testing.T) {
+	registry := dns.NewTransportRegistry()
+	outbounds := outbound.NewRegistry()
+	anytls.RegisterOutbound(outbounds)
+	ctx := box.Context(service.ContextWithDefaultRegistry(t.Context()), inbound.NewRegistry(), outbounds, endpoint.NewRegistry(), registry, boxService.NewRegistry(), certificate.NewRegistry())
+
+	fixtures := make(map[string]*fallbackFixture)
+	dns.RegisterTransport(registry, "fixture", func(_ context.Context, _ log.ContextLogger, tag string, _ struct{}) (adapter.DNSTransport, error) {
+		f := &fallbackFixture{
+			TransportAdapter: dns.NewTransportAdapter("fixture", tag, nil),
+			query: func(m *mDNS.Msg) (*mDNS.Msg, error) {
+				return dns.FixedResponse(m.Id, m.Question[0], []netip.Addr{netip.MustParseAddr("192.0.2.50")}, 60), nil
+			},
+		}
+		fixtures[tag] = f
+		return f, nil
+	})
+
+	// "shared-member" is BOTH the final DNS server (always referenced) AND a member of "rule-fallback",
+	// whereas "rule-only-member" is ONLY referenced by "rule-fallback" when clash_mode == "Rule".
+	var options option.Options
+	require.NoError(t, options.UnmarshalJSONContext(ctx, []byte(`{
+		"log":{"disabled":true},
+		"dns":{
+			"disable_cache":true,
+			"final":"shared-member",
+			"servers":[
+				{"type":"fixture","tag":"shared-member"},
+				{"type":"fixture","tag":"rule-only-member"},
+				{"type":"fallback","tag":"rule-fallback","servers":["shared-member","rule-only-member"]}
+			],
+			"rules":[
+				{"clash_mode":"Rule","action":"route","server":"rule-fallback"},
+				{"clash_mode":"Global","action":"route","server":"shared-member"}
+			]
+		},
+		"outbounds":[
+			{"type":"anytls","tag":"proxy","server":"192.0.2.10","server_port":443,"password":"fixture","tls":{"enabled":true}}
+		]
+	}`)))
+
+	instance, err := box.New(box.Options{Context: ctx, Options: options, PlatformLogWriter: nopPlatformWriter{}})
+	require.NoError(t, err)
+	require.NoError(t, instance.Start())
+	t.Cleanup(func() { require.NoError(t, instance.Close()) })
+
+	modeMgr := service.PtrFromContext[clashmode.Manager](ctx)
+	require.NotNil(t, modeMgr)
+
+	require.Zero(t, fixtures["shared-member"].resets.Load())
+	require.Zero(t, fixtures["rule-only-member"].resets.Load())
+
+	// Switch Clash mode from "Rule" to "Global" -> "rule-fallback" becomes unreferenced!
+	// "rule-only-member" (non-keeper) becomes unreferenced and gets Reset(),
+	// while "shared-member" is STILL referenced and MUST NOT be Reset()!
+	modeMgr.SetMode("Global")
+	require.Eventually(t, func() bool {
+		return fixtures["rule-only-member"].resets.Load() == 1
+	}, 2*time.Second, 10*time.Millisecond)
+	require.Zero(t, fixtures["shared-member"].resets.Load(), "shared still-referenced member must not be Reset() when fallback transport becomes unreferenced")
 }

@@ -155,11 +155,14 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 		}
 		defer lease.Release()
 		conn, err := lease.Proxy().DialContext(lease.Context, buildMetadata(C.TCP, destination))
-		err = lease.Finish(conn, err, false)
+		if err == nil && conn == nil {
+			err = os.ErrInvalid
+		}
+		release, err := lease.FinishStream(conn, err, false)
 		if err != nil {
 			return nil, err
 		}
-		return conn, nil
+		return &trackedConn{conn, release}, nil
 	case N.NetworkUDP:
 		pc, err := h.ListenPacket(ctx, destination)
 		if err != nil {
@@ -183,13 +186,44 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	}
 	defer lease.Release()
 	pc, err := lease.Proxy().ListenPacketContext(lease.Context, meta)
-	err = lease.Finish(pc, err, false)
+	if err == nil && pc == nil {
+		err = os.ErrInvalid
+	}
+	release, err := lease.FinishStream(pc, err, false)
 	if err != nil {
 		return nil, err
 	}
 	// mihomo resolved a domain destination into meta.DstIP and the returned
 	// connection only accepts IP addresses; translate between them.
-	return mihomo_adapter.WrapResolvedPacketConn(pc, meta, destination), nil
+	return &trackedPacketConn{mihomo_adapter.WrapResolvedPacketConn(pc, meta, destination), release}, nil
+}
+
+type trackedConn struct {
+	net.Conn
+	release func()
+}
+
+func (c *trackedConn) Close() error {
+	defer c.release()
+	return c.Conn.Close()
+}
+
+func (c *trackedConn) Upstream() any {
+	return c.Conn
+}
+
+type trackedPacketConn struct {
+	net.PacketConn
+	release func()
+}
+
+func (c *trackedPacketConn) Close() error {
+	defer c.release()
+	return c.PacketConn.Close()
+}
+
+func (c *trackedPacketConn) Upstream() any {
+	return c.PacketConn
 }
 
 var _ adapter.Lifecycle = (*Outbound)(nil)

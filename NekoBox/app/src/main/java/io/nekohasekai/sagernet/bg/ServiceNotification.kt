@@ -219,7 +219,7 @@ class ServiceNotification(
     }
 
 
-    private fun startForegroundCompat(built: android.app.Notification) {
+    private fun startForegroundCompat(built: android.app.Notification): Boolean {
         try {
             if (Build.VERSION.SDK_INT >= 34) {
                 val fgsType = if (service is VpnService) {
@@ -230,11 +230,15 @@ class ServiceNotification(
                 try {
                     (service as Service).startForeground(notificationId, built, fgsType)
                 } catch (se: SecurityException) {
+                    if (isForegroundServiceStartNotAllowed(se)) {
+                        Logs.w(se)
+                        return false
+                    }
                     // WHY: On Android 14+, starting VpnService with `systemExempted` before VPN
                     // consent is granted throws SecurityException; fall back to `specialUse` /
                     // untyped startForeground so immediate shutdown never triggers FGS timeout crash.
                     Logs.w(se)
-                    runCatching {
+                    val fallbackResult = runCatching {
                         (service as Service).startForeground(
                             notificationId,
                             built,
@@ -243,20 +247,31 @@ class ServiceNotification(
                     }.recoverCatching {
                         (service as Service).startForeground(notificationId, built)
                     }
+                    if (fallbackResult.isFailure) {
+                        fallbackResult.exceptionOrNull()?.let { Logs.w(it) }
+                        return false
+                    }
                 }
             } else {
                 (service as Service).startForeground(notificationId, built)
             }
+            return true
         } catch (e: Exception) {
             Logs.w(e)
+            return false
         }
     }
 
-    /** Synchronously satisfies Android 8+ `startForeground()` contract on the main thread. */
-    fun showImmediate() {
+    /**
+     * Synchronously satisfies Android 8+ `startForeground()` contract on the main thread.
+     *
+     * @return `true` if foreground promotion succeeded, or `false` if denied (such as
+     * `ForegroundServiceStartNotAllowedException` on Android 12+) or already destroyed.
+     */
+    fun showImmediate(): Boolean {
         synchronized(stateLock) {
-            if (destroyed) return
-            startForegroundCompat(builder.build())
+            if (destroyed) return false
+            return startForegroundCompat(builder.build())
         }
     }
 
@@ -294,3 +309,12 @@ class ServiceNotification(
         }
     }
 }
+
+internal const val FGS_START_NOT_ALLOWED_CLASS_NAME =
+    "android.app.ForegroundServiceStartNotAllowedException"
+
+internal fun isForegroundServiceStartNotAllowedClassName(className: String?): Boolean =
+    className == FGS_START_NOT_ALLOWED_CLASS_NAME
+
+internal fun isForegroundServiceStartNotAllowed(error: Throwable): Boolean =
+    isForegroundServiceStartNotAllowedClassName(error.javaClass.name)

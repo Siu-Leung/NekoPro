@@ -88,6 +88,7 @@ func ResetGeositeCache() {
 }
 
 func getGeoSiteRules(code string) ([]option.HeadlessRule, error) {
+	EnsureAssetsReady()
 	dbPath := filepath.Join(externalAssetsPath, geositeDat)
 	normalized := strings.ToLower(strings.TrimSpace(code))
 	lookupCode := normalized

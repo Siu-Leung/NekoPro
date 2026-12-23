@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"unsafe"
@@ -19,6 +20,7 @@ var (
 	netIndexOfLocal = -1
 	netIndexOfUid   = -1
 	nativeEndian    binary.ByteOrder
+	procNetRoot     = "/proc/net"
 )
 
 func init() {
@@ -31,61 +33,152 @@ func init() {
 }
 
 func ResolveSocketByProcSearch(network string, source, _ netip.AddrPort) int32 {
-	if netIndexOfLocal < 0 || netIndexOfUid < 0 {
+	if !source.IsValid() {
+		return -1
+	}
+	isTCP := network == N.NetworkTCP
+	proto := "udp"
+	if isTCP {
+		proto = "tcp"
+	}
+	allowWildcard := !isTCP
+
+	addr := source.Addr().Unmap()
+	port := source.Port()
+
+	if addr.Is4() {
+		v4Bytes := addr.As4()
+		exact4 := formatProcAddr(v4Bytes[:], port)
+		var wild4 string
+		if allowWildcard {
+			wild4 = formatProcAddr([]byte{0, 0, 0, 0}, port)
+		}
+		uid4, wildUID4 := searchProcFile(filepath.Join(procNetRoot, proto), exact4, wild4)
+		if uid4 >= 0 {
+			return uid4
+		}
+
+		// Dual-stack AF_INET6 sockets on Android (Java/OkHttp/Cronet) appear in
+		// /proc/net/{tcp6,udp6} as IPv4-mapped IPv6 addresses (::ffff:a.b.c.d),
+		// or for unconnected dual-stack UDP sockets as [::]:port.
+		v4In6 := addr.As16()
+		exact6 := formatProcAddr(v4In6[:], port)
+		var wild6 string
+		if allowWildcard {
+			var zero16 [16]byte
+			wild6 = formatProcAddr(zero16[:], port)
+		}
+		uid6, wildUID6 := searchProcFile(filepath.Join(procNetRoot, proto+"6"), exact6, wild6)
+		if uid6 >= 0 {
+			return uid6
+		}
+		if wildUID4 >= 0 {
+			return wildUID4
+		}
+		if wildUID6 >= 0 {
+			return wildUID6
+		}
 		return -1
 	}
 
-	path := "/proc/net/"
-
-	if network == N.NetworkTCP {
-		path += "tcp"
-	} else {
-		path += "udp"
+	v6Bytes := addr.As16()
+	exact6 := formatProcAddr(v6Bytes[:], port)
+	var wild6 string
+	if allowWildcard {
+		var zero16 [16]byte
+		wild6 = formatProcAddr(zero16[:], port)
 	}
-
-	if source.Addr().Is6() {
-		path += "6"
+	uid6, wildUID6 := searchProcFile(filepath.Join(procNetRoot, proto+"6"), exact6, wild6)
+	if uid6 >= 0 {
+		return uid6
 	}
+	return wildUID6
+}
 
-	sIP := source.Addr().AsSlice()
-	if len(sIP) == 0 {
-		return -1
+func formatProcAddr(ip []byte, port uint16) string {
+	var portBytes [2]byte
+	binary.BigEndian.PutUint16(portBytes[:], port)
+	return fmt.Sprintf("%s:%s", hex.EncodeToString(nativeEndianIP(ip)), hex.EncodeToString(portBytes[:]))
+}
+
+func parseHeaderIndices(header string) (localIdx, uidIdx int) {
+	localIdx = netIndexOfLocal
+	uidIdx = netIndexOfUid
+	columns := strings.Fields(header)
+	if len(columns) == 0 {
+		return localIdx, uidIdx
 	}
+	var (
+		txQueue, rxQueue, tr, tmWhen bool
+		parsedLocal                  = -1
+		parsedUID                    = -1
+	)
+	for idx, col := range columns {
+		offset := 0
+		if txQueue && rxQueue {
+			offset--
+		}
+		if tr && tmWhen {
+			offset--
+		}
+		switch col {
+		case "tx_queue":
+			txQueue = true
+		case "rx_queue":
+			rxQueue = true
+		case "tr":
+			tr = true
+		case "tm->when":
+			tmWhen = true
+		case "local_address":
+			parsedLocal = idx + offset
+		case "uid":
+			parsedUID = idx + offset
+		}
+	}
+	if parsedLocal >= 0 && parsedUID >= 0 {
+		return parsedLocal, parsedUID
+	}
+	return localIdx, uidIdx
+}
 
-	var bytes [2]byte
-	binary.BigEndian.PutUint16(bytes[:], source.Port())
-	local := fmt.Sprintf("%s:%s", hex.EncodeToString(nativeEndianIP(sIP)), hex.EncodeToString(bytes[:]))
+func searchProcFile(path, exactLocal, wildcardLocal string) (exactUID, wildcardUID int32) {
+	exactUID = -1
+	wildcardUID = -1
 
 	file, err := os.Open(path)
 	if err != nil {
-		return -1
+		return -1, -1
 	}
-
 	defer file.Close()
 
-	reader := bufio.NewReader(file)
+	scanner := bufio.NewScanner(file)
+	if !scanner.Scan() {
+		return -1, -1
+	}
+	localIdx, uidIdx := parseHeaderIndices(scanner.Text())
+	if localIdx < 0 || uidIdx < 0 {
+		return -1, -1
+	}
 
-	for {
-		row, _, err := reader.ReadLine()
-		if err != nil {
-			return -1
-		}
-
-		fields := strings.Fields(string(row))
-
-		if len(fields) <= netIndexOfLocal || len(fields) <= netIndexOfUid {
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) <= localIdx || len(fields) <= uidIdx {
 			continue
 		}
-
-		if strings.EqualFold(local, fields[netIndexOfLocal]) {
-			uid, err := strconv.Atoi(fields[netIndexOfUid])
-			if err != nil {
-				return -1
+		candidate := fields[localIdx]
+		if strings.EqualFold(exactLocal, candidate) {
+			if uid, convErr := strconv.Atoi(fields[uidIdx]); convErr == nil {
+				return int32(uid), wildcardUID
 			}
-
-			return int32(uid)
+		}
+		if wildcardLocal != "" && wildcardUID < 0 && strings.EqualFold(wildcardLocal, candidate) {
+			if uid, convErr := strconv.Atoi(fields[uidIdx]); convErr == nil {
+				wildcardUID = int32(uid)
+			}
 		}
 	}
+	return -1, wildcardUID
 }
 
 func nativeEndianIP(ip net.IP) []byte {
@@ -105,44 +198,11 @@ func init() {
 	if err != nil {
 		return
 	}
-
 	defer file.Close()
 
-	reader := bufio.NewReader(file)
-
-	header, _, err := reader.ReadLine()
-	if err != nil {
+	scanner := bufio.NewScanner(file)
+	if !scanner.Scan() {
 		return
 	}
-
-	columns := strings.Fields(string(header))
-
-	var txQueue, rxQueue, tr, tmWhen bool
-
-	for idx, col := range columns {
-		offset := 0
-
-		if txQueue && rxQueue {
-			offset--
-		}
-
-		if tr && tmWhen {
-			offset--
-		}
-
-		switch col {
-		case "tx_queue":
-			txQueue = true
-		case "rx_queue":
-			rxQueue = true
-		case "tr":
-			tr = true
-		case "tm->when":
-			tmWhen = true
-		case "local_address":
-			netIndexOfLocal = idx + offset
-		case "uid":
-			netIndexOfUid = idx + offset
-		}
-	}
+	netIndexOfLocal, netIndexOfUid = parseHeaderIndices(scanner.Text())
 }
