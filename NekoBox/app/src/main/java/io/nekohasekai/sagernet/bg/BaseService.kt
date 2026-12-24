@@ -327,6 +327,7 @@ class BaseService {
                     var targetProxyRef: ProxyInstance? = null
                     val outcome = data.selectorCoordinator.requestUiSwitch(
                         targetProfileId = reason.profileId,
+                        isLatest = { requestSeq == data.uiSwitchSeq.get() },
                         readSnapshot = {
                             targetProxyRef = data.proxy
                             data.currentSelectorSnapshot()
@@ -346,7 +347,8 @@ class BaseService {
                         selectCoreOutbound = { tag ->
                             withContext(Dispatchers.IO) {
                                 val activeProxy = targetProxyRef
-                                activeProxy != null && activeProxy === data.proxy && activeProxy.box.selectOutbound(tag)
+                                requestSeq == data.uiSwitchSeq.get() && activeProxy != null &&
+                                    activeProxy === data.proxy && activeProxy.box.selectOutbound(tag)
                             }
                         },
                         querySelectedCoreTag = {
@@ -384,6 +386,7 @@ class BaseService {
                         },
                     )
                     when (outcome) {
+                        SelectorSwitchOutcome.Superseded -> return@launch
                         is SelectorSwitchOutcome.SkippedAlreadyActive -> {
                             if (requestSeq == data.uiSwitchSeq.get() && data.pendingReloadProfileId == reason.profileId) {
                                 data.pendingReloadProfileId = 0L

@@ -38,6 +38,14 @@ NekoPro 是一个独立维护、面向 Android 的个人代理客户端开源派
 - 主力推荐：选择 `arm64-v8a` APK。
 - 历史版本完整记录：[`CHANGELOG.md`](CHANGELOG.md)
 
+### v1.5.10-rc4 预览版改动日志 (2026-12-24)
+
+> 基于 RC3 的两轮独立审计修复；APK `versionCode` 为 515。不替换正式版。
+
+- 修正 MASQUE、XHTTP、共享连接池、FakeIP、TFO 的生命周期与数据一致性。
+- 修正路由条件、屏蔽 DNS 派生、过期节点快切、嵌套测速和 IP 探测取消；Clash API 无效模式明确返错。
+- 扩大协议集成与 APK DEX 检查。逐项见 [审计修复与验收](docs/rc3-audit-remediation.md)。
+
 ### v1.5.10-rc3 预览版改动日志 (2026-12-24)
 
 > 本版本基于 `v1.5.10-rc2` 的独立二次复核结果（源码、字节码与配对实测交叉核验）继续收口，修正了 rc2 复核中残留的可达性缺陷，并对误报项不做破坏性改动。`nb4a.properties` `VERSION_CODE=102`（APK `versionCode` 为 `102×5=510`）。

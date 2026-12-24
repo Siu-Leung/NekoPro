@@ -83,7 +83,7 @@ func getGroup(server *Server) func(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func outboundsCanReachDirectWithTestURL(outboundMgr adapter.OutboundManager, roots []adapter.Outbound) bool {
+func outboundsCanReachDirectWithTestURL(outboundMgr adapter.OutboundManager, roots []adapter.Outbound, hasExplicitURL bool) bool {
 	visited := make(map[string]bool)
 	var walk func(outbounds []adapter.Outbound) bool
 	walk = func(outbounds []adapter.Outbound) bool {
@@ -100,7 +100,7 @@ func outboundsCanReachDirectWithTestURL(outboundMgr adapter.OutboundManager, roo
 			if ob.Type() == C.TypeDirect {
 				return true
 			}
-			if _, isURLTest := ob.(adapter.URLTestGroup); isURLTest {
+			if _, isURLTest := ob.(adapter.URLTestGroup); isURLTest && !hasExplicitURL {
 				continue
 			}
 			if grp, isGroup := ob.(adapter.OutboundGroup); isGroup && outboundMgr != nil {
@@ -148,7 +148,7 @@ func getGroupDelay(server *Server) func(w http.ResponseWriter, r *http.Request) 
 				}
 				return it
 			}))
-			if outboundsCanReachDirectWithTestURL(server.outbound, outbounds) {
+			if outboundsCanReachDirectWithTestURL(server.outbound, outbounds, testURL != "") {
 				if validateErr := validateDelayTestURL(ctx, testURL, server, true); validateErr != nil {
 					render.Status(r, http.StatusBadRequest)
 					render.JSON(w, r, newError(validateErr.Error()))
@@ -176,7 +176,7 @@ func getGroupDelay(server *Server) func(w http.ResponseWriter, r *http.Request) 
 				itOutbound, _ := server.outbound.Outbound(it)
 				return itOutbound
 			}))
-			if outboundsCanReachDirectWithTestURL(server.outbound, outbounds) {
+			if outboundsCanReachDirectWithTestURL(server.outbound, outbounds, testURL != "") {
 				if validateErr := validateDelayTestURL(ctx, testURL, server, true); validateErr != nil {
 					render.Status(r, http.StatusBadRequest)
 					render.JSON(w, r, newError(validateErr.Error()))

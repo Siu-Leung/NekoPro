@@ -163,7 +163,9 @@ type BoxInstance struct {
 	dnsTransportManager adapter.DNSTransportManager
 }
 
-func (b *BoxInstance) cancelStart() {
+// CancelPendingOperations signals this instance's context without waiting for shutdown.
+// The owner must still call Close to release resources; the instance cannot be reused.
+func (b *BoxInstance) CancelPendingOperations() {
 	if b == nil {
 		return
 	}
@@ -347,9 +349,7 @@ func (b *BoxInstance) Close() error {
 
 		// Cancel baseCtx before acquiring b.access so an in-progress Start() or
 		// in-flight UrlTest/probe dial aborts promptly instead of stalling Close().
-		if b.cancel != nil {
-			b.cancel()
-		}
+		b.CancelPendingOperations()
 
 		var (
 			rawBox   *box.Box

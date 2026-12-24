@@ -9,6 +9,7 @@ import kotlinx.coroutines.sync.withLock
 
 internal sealed interface SelectorSwitchOutcome {
     data object SkippedAlreadyActive : SelectorSwitchOutcome
+    data object Superseded : SelectorSwitchOutcome
     data class FastSwitched(
         val liveProfileId: Long,
         val liveTag: String,
@@ -59,7 +60,9 @@ internal class SelectorSwitchCoordinator(
         computeTargetDigest: suspend (ProxyEntity, ProxyGroup?) -> String? = { entity, _ ->
             computeProfileConfigDigest(entity)
         },
+        isLatest: () -> Boolean = { true },
     ): SelectorSwitchOutcome = mutex.withLock {
+        if (!isLatest()) return@withLock SelectorSwitchOutcome.Superseded
         val snapshot = readSnapshot() ?: return@withLock SelectorSwitchOutcome.RequiresFullReload
         if (snapshot.isConnectingOrConnected &&
             !snapshot.isConnectedAndInitialized &&
@@ -104,6 +107,8 @@ internal class SelectorSwitchCoordinator(
             return@withLock SelectorSwitchOutcome.RequiresFullReload
         }
 
+        // An older request may have completed its database read after a newer switch.
+        if (!isLatest()) return@withLock SelectorSwitchOutcome.Superseded
         val switched = runCatching { selectCoreOutbound(targetTag) }.getOrDefault(false)
         if (ReloadDecision.shouldFallbackToFullReload(switched)) {
             return@withLock SelectorSwitchOutcome.RequiresFullReload

@@ -16,7 +16,9 @@ import (
 
 func TestStoreConcurrentCreateAllocatesUniqueReversibleAddresses(t *testing.T) {
 	store, err := NewStore(context.Background(), nil, netip.MustParsePrefix("198.18.0.0/16"), netip.MustParsePrefix("2001:db8:1::/112"))
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := store.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +57,9 @@ func TestStoreConcurrentCreateAllocatesUniqueReversibleAddresses(t *testing.T) {
 
 func TestStoreResetAndCloseAreSynchronizedWithCreate(t *testing.T) {
 	store, err := NewStore(context.Background(), nil, netip.MustParsePrefix("198.18.0.0/24"), netip.Prefix{})
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := store.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -251,6 +255,29 @@ func (s *persistentFakeIPStorage) FakeIPLoad(address netip.Addr) (string, bool) 
 
 func (s *persistentFakeIPStorage) FakeIPLoadDomain(domain string, isIPv6 bool) (netip.Addr, bool) {
 	return s.mem.FakeIPLoadDomain(domain, isIPv6)
+}
+
+func (s *persistentFakeIPStorage) FakeIPResetFamilies(metadata *adapter.FakeIPMetadata, reset4, reset6 bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mem.addressAccess.Lock()
+	defer s.mem.addressAccess.Unlock()
+	s.mem.domainAccess.Lock()
+	defer s.mem.domainAccess.Unlock()
+	if reset4 {
+		clear(s.mem.domainCache4)
+	}
+	if reset6 {
+		clear(s.mem.domainCache6)
+	}
+	for address := range s.mem.addressCache {
+		if address.Is4() && reset4 || address.Is6() && reset6 {
+			delete(s.mem.addressCache, address)
+		}
+	}
+	cp := *metadata
+	s.metadata = &cp
+	return nil
 }
 
 func (s *persistentFakeIPStorage) FakeIPReset() error {

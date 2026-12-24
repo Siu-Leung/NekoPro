@@ -470,7 +470,7 @@ func (s *SpeedTestSession) Cancel() {
 		s.cancel()
 	}
 	if s.box != nil {
-		s.box.cancelStart()
+		s.box.CancelPendingOperations()
 	}
 }
 
@@ -489,7 +489,7 @@ func (s *SpeedTestSession) Close() error {
 			s.cancel()
 		}
 		if s.box != nil {
-			s.box.cancelStart()
+			s.box.CancelPendingOperations()
 		}
 		if started && s.done != nil {
 			select {

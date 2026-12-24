@@ -108,6 +108,29 @@ func (p *addressPool) resetReservation() {
 	p.reservedEnd = p.current
 }
 
+func (p *addressPool) restore(addressRange netip.Prefix, current netip.Addr) bool {
+	if addressRange != p.addressRange {
+		return false
+	}
+	if addressRange.IsValid() && (!addressRange.Contains(current) || current == addressRange.Addr() || current == p.last) {
+		return false
+	}
+	if addressRange.IsValid() {
+		p.current = current
+		p.resetReservation()
+	}
+	return true
+}
+
+func (s *Store) metadata(current4, current6 netip.Addr) *adapter.FakeIPMetadata {
+	return &adapter.FakeIPMetadata{
+		Inet4Range:   s.inet4.addressRange,
+		Inet6Range:   s.inet6.addressRange,
+		Inet4Current: current4,
+		Inet6Current: current6,
+	}
+}
+
 func (s *Store) Start() error {
 	var storage adapter.FakeIPStorage
 	cacheFile := service.FromContext[adapter.CacheFile](s.ctx)
@@ -117,50 +140,35 @@ func (s *Store) Start() error {
 	if storage == nil {
 		storage = NewMemoryStorage()
 	}
+	s.inet4.resetCurrent()
+	s.inet6.resetCurrent()
 	metadata := storage.FakeIPMetadata()
-	if metadata != nil {
-		v4Match := metadata.Inet4Range == s.inet4.addressRange
-		v6Match := metadata.Inet6Range == s.inet6.addressRange
-		v4RangeChanged := metadata.Inet4Range.IsValid() && s.inet4.addressRange.IsValid() && !v4Match
-		v6RangeChanged := metadata.Inet6Range.IsValid() && s.inet6.addressRange.IsValid() && !v6Match
-		switch {
-		case v4Match && v6Match:
-			s.inet4.current = metadata.Inet4Current
-			s.inet6.current = metadata.Inet6Current
-			s.inet4.reservedEnd = s.inet4.current
-			s.inet6.reservedEnd = s.inet6.current
-		case v4RangeChanged || v6RangeChanged:
-			// The prefix itself changed; stale entries in the old range cannot be
-			// addressed by the new range, so reset both cursors and stored records.
-			s.inet4.resetCurrent()
-			s.inet6.resetCurrent()
-			_ = storage.FakeIPReset()
-		default:
-			// Preserve whichever family was not changed (including its cursor and
-			// domain mappings) when only the other family was disabled and re-enabled.
-			if v4Match {
-				s.inet4.current = metadata.Inet4Current
-				s.inet4.reservedEnd = s.inet4.current
-			} else {
-				s.inet4.resetCurrent()
-			}
-			if v6Match {
-				s.inet6.current = metadata.Inet6Current
-				s.inet6.reservedEnd = s.inet6.current
-			} else {
-				s.inet6.resetCurrent()
-			}
-			_ = storage.FakeIPSaveMetadata(&adapter.FakeIPMetadata{
-				Inet4Range:   s.inet4.addressRange,
-				Inet6Range:   s.inet6.addressRange,
-				Inet4Current: s.inet4.current,
-				Inet6Current: s.inet6.current,
-			})
+	if metadata == nil {
+		if err := storage.FakeIPReset(); err != nil {
+			return E.Cause(err, "reset fakeip cache")
 		}
 	} else {
-		s.inet4.resetCurrent()
-		s.inet6.resetCurrent()
-		_ = storage.FakeIPReset()
+		reset4 := !s.inet4.restore(metadata.Inet4Range, metadata.Inet4Current)
+		reset6 := !s.inet6.restore(metadata.Inet6Range, metadata.Inet6Current)
+		if reset4 || reset6 {
+			// An invalid old prefix may come from an older version that disabled
+			// the family without deleting its mappings. Purge on enable as well.
+			if resetter, ok := storage.(interface {
+				FakeIPResetFamilies(metadata *adapter.FakeIPMetadata, reset4, reset6 bool) error
+			}); ok {
+				if err := resetter.FakeIPResetFamilies(s.metadata(s.inet4.current, s.inet6.current), reset4, reset6); err != nil {
+					return E.Cause(err, "reset fakeip cache families")
+				}
+			} else {
+				// Legacy storage has no family reset. A full reset is safer than
+				// reusing a cursor alongside mappings it no longer accounts for.
+				if err := storage.FakeIPReset(); err != nil {
+					return E.Cause(err, "reset fakeip cache")
+				}
+				s.inet4.resetCurrent()
+				s.inet6.resetCurrent()
+			}
+		}
 	}
 	s.storage = storage
 	s.closeOnce = sync.Once{}
@@ -183,12 +191,7 @@ func (s *Store) Close() error {
 		defer s.addressAccess.Unlock()
 		s.inet4.resetReservation()
 		s.inet6.resetReservation()
-		s.closeErr = s.storage.FakeIPSaveMetadata(&adapter.FakeIPMetadata{
-			Inet4Range:   s.inet4.addressRange,
-			Inet6Range:   s.inet6.addressRange,
-			Inet4Current: s.inet4.current,
-			Inet6Current: s.inet6.current,
-		})
+		s.closeErr = s.storage.FakeIPSaveMetadata(s.metadata(s.inet4.current, s.inet6.current))
 	})
 	return s.closeErr
 }
@@ -234,12 +237,7 @@ func (s *Store) Create(domain string, isIPv6 bool) (netip.Addr, error) {
 		for range pool.reservedStep {
 			reservedEnd = pool.next(reservedEnd)
 		}
-		metadata := &adapter.FakeIPMetadata{
-			Inet4Range:   s.inet4.addressRange,
-			Inet6Range:   s.inet6.addressRange,
-			Inet4Current: s.inet4.reservedEnd,
-			Inet6Current: s.inet6.reservedEnd,
-		}
+		metadata := s.metadata(s.inet4.reservedEnd, s.inet6.reservedEnd)
 		if isIPv6 {
 			metadata.Inet6Current = reservedEnd
 		} else {

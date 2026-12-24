@@ -45,6 +45,60 @@ func (c *CacheFile) FakeIPSaveMetadata(metadata *adapter.FakeIPMetadata) error {
 	})
 }
 
+// FakeIPResetFamilies deletes the selected families' mappings and updates
+// allocator metadata atomically, without disturbing the other family or cache ID.
+func (c *CacheFile) FakeIPResetFamilies(metadata *adapter.FakeIPMetadata, reset4, reset6 bool) error {
+	c.saveFakeIPWriteMu.Lock()
+	defer c.saveFakeIPWriteMu.Unlock()
+	err := c.update(func(tx *bbolt.Tx) error {
+		if reset4 {
+			if err := c.deleteBucket(tx, bucketFakeIPDomain4); err != nil {
+				return err
+			}
+		}
+		if reset6 {
+			if err := c.deleteBucket(tx, bucketFakeIPDomain6); err != nil {
+				return err
+			}
+		}
+		if bucket := c.bucket(tx, bucketFakeIP); bucket != nil {
+			var addresses [][]byte
+			cursor := bucket.Cursor()
+			for key, _ := cursor.First(); key != nil; key, _ = cursor.Next() {
+				// Address keys are raw 4- or 16-byte IPs; leave other keys alone.
+				if (len(key) == 4 && reset4) || (len(key) == 16 && reset6) {
+					addresses = append(addresses, bytes.Clone(key))
+				}
+			}
+			for _, address := range addresses {
+				if err := bucket.Delete(address); err != nil {
+					return err
+				}
+			}
+		}
+		return c.putFakeIPMetadata(tx, metadata)
+	})
+	if err != nil {
+		return err
+	}
+	// Invalidate queued writes for just these families before releasing
+	// saveFakeIPWriteMu and allowing their workers to run again.
+	c.saveFakeIPAccess.Lock()
+	if reset4 {
+		clear(c.saveAddress4)
+	}
+	if reset6 {
+		clear(c.saveAddress6)
+	}
+	for address := range c.saveDomain {
+		if (address.Is4() && reset4) || (!address.Is4() && reset6) {
+			delete(c.saveDomain, address)
+		}
+	}
+	c.saveFakeIPAccess.Unlock()
+	return nil
+}
+
 func (c *CacheFile) FakeIPReserve(metadata *adapter.FakeIPMetadata, current netip.Addr, reservedEnd netip.Addr) error {
 	return c.batch(func(tx *bbolt.Tx) error {
 		err := c.putFakeIPMetadata(tx, metadata)

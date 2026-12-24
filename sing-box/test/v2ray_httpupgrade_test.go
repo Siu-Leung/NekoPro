@@ -9,8 +9,7 @@ import (
 
 func TestV2RayHTTPUpgrade(t *testing.T) {
 	t.Run("self", func(t *testing.T) {
-		testV2RayTransportSelf(t, &option.V2RayTransportOptions{
-			Type: C.V2RayTransportTypeHTTPUpgrade,
-		})
+		transport := &option.V2RayTransportOptions{Type: C.V2RayTransportTypeHTTPUpgrade}
+		testV2RayTransportSelfWithStarter(t, transport, transport, startLoopbackInstance)
 	})
 }

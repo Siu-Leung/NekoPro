@@ -1,7 +1,6 @@
 package xhttp
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -53,71 +52,83 @@ type PacketUpWriter struct {
 	buf                  []byte
 	timer                *time.Timer
 	flushErr             error
-	closed               bool
+	closed               bool // no new writes; Close can still drain the buffered tail
+	closeOnce            sync.Once
+	closeErr             error
+}
+
+func (c *PacketUpWriter) writeErrLocked() error {
+	if c.closed {
+		return net.ErrClosed
+	}
+	return c.flushErr
 }
 
 func (c *PacketUpWriter) Write(b []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
-	if err := c.flushErr; err != nil {
+	if err := c.writeErrLocked(); err != nil {
 		return 0, err
 	}
 
-	data := bytes.NewBuffer(b)
-	for data.Len() > 0 {
+	n := 0
+	for n < len(b) {
 		if c.timer == nil { // start a timer to flush the buffer
 			c.timer = time.AfterFunc(time.Duration(c.scMinPostsIntervalMs.Rand())*time.Millisecond, c.flush)
 		}
+		size := c.scMaxEachPostBytes - len(c.buf)
+		if remaining := len(b) - n; remaining < size {
+			size = remaining
+		}
+		c.buf = append(c.buf, b[n:n+size]...)
+		n += size
 
-		c.buf = append(c.buf, data.Next(c.scMaxEachPostBytes-len(c.buf))...) // let buffer fill up to scMaxEachPostBytes
-
-		if len(c.buf) >= c.scMaxEachPostBytes { // too much data in buffer, wait the flush complete
+		for len(c.buf) >= c.scMaxEachPostBytes { // wait for the flush or for Close
 			c.writeCond.Wait()
-			if err := c.flushErr; err != nil {
-				return 0, err
+			if err := c.writeErrLocked(); err != nil {
+				return n, err
 			}
 		}
 	}
-	return len(b), nil
+	return n, nil
 }
 
 func (c *PacketUpWriter) flush() {
-	// Detach the buffer under writeMu, then perform network I/O WITHOUT holding
-	// writeMu (serialized by sendMu to preserve packet sequence ordering).
+	_ = c.flushBuffered(false)
+}
+
+func (c *PacketUpWriter) flushBuffered(closing bool) error {
+	// Serialize detachment AND sending so the final flush cannot overtake a
+	// previously detached packet. Never hold writeMu during network I/O.
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
 	c.writeMu.Lock()
+	if c.closed && !closing {
+		c.writeMu.Unlock()
+		return nil // Close owns the remaining buffer.
+	}
 	if c.timer != nil {
 		c.timer.Stop()
 		c.timer = nil
 	}
-	if c.flushErr != nil || c.closed {
-		c.writeMu.Unlock()
-		return
-	}
-	payload := c.buf
+	payload, err := c.buf, c.flushErr
 	c.buf = nil
 	c.writeMu.Unlock()
 
-	err := c.sendPayload(payload)
+	if err == nil && len(payload) != 0 {
+		_, err = c.writeSeq(payload, c.seq)
+		if err == nil {
+			c.seq++
+		}
+	}
 
 	c.writeMu.Lock()
-	if err != nil && c.flushErr == nil {
+	if err != nil {
 		c.flushErr = err
 	}
-	c.writeCond.Broadcast() // wake up the waited Write() call
+	c.writeCond.Broadcast()
 	c.writeMu.Unlock()
-}
-
-func (c *PacketUpWriter) sendPayload(b []byte) error {
-	if len(b) == 0 {
-		return nil
-	}
-	c.sendMu.Lock()
-	defer c.sendMu.Unlock()
-	_, err := c.writeSeq(b, c.seq)
-	if err == nil {
-		c.seq++
-	}
 	return err
 }
 
@@ -145,45 +156,40 @@ func (c *PacketUpWriter) writeSeq(b []byte, seq uint64) (int, error) {
 		return 0, err
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
-
+	_, readErr := io.Copy(io.Discard, resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("xhttp packet-up bad status: %s", resp.Status)
 	}
-
+	if readErr != nil {
+		return 0, readErr
+	}
 	return len(b), nil
 }
 
 func (c *PacketUpWriter) Close() error {
-	// Mark closed atomically under writeMu FIRST so concurrent Write() cannot
-	// append into a detached buffer that would then be silently dropped.
-	c.writeMu.Lock()
-	c.closed = true
-	c.writeMu.Unlock()
+	c.closeOnce.Do(func() {
+		c.writeMu.Lock()
+		c.closed = true
+		if c.timer != nil {
+			c.timer.Stop()
+			c.timer = nil
+		}
+		c.writeCond.Broadcast()
+		c.writeMu.Unlock()
 
-	ch := make(chan struct{})
-	go func() { // flush in the background
-		defer close(ch)
-		c.flush()
-	}()
-	select {
-	case <-ch:
-	case <-time.After(time.Second):
-	}
-	c.cancel()
-	httputils.CloseTransport(c.transport)
-
-	c.writeMu.Lock()
-	if c.timer != nil {
-		c.timer.Stop()
-		c.timer = nil
-	}
-	if c.flushErr == nil {
-		c.flushErr = net.ErrClosed
-	}
-	c.writeCond.Broadcast()
-	c.writeMu.Unlock()
-	return nil
+		done := make(chan error, 1)
+		go func() { done <- c.flushBuffered(true) }()
+		timer := time.NewTimer(time.Second)
+		defer timer.Stop()
+		select {
+		case c.closeErr = <-done:
+		case <-timer.C:
+			c.closeErr = fmt.Errorf("xhttp packet-up close flush: %w", context.DeadlineExceeded)
+		}
+		c.cancel()
+		httputils.CloseTransport(c.transport)
+	})
+	return c.closeErr
 }
 
 func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFunc, alpn []string, keepAlivePeriod time.Duration, h2MaxReceiveBufferPerStream int) http.RoundTripper {

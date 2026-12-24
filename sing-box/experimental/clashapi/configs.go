@@ -3,6 +3,7 @@ package clashapi
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 
 	"github.com/sagernet/sing-box/log"
 
@@ -74,9 +75,19 @@ func patchConfigs(server *Server) func(w http.ResponseWriter, r *http.Request) {
 				render.JSON(w, r, ErrBadRequest)
 				return
 			}
-			if mode != "" {
-				server.clashMode.SetMode(mode)
+			isSupported := false
+			for _, available := range server.clashMode.ModeList() {
+				if strings.EqualFold(available, mode) {
+					mode, isSupported = available, true
+					break
+				}
 			}
+			if !isSupported {
+				render.Status(r, http.StatusBadRequest)
+				render.JSON(w, r, newError("unsupported mode"))
+				return
+			}
+			server.clashMode.SetMode(mode)
 		}
 		render.NoContent(w, r)
 	}

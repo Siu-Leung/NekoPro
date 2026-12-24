@@ -34,7 +34,6 @@ type generation struct {
 	streams   int
 	inFlight  int
 	retired   bool
-	retireGraceful bool
 	closeOnce sync.Once
 }
 
@@ -93,7 +92,6 @@ func (p *ProxyPool) retireLocked(graceful bool) {
 	old.retired = true
 	p.current = nil
 	if graceful && (old.streams > 0 || old.inFlight > 0) {
-		old.retireGraceful = true
 		if p.draining == nil {
 			p.draining = make(map[*generation]struct{})
 		}
@@ -167,10 +165,10 @@ func (p *ProxyPool) Close(timeout time.Duration) error {
 type Lease struct {
 	deferredHandshake bool
 	*generation
-	pool     *ProxyPool
-	Context  context.Context
-	cancel   context.CancelFunc
-	stop     func() bool
+	pool       *ProxyPool
+	Context    context.Context
+	cancel     context.CancelFunc
+	stop       func() bool
 	finishOnce sync.Once
 }
 
@@ -241,7 +239,8 @@ func (l *Lease) FinishStream(conn io.Closer, err error, transportFailure bool) (
 		}
 		p.checkDrainCompleteLocked(g)
 		if p.current == g && g.streams == 0 && p.disableKeepIdle.Load() {
-			p.retireLocked(false)
+			// Detach now, but let any dials already using this proxy finish.
+			p.retireLocked(true)
 		}
 	}), nil
 }
@@ -277,7 +276,10 @@ func (p *ProxyPool) recordHandshakeLocked(failed bool) {
 func (l *Lease) finish(conn io.Closer, err error, transportFailure, track bool) error {
 	p := l.pool
 	p.mu.Lock()
-	if p.current != l.generation && !l.generation.retireGraceful {
+	// Membership is cleared by hard retirement under the same lock, before
+	// the lease's asynchronous context cancellation can reach the dial.
+	_, draining := p.draining[l.generation]
+	if p.current != l.generation && !draining {
 		// Hard retirement (network Reset / pool Close): isolate old generation strictly.
 		err = net.ErrClosed
 	} else if ctxErr := l.Context.Err(); ctxErr != nil {
@@ -312,4 +314,3 @@ func (l *Lease) finish(conn io.Closer, err error, transportFailure, track bool) 
 	}
 	return err
 }
-

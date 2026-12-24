@@ -1573,14 +1573,8 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
             null
         }
 
+        val cancellation = box?.let { io.nekohasekai.sagernet.ktx.cancelPendingBoxOperationsOnCancellation(it) }
         try {
-            // Immediately tear down the temporary test box when the coroutine is cancelled
-            // so a blocking JNI start/probe cannot outlive cancellation until its timeout.
-            kotlinx.coroutines.currentCoroutineContext().job.invokeOnCompletion { cause ->
-                if (cause is kotlinx.coroutines.CancellationException) {
-                    runCatching { box?.close() }
-                }
-            }
             val isBoxStarted = if (box != null) {
                 runCatching { box.start(); true }.onFailure { Logs.w(it) }.getOrDefault(false)
             } else {
@@ -1616,6 +1610,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                 }
             }
         } finally {
+            cancellation?.dispose()
             runCatching { box?.close() }
         }
 
