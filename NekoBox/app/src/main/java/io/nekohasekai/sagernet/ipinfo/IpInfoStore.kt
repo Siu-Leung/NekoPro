@@ -569,17 +569,22 @@ object IpInfoStore {
             }
             val configJson = moe.matsuri.nb4a.utils.JavaUtil.gson.toJson(options.asMap())
             var testBox: libcore.BoxInstance? = null
+            var cancellation: kotlinx.coroutines.DisposableHandle? = null
             try {
                 testBox = libcore.Libcore.newTestSingBoxInstance(
                     configJson,
                     moe.matsuri.nb4a.net.LocalResolverImpl,
                 )
+                cancellation = io.nekohasekai.sagernet.ktx.cancelPendingBoxOperationsOnCancellation(testBox)
                 testBox.start()
                 val resolved = testBox.lookupDomainWithTag(name, "dns-group", 6000)
                 literal(resolved)?.takeIf(::isUsableEntryIp)
-            } catch (_: Throwable) {
+            } catch (exception: kotlinx.coroutines.CancellationException) {
+                throw exception
+            } catch (_: Exception) {
                 null
             } finally {
+                cancellation?.dispose()
                 runCatching { testBox?.close() }
             }
         }

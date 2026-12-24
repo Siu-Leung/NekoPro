@@ -529,11 +529,14 @@ func (h *Outbound) createProxy(ctx context.Context, destination M.Socksaddr) (ne
 	}
 	defer lease.Release()
 	conn, err := lease.Proxy().DialContext(lease.Context, meta)
-	err = lease.Finish(conn, err, false)
+	if err == nil && conn == nil {
+		err = os.ErrInvalid
+	}
+	release, err := lease.FinishStream(conn, err, false)
 	if err != nil {
 		return nil, err
 	}
-	return conn, nil
+	return &trackedConn{conn, release}, nil
 }
 
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
@@ -569,34 +572,68 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	if err != nil {
 		return nil, err
 	}
-	defer lease.Release()
-	pc, err := lease.Proxy().ListenPacketContext(lease.Context, meta)
-	err = lease.Finish(pc, err, false)
-	if err != nil && (errors.Is(err, net.ErrClosed) || lease.Context.Err() != nil) {
-		return nil, err
-	}
-	if err == nil && pc != nil {
+	pc, dialErr := lease.Proxy().ListenPacketContext(lease.Context, meta)
+	if dialErr == nil && pc != nil {
+		release, finishErr := lease.FinishStream(pc, nil, false)
+		lease.Release()
+		if finishErr != nil {
+			return nil, finishErr
+		}
 		// mihomo resolved a domain destination into meta.DstIP and the
 		// returned connection only accepts IP addresses; translate.
-		return mihomo_adapter.WrapResolvedPacketConn(pc, meta, destination), nil
+		return &trackedPacketConn{mihomo_adapter.WrapResolvedPacketConn(pc, meta, destination), release}, nil
 	}
-	if err != nil {
-		h.logger.DebugContext(ctx, "vless-xhttp native UDP unavailable, falling back to UoT: ", err)
+	probeErr := dialErr
+	if probeErr == nil {
+		probeErr = os.ErrInvalid
+	}
+	finishErr := lease.Finish(pc, probeErr, false)
+	leaseCtxErr := lease.Context.Err()
+	lease.Release()
+	if finishErr != nil && (errors.Is(finishErr, net.ErrClosed) || leaseCtxErr != nil) {
+		return nil, finishErr
+	}
+	if dialErr != nil {
+		h.logger.DebugContext(ctx, "vless-xhttp native UDP unavailable, falling back to UoT: ", dialErr)
 	} else {
 		h.logger.DebugContext(ctx, "vless-xhttp native UDP returned nil, falling back to UoT")
+	}
+	if h.uotClient == nil {
+		return nil, probeErr
 	}
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.Outbound = h.Tag()
 	metadata.Destination = destination
 	h.logger.InfoContext(ctx, "vless-xhttp outbound UoT packet connection to ", destination)
-	uotPC, err := h.uotClient.ListenPacket(lease.Context, destination)
-	if err != nil {
-		return nil, err
-	}
-	if err = lease.Finish(uotPC, nil, false); err != nil {
-		return nil, err
-	}
-	return uotPC, nil
+	return h.uotClient.ListenPacket(ctx, destination)
+}
+
+type trackedConn struct {
+	net.Conn
+	release func()
+}
+
+func (c *trackedConn) Close() error {
+	defer c.release()
+	return c.Conn.Close()
+}
+
+func (c *trackedConn) Upstream() any {
+	return c.Conn
+}
+
+type trackedPacketConn struct {
+	net.PacketConn
+	release func()
+}
+
+func (c *trackedPacketConn) Close() error {
+	defer c.release()
+	return c.PacketConn.Close()
+}
+
+func (c *trackedPacketConn) Upstream() any {
+	return c.PacketConn
 }
 
 var _ adapter.Lifecycle = (*Outbound)(nil)

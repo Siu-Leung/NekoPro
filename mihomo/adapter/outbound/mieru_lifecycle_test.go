@@ -445,3 +445,132 @@ func TestMieruEarlyDeadlineChangedDuringReply(t *testing.T) {
 		t.Fatal("deadline update did not interrupt handshake")
 	}
 }
+
+func TestMieruEarlyConnLocalCloseVsDeadlineHandshakeFailure(t *testing.T) {
+	// Closing two mieruEarlyConn streams locally before server reply must NOT emit ErrMieruHandshakeFailure
+	// nor report handshake failure via the report callback.
+	for i := 0; i < 2; i++ {
+		left, right := net.Pipe()
+		defer right.Close()
+		defer left.Close()
+
+		var reportMu sync.Mutex
+		var reported []error
+		conn := &mieruEarlyConn{
+			Conn:    left,
+			request: []byte{5, 1, 0, 1, 192, 0, 2, 1, 1, 187},
+			report: func(err error) {
+				reportMu.Lock()
+				reported = append(reported, err)
+				reportMu.Unlock()
+			},
+		}
+
+		reqRead := make(chan struct{})
+		go func() {
+			buf := make([]byte, 32)
+			if _, err := right.Read(buf); err == nil {
+				close(reqRead)
+			}
+		}()
+
+		errCh := make(chan error, 1)
+		go func() {
+			if i == 0 {
+				_, err := conn.Write([]byte("hello"))
+				errCh <- err
+			} else {
+				_, err := conn.Read(make([]byte, 16))
+				errCh <- err
+			}
+		}()
+
+		select {
+		case <-reqRead:
+		case <-time.After(time.Second):
+			t.Fatalf("stream %d: request did not reach server side", i)
+		}
+
+		if err := conn.Close(); err != nil {
+			t.Fatalf("stream %d: Close: %v", i, err)
+		}
+
+		select {
+		case err := <-errCh:
+			if err == nil {
+				t.Fatalf("stream %d: expected error after local Close, got nil", i)
+			}
+			if errors.Is(err, ErrMieruHandshakeFailure) {
+				t.Fatalf("stream %d: local Close must not emit ErrMieruHandshakeFailure, got %v", i, err)
+			}
+			if !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("stream %d: expected net.ErrClosed on local Close, got %v", i, err)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("stream %d: handshake did not unblock on local Close", i)
+		}
+
+		reportMu.Lock()
+		for _, repErr := range reported {
+			if repErr != nil && errors.Is(repErr, ErrMieruHandshakeFailure) {
+				reportMu.Unlock()
+				t.Fatalf("stream %d: report received ErrMieruHandshakeFailure on local Close: %v", i, repErr)
+			}
+		}
+		if len(reported) != 0 {
+			reportMu.Unlock()
+			t.Fatalf("stream %d: expected report skipped on local Close, got %v", i, reported)
+		}
+		reportMu.Unlock()
+	}
+
+	// Conversely, true read-deadline timeout without local Close MUST still wrap ErrMieruHandshakeFailure and report it.
+	left, right := net.Pipe()
+	defer right.Close()
+	defer left.Close()
+
+	var reportedErr error
+	var reportCalled bool
+	timeoutConn := &mieruEarlyConn{
+		Conn:    left,
+		request: []byte{5, 1, 0, 1, 192, 0, 2, 1, 1, 187},
+		report: func(err error) {
+			reportCalled = true
+			reportedErr = err
+		},
+	}
+
+	reqRead := make(chan struct{})
+	go func() {
+		buf := make([]byte, 32)
+		if _, err := right.Read(buf); err == nil {
+			close(reqRead)
+		}
+	}()
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := timeoutConn.Read(make([]byte, 16))
+		errCh <- err
+	}()
+
+	select {
+	case <-reqRead:
+	case <-time.After(time.Second):
+		t.Fatal("timeout stream: request did not reach server side")
+	}
+
+	_ = timeoutConn.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, ErrMieruHandshakeFailure) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("timeout stream: err = %v, want ErrMieruHandshakeFailure + context.DeadlineExceeded", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timeout stream: read deadline did not abort handshake")
+	}
+	if !reportCalled || !errors.Is(reportedErr, ErrMieruHandshakeFailure) {
+		t.Fatalf("timeout stream: reportCalled=%v reportedErr=%v, want ErrMieruHandshakeFailure", reportCalled, reportedErr)
+	}
+}

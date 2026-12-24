@@ -85,28 +85,26 @@ func (c *GunConn) read(b []byte) (n int, err error) {
 		}
 	}
 
-	if c.readRemaining > 0 {
-		if uint64(len(b)) > c.readRemaining {
-			b = b[:c.readRemaining]
+	for c.readRemaining == 0 {
+		header, err := c.reader.Peek(5)
+		if err != nil {
+			return 0, err
 		}
-		n, err = c.reader.Read(b)
-		c.readRemaining -= uint64(n)
-		return
+		if binary.BigEndian.Uint32(header[1:]) == 0 {
+			c.reader.Discard(5)
+			continue
+		}
+		_, err = c.reader.Discard(6)
+		if err != nil {
+			return 0, err
+		}
+		c.readRemaining, err = binary.ReadUvarint(c.reader)
+		if err != nil {
+			return 0, err
+		}
 	}
-
-	_, err = c.reader.Discard(6)
-	if err != nil {
-		return
-	}
-
-	dataLen, err := binary.ReadUvarint(c.reader)
-	if err != nil {
-		return
-	}
-
-	c.readRemaining = dataLen
-	if uint64(len(b)) > dataLen {
-		b = b[:dataLen]
+	if uint64(len(b)) > c.readRemaining {
+		b = b[:c.readRemaining]
 	}
 
 	n, err = c.reader.Read(b)
@@ -117,6 +115,7 @@ func (c *GunConn) read(b []byte) (n int, err error) {
 func (c *GunConn) Write(b []byte) (n int, err error) {
 	varLen := varbin.UvarintLen(uint64(len(b)))
 	buffer := buf.NewSize(6 + varLen + len(b))
+	defer buffer.Release()
 	header := buffer.Extend(6 + varLen)
 	header[0] = 0x00
 	binary.BigEndian.PutUint32(header[1:5], uint32(1+varLen+len(b)))

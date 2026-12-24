@@ -33,7 +33,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing/common/metadata"
-	"github.com/sagernet/sing/protocol/socks"
+	"github.com/sagernet/sing/common/varbin"
 	"github.com/sagernet/sing/protocol/socks/socks5"
 )
 
@@ -392,18 +392,64 @@ func (c *httpClient) PinnedSHA256(sumHex string) {
 func dialSocks5Target(ctx context.Context, dialer *net.Dialer, socksAddr string, target string) (net.Conn, error) {
 	socksConn, err := dialer.DialContext(ctx, "tcp", socksAddr)
 	if err != nil {
-		return nil, err
+		// Caller cancellation/timeout must not be misreported as a dead local SOCKS5 listener.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, fmt.Errorf("%w: %w", errFailConnectSocks5, err)
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
 		deadline = ctxDeadline
 	}
 	_ = socksConn.SetDeadline(deadline)
-	_, err = socks.ClientHandshake5(socksConn, socks5.CommandConnect, metadata.ParseSocksaddr(target), "", "")
+	// Abort promptly if ctx is cancelled without waiting for the socket deadline.
+	stopCancel := context.AfterFunc(ctx, func() { _ = socksConn.Close() })
+	defer stopCancel()
+	reader := varbin.StubReader(socksConn)
+
+	// Phase 1: verify the local 127.0.0.1 SOCKS5 listener itself is alive and completes
+	// the no-auth SOCKS5 greeting before sending any remote target address.
+	if err = socks5.WriteAuthRequest(socksConn, socks5.AuthRequest{
+		Methods: []byte{socks5.AuthTypeNotRequired},
+	}); err != nil {
+		_ = socksConn.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, fmt.Errorf("%w: %w", errFailConnectSocks5, err)
+	}
+	authResp, err := socks5.ReadAuthResponse(reader)
+	if err != nil {
+		_ = socksConn.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, fmt.Errorf("%w: %w", errFailConnectSocks5, err)
+	}
+	if authResp.Method != socks5.AuthTypeNotRequired {
+		_ = socksConn.Close()
+		return nil, fmt.Errorf("%w: socks5 unsupported auth method %d", errFailConnectSocks5, authResp.Method)
+	}
+
+	// Phase 2: local SOCKS5 listener is confirmed active; failures from CONNECT
+	// reflect the remote target through the proxy, NOT a dead local listener.
+	if err = socks5.WriteRequest(socksConn, socks5.Request{
+		Command:     socks5.CommandConnect,
+		Destination: metadata.ParseSocksaddr(target),
+	}); err != nil {
+		_ = socksConn.Close()
+		return nil, err
+	}
+	resp, err := socks5.ReadResponse(reader)
 	_ = socksConn.SetDeadline(time.Time{})
 	if err != nil {
 		_ = socksConn.Close()
 		return nil, err
+	}
+	if resp.ReplyCode != socks5.ReplyCodeSuccess {
+		_ = socksConn.Close()
+		return nil, fmt.Errorf("socks5: request rejected, code=%d", resp.ReplyCode)
 	}
 	return socksConn, nil
 }
@@ -485,42 +531,59 @@ func queryDNSOverSocks5(ctx context.Context, dialer *net.Dialer, socksAddr strin
 		return nil, fmt.Errorf("%w: no proxy DNS server configured", errUnsafeRedirect)
 	}
 	var lastErr error
-	for i, dnsServer := range servers {
-		conn, dialErr := dialSocks5Target(ctx, dialer, socksAddr, dnsServer)
+	for index, dnsServer := range servers {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			lastErr = ctxErr
+			break
+		}
+		// Give each server its own bounded share of the remaining budget so a blackholed
+		// 1.1.1.1 cannot starve the backup 8.8.8.8 server.
+		remainingMembers := len(servers) - index
+		attemptBudget := 2 * time.Second
+		if deadline, ok := ctx.Deadline(); ok {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				lastErr = context.DeadlineExceeded
+				break
+			}
+			if share := remaining / time.Duration(remainingMembers); share < attemptBudget {
+				attemptBudget = share
+			}
+		}
+		attemptCtx, cancelAttempt := context.WithTimeout(ctx, attemptBudget)
+		conn, dialErr := dialSocks5Target(attemptCtx, dialer, socksAddr, dnsServer)
 		if dialErr != nil {
-			// If the first attempt cannot even reach/handshake with the local SOCKS5
-			// listener, return errFailConnectSocks5 immediately so TrySocks5 can fall
-			// back to guarded direct resolution and ForceSocks5 fails fast.
-			if i == 0 {
-				return nil, fmt.Errorf("%w: %v", errFailConnectSocks5, dialErr)
+			cancelAttempt()
+			// Only abort immediately if the local SOCKS5 listener itself could not be
+			// reached on a still-valid parent context. Remote/proxy failures fall through.
+			if errors.Is(dialErr, errFailConnectSocks5) && ctx.Err() == nil {
+				return nil, dialErr
 			}
 			lastErr = dialErr
 			continue
 		}
-		deadline := time.Now().Add(5 * time.Second)
-		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-			deadline = ctxDeadline
-		}
-		_ = conn.SetDeadline(deadline)
+		_ = conn.SetDeadline(time.Now().Add(attemptBudget))
 		addrs4, err4 := queryDNSMessageOverConn(conn, host, mDNS.TypeA)
 		_ = conn.Close()
 		var addrs []netip.Addr
 		addrs = append(addrs, addrs4...)
 		if err4 == nil {
 			// Also check AAAA so IPv6-only or dual-stack rebinding to ::1/fc00:: is caught.
-			if conn6, dial6Err := dialSocks5Target(ctx, dialer, socksAddr, dnsServer); dial6Err == nil {
-				_ = conn6.SetDeadline(deadline)
+			if conn6, dial6Err := dialSocks5Target(attemptCtx, dialer, socksAddr, dnsServer); dial6Err == nil {
+				_ = conn6.SetDeadline(time.Now().Add(attemptBudget))
 				if addrs6, err6 := queryDNSMessageOverConn(conn6, host, mDNS.TypeAAAA); err6 == nil {
 					addrs = append(addrs, addrs6...)
 				}
 				_ = conn6.Close()
 			}
+			cancelAttempt()
 			if len(addrs) > 0 {
 				return addrs, nil
 			}
 			lastErr = fmt.Errorf("no DNS records for %q", host)
 			continue
 		}
+		cancelAttempt()
 		lastErr = err4
 	}
 	if lastErr == nil {
@@ -626,14 +689,18 @@ func (c *httpClient) TrySocks5(port int32) {
 		c.mu.Lock()
 		tryH3 := c.tryH3Direct
 		c.mu.Unlock()
+		guarded := requiresPublicDialAddr(ctx)
 		targets := []string{addr}
 		socksUnavailable := false
-		if requiresPublicDialAddr(ctx) {
+		if guarded {
 			resolvedTargets, err := resolveSocks5RedirectTarget(ctx, dialer, socksAddr, addr)
 			if err != nil {
-				if errors.Is(err, errFailConnectSocks5) {
+				// Only allow the legacy direct fallback when the local SOCKS5 listener is
+				// genuinely unreachable (not when our lookup timeout expired or the exit
+				// node failed remote DNS), so a live proxy is never bypassed on remote failure.
+				if errors.Is(err, errFailConnectSocks5) && ctx.Err() == nil {
 					if tryH3 {
-						return nil, errFailConnectSocks5
+						return nil, err
 					}
 					socksUnavailable = true
 				} else {
@@ -646,11 +713,19 @@ func (c *httpClient) TrySocks5(port int32) {
 		if !socksUnavailable {
 			if socksConn, err := dialSocks5Targets(ctx, dialer, socksAddr, targets); err == nil {
 				return socksConn, nil
-			} else if tryH3 {
-				return nil, errFailConnectSocks5
+			} else {
+				if tryH3 && !guarded {
+					return nil, errFailConnectSocks5
+				}
+				if guarded {
+					// Redirect target was validated via the proxy, but connecting through
+					// it failed: fail closed instead of leaking via OS DNS + direct dial.
+					return nil, err
+				}
 			}
 		}
-		// Direct fallback still enforces OS DNS resolution + public IP validation.
+		// Direct fallback is only permitted for non-redirect initial requests and
+		// still enforces OS DNS resolution + public IP validation.
 		return dialDirectGuarded(ctx, dialer, network, addr)
 	}
 	if c.h1h2Used {
@@ -681,6 +756,9 @@ func (c *httpClient) ForceSocks5(port int32) {
 		}
 		socksConn, err := dialSocks5Targets(ctx, dialer, socksAddr, targets)
 		if err != nil {
+			if errors.Is(err, errFailConnectSocks5) {
+				return nil, err
+			}
 			return nil, fmt.Errorf("%w: %v", errFailConnectSocks5, err)
 		}
 		return socksConn, nil

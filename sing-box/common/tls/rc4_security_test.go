@@ -4,14 +4,72 @@ package tls
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha512"
+	"crypto/x509"
 	"net"
 	"testing"
+	"unsafe"
 
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/logger"
 
 	utls "github.com/metacubex/utls"
 )
+
+func TestRealityVerifierConstantTimeHMACSignature(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authKey := []byte("0123456789abcdef0123456789abcdef")
+	mac := hmac.New(sha512.New, authKey)
+	mac.Write(pub)
+	validSig := mac.Sum(nil)
+
+	setPeerCerts := func(uConn *utls.UConn, certs []*x509.Certificate) {
+		*(*([]*x509.Certificate))(unsafe.Add(unsafe.Pointer(uConn.Conn), utlsPeerCertificatesField.Offset)) = certs
+	}
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	uConn := utls.UClient(c1, &utls.Config{ServerName: "example.com"}, utls.HelloChrome_Auto)
+	setPeerCerts(uConn, []*x509.Certificate{{
+		PublicKey: pub,
+		Signature: validSig,
+	}})
+	v := &realityVerifier{
+		UConn:      uConn,
+		serverName: "example.com",
+		authKey:    authKey,
+	}
+	if err := v.VerifyPeerCertificate(nil, nil); err != nil {
+		t.Fatalf("VerifyPeerCertificate valid HMAC err = %v", err)
+	}
+	if !v.verified {
+		t.Fatal("expected verified=true for matching REALITY HMAC signature")
+	}
+
+	badSig := append([]byte(nil), validSig...)
+	badSig[len(badSig)-1] ^= 0xff
+	setPeerCerts(uConn, []*x509.Certificate{{
+		PublicKey: pub,
+		Signature: badSig,
+	}})
+	vBad := &realityVerifier{
+		UConn:      uConn,
+		serverName: "example.com",
+		authKey:    authKey,
+	}
+	_ = vBad.VerifyPeerCertificate(nil, nil)
+	if vBad.verified {
+		t.Fatal("expected verified=false for mismatched REALITY HMAC signature")
+	}
+}
 
 func TestRealityVerifierGuardsNilAndEmptyCertificates(t *testing.T) {
 	t.Run("nil UConn returns error without panic", func(t *testing.T) {

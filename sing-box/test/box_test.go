@@ -26,7 +26,9 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	goleak.VerifyTestMain(m)
+	// Ignore only the mihomo log observable created during package initialization.
+	// Per-instance goroutines, including network monitors, are still checked.
+	goleak.VerifyTestMain(m, goleak.IgnoreTopFunction("github.com/metacubex/mihomo/common/observable.(*Observable[...]).process"))
 }
 
 var globalCtx context.Context
@@ -35,7 +37,14 @@ func init() {
 	globalCtx = include.Context(context.Background())
 }
 
+type instanceStarter func(*testing.T, option.Options) *box.Box
+
 func startInstance(t *testing.T, options option.Options) *box.Box {
+	return startInstanceWithContext(t, globalCtx, options)
+}
+
+func startInstanceWithContext(t *testing.T, parent context.Context, options option.Options) *box.Box {
+	t.Helper()
 	if debug.Enabled {
 		options.Log = &option.LogOptions{
 			Level: "trace",
@@ -45,7 +54,8 @@ func startInstance(t *testing.T, options option.Options) *box.Box {
 			Level: "warning",
 		}
 	}
-	ctx, cancel := context.WithCancel(globalCtx)
+	ctx, cancel := context.WithCancel(parent)
+	t.Cleanup(cancel)
 	var instance *box.Box
 	var err error
 	for retry := 0; retry < 3; retry++ {
@@ -63,8 +73,9 @@ func startInstance(t *testing.T, options option.Options) *box.Box {
 	}
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		instance.Close()
-		cancel()
+		if err := instance.Close(); err != nil {
+			t.Errorf("close box: %v", err)
+		}
 	})
 	return instance
 }

@@ -75,13 +75,13 @@ func InitCore(process, cachePath, internalAssets, externalAssets string,
 	externalAssetsPath = externalAssets
 	internalAssetsPath = internalAssets
 
-	// extract assets immediately before service runs
-	extractAssets()
-
-	// Set up log
+	// Set up log before asset extraction so any extraction/validation failures are captured in neko.log.
 	neko_log.SetLogWriterDisable(!logEnable)
 	neko_log.TruncateOnStart = isBgProcess
 	neko_log.SetupLog(clampLogBufSizeBytes(maxLogSizeKb), filepath.Join(cachePath, "neko.log"))
+
+	// Extract bundled assets off the Main thread; box/geo/UI entry points await EnsureAssetsReady().
+	launchAsyncExtractAssets()
 
 	// certs: load synchronously from app-private internal storage before any TLS
 	// connections start, appending to system roots rather than replacing them.

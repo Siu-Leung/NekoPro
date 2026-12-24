@@ -796,6 +796,9 @@ data class ProxyEntity(
     fun endpointFingerprint(): String =
         moe.matsuri.nb4a.Protocols.Deduplication(requireBean(), displayType()).hash()
 
+    fun subscriptionEndpointFingerprint(): String =
+        moe.matsuri.nb4a.Protocols.Deduplication(requireBean(), displayType()).subscriptionHash()
+
     override fun describeContents(): Int {
         return 0
     }

@@ -93,35 +93,33 @@ object DataStore : OnPreferenceDataStoreChangeListener {
         }
     }
 
+    private val defaultGroupLock = Any()
+
+    internal fun ensureDefaultGroup(): ProxyGroup = synchronized(defaultGroupLock) {
+        val groups = SagerDatabase.groupDao.allGroups()
+        if (groups.isNotEmpty()) {
+            return@synchronized groups[0]
+        }
+        SagerDatabase.groupDao.ungrouped()
+            ?: ProxyGroup(ungrouped = true).apply {
+                id = SagerDatabase.groupDao.createGroup(this)
+            }
+    }
+
     fun currentGroupId(): Long {
         val currentSelected = configurationStore.getLong(Key.PROFILE_GROUP, -1)
         if (currentSelected > 0L) return currentSelected
-        val groups = SagerDatabase.groupDao.allGroups()
-        if (groups.isNotEmpty()) {
-            val groupId = groups[0].id
-            selectedGroup = groupId
-            return groupId
-        }
-        val groupId = SagerDatabase.groupDao.createGroup(ProxyGroup(ungrouped = true))
+        val groupId = ensureDefaultGroup().id
         selectedGroup = groupId
         return groupId
     }
 
     fun currentGroup(): ProxyGroup {
-        var group: ProxyGroup? = null
         val currentSelected = configurationStore.getLong(Key.PROFILE_GROUP, -1)
         if (currentSelected > 0L) {
-            group = SagerDatabase.groupDao.getById(currentSelected)
+            SagerDatabase.groupDao.getById(currentSelected)?.let { return it }
         }
-        if (group != null) return group
-        val groups = SagerDatabase.groupDao.allGroups()
-        if (groups.isEmpty()) {
-            group = ProxyGroup(ungrouped = true).apply {
-                id = SagerDatabase.groupDao.createGroup(this)
-            }
-        } else {
-            group = groups[0]
-        }
+        val group = ensureDefaultGroup()
         selectedGroup = group.id
         return group
     }
@@ -129,11 +127,14 @@ object DataStore : OnPreferenceDataStoreChangeListener {
     fun selectedGroupForImport(): Long {
         val current = currentGroup()
         if (current.type == GroupType.BASIC) return current.id
-        val groups = SagerDatabase.groupDao.allGroups()
-        return groups.find { it.type == GroupType.BASIC }?.id
-            ?: ProxyGroup(ungrouped = true).apply {
-                id = SagerDatabase.groupDao.createGroup(this)
-            }.id
+        return synchronized(defaultGroupLock) {
+            val groups = SagerDatabase.groupDao.allGroups()
+            groups.find { it.type == GroupType.BASIC }?.id
+                ?: SagerDatabase.groupDao.ungrouped()?.id
+                ?: ProxyGroup(ungrouped = true).apply {
+                    id = SagerDatabase.groupDao.createGroup(this)
+                }.id
+        }
     }
 
     var appTLSVersion by configurationStore.string(Key.APP_TLS_VERSION)

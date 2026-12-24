@@ -28,20 +28,31 @@ abstract class BoxInstance(
 ) : AbstractInstance {
 
     companion object {
+        internal const val BG_TEMP_CONFIG_PREFIX = "bg_"
+        internal const val UI_TEMP_CONFIG_PREFIX = "ui_"
         private val tempFileCounter = AtomicLong(0L)
         private fun uniqueTempName(prefix: String, ext: String): String {
-            return "${prefix}_${SystemClock.elapsedRealtime()}_${tempFileCounter.incrementAndGet()}.$ext"
+            val procPrefix = if (runCatching { app.isBgProcess }.getOrDefault(false)) {
+                BG_TEMP_CONFIG_PREFIX
+            } else {
+                UI_TEMP_CONFIG_PREFIX
+            }
+            return "${procPrefix}${prefix}_${SystemClock.elapsedRealtime()}_${tempFileCounter.incrementAndGet()}.$ext"
         }
     }
 
     lateinit var config: ConfigBuildResult
     lateinit var box: BoxInstance
 
+    private val boxLifecycleLock = Any()
+    @Volatile
+    private var boxClosed = false
+
     internal val isConfigInitialized: Boolean
         get() = ::config.isInitialized
 
     protected val isBoxInitialized: Boolean
-        get() = ::box.isInitialized
+        get() = synchronized(boxLifecycleLock) { ::box.isInitialized }
 
     protected val isProcessesInitialized: Boolean
         get() = ::processes.isInitialized
@@ -73,7 +84,7 @@ abstract class BoxInstance(
     }
 
     fun isInitialized(): Boolean {
-        return ::config.isInitialized && ::box.isInitialized
+        return synchronized(boxLifecycleLock) { ::config.isInitialized && ::box.isInitialized && !boxClosed }
     }
 
     protected fun initPlugin(name: String): PluginManager.InitResult {
@@ -88,10 +99,25 @@ abstract class BoxInstance(
         private set
 
     protected open suspend fun loadConfig() {
+        synchronized(boxLifecycleLock) {
+            if (boxClosed) throw CancellationException("BoxInstance already closed")
+        }
         val tun = if (DataStore.serviceMode == io.nekohasekai.sagernet.Key.MODE_VPN)
             AndroidTunSettings(DataStore.mtu, DataStore.ipv6Mode) else null
         tunSettings = tun
-        box = Libcore.newSingBoxInstance(tun?.align(config.config) ?: config.config, LocalResolverImpl)
+        val created = Libcore.newSingBoxInstance(tun?.align(config.config) ?: config.config, LocalResolverImpl)
+        val shouldCloseImmediately = synchronized(boxLifecycleLock) {
+            if (boxClosed) {
+                true
+            } else {
+                box = created
+                false
+            }
+        }
+        if (shouldCloseImmediately) {
+            runCatching { created.close() }.onFailure { Logs.w(it) }
+            throw CancellationException("BoxInstance closed during creation")
+        }
     }
 
     open suspend fun init() {
@@ -128,7 +154,8 @@ abstract class BoxInstance(
 
     open fun launchExternal() {
         // TODO move, this is not box
-        val cacheDir = File(SagerNet.application.cacheDir, "tmpcfg/pid-${android.os.Process.myPid()}")
+        val tmpRoot = if (runCatching { app.isBgProcess }.getOrDefault(false)) "tmpcfg" else "tmpcfg_ui"
+        val cacheDir = File(SagerNet.application.cacheDir, "$tmpRoot/pid-${android.os.Process.myPid()}")
         cacheDir.mkdirs()
 
         for ((chain) in config.externalIndex) {
@@ -234,8 +261,26 @@ abstract class BoxInstance(
     }
 
     override fun launch() {
+        synchronized(boxLifecycleLock) {
+            if (boxClosed) throw CancellationException("BoxInstance already closed")
+        }
         launchExternal()
+        synchronized(boxLifecycleLock) {
+            if (boxClosed) throw CancellationException("BoxInstance closed before start")
+        }
         box.start()
+    }
+
+    /**
+     * Thread-safe abort hook safe to invoke while [init] or [launch] is blocked in JNI.
+     * `libcore.BoxInstance.close()` cancels its startup context before acquiring its lock.
+     */
+    fun cancelPendingStartup() {
+        val activeBox = synchronized(boxLifecycleLock) {
+            boxClosed = true
+            if (::box.isInitialized) box else null
+        }
+        runCatching { activeBox?.close() }.onFailure { Logs.w(it) }
     }
 
     @Suppress("EXPERIMENTAL_API_USAGE")
@@ -248,7 +293,11 @@ abstract class BoxInstance(
                 failure?.addSuppressed(error) ?: run { failure = error }
             }
         }
-        if (::box.isInitialized) cleanup { box.close() }
+        val activeBox = synchronized(boxLifecycleLock) {
+            boxClosed = true
+            if (::box.isInitialized) box else null
+        }
+        if (activeBox != null) cleanup { activeBox.close() }
         for (instance in externalInstances.values) cleanup { instance.close() }
         if (::processes.isInitialized) cleanup { runBlocking { processes.closeAndJoin() } }
         cleanup { deleteCacheFiles() }

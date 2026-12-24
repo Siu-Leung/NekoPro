@@ -451,6 +451,9 @@ func (s *Server) downloadZIP(body io.Reader, output string) error {
 		if len(cleanElements) == 0 {
 			continue
 		}
+		if !filepath.IsLocal(filepath.Join(cleanElements...)) {
+			return E.New("invalid external UI archive entry: ", file.Name)
+		}
 
 		targetPath := filepath.Clean(filepath.Join(append([]string{baseDir}, cleanElements...)...))
 		if !strings.HasPrefix(targetPath, baseDirPrefix) {

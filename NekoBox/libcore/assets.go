@@ -1,8 +1,11 @@
 package libcore
 
 import (
+	"libcore/device"
+	"log"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 const (
@@ -23,6 +26,38 @@ const (
 var apkAssetPrefixSingBox = "sing-box/"
 var internalAssetsPath string
 var externalAssetsPath string
+
+var (
+	assetsExtractMu sync.Mutex
+	assetsReadyCh   chan struct{}
+)
+
+func launchAsyncExtractAssets() {
+	done := make(chan struct{})
+	assetsExtractMu.Lock()
+	prev := assetsReadyCh
+	assetsReadyCh = done
+	assetsExtractMu.Unlock()
+	go func() {
+		defer close(done)
+		defer device.DeferPanicToError("extractAssets", func(err error) { log.Println(err) })
+		if prev != nil {
+			<-prev
+		}
+		extractAssets()
+	}()
+}
+
+// EnsureAssetsReady waits for any background APK asset extraction started by
+// InitCore to complete. Returns immediately when no extraction is pending.
+func EnsureAssetsReady() {
+	assetsExtractMu.Lock()
+	ch := assetsReadyCh
+	assetsExtractMu.Unlock()
+	if ch != nil {
+		<-ch
+	}
+}
 
 func parseNormalizedDateStampVersion(raw string) (uint64, bool) {
 	if len(raw) < 8 || len(raw) > 14 || !strings.HasPrefix(raw, "20") {

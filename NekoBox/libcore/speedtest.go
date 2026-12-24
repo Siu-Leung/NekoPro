@@ -267,7 +267,7 @@ func (s *SpeedTestSession) Start() error {
 	s.access.Unlock()
 	if closed || (s.ctx != nil && s.ctx.Err() != nil) {
 		err := errors.New("speed-test session is closed")
-		if !closed {
+		if !closed && s.ctx != nil && s.ctx.Err() != nil {
 			err = s.ctx.Err()
 		}
 		defer s.signalDone()
@@ -278,16 +278,30 @@ func (s *SpeedTestSession) Start() error {
 		return err
 	}
 
-	if err := s.box.Start(); err != nil {
+	// Keep the obvious uninitialized-box error synchronous for callers, but run
+	// the potentially blocking s.box.Start() on a lifecycle goroutine so Cancel()
+	// and Close() are never held hostage by a component that ignores b.ctx.
+	if s.box == nil || s.box.Box == nil {
+		err := errors.New("speed-test box is nil")
 		defer s.signalDone()
-		s.finish(nil, fmt.Errorf("start speed-test box: %w", err))
+		s.finish(nil, err)
 		if s.box != nil {
 			_ = s.box.Close()
 		}
 		return err
 	}
 
-	go s.run()
+	go func() {
+		if err := s.box.Start(); err != nil {
+			defer s.signalDone()
+			s.finish(nil, fmt.Errorf("start speed-test box: %w", err))
+			if s.box != nil {
+				_ = s.box.Close()
+			}
+			return
+		}
+		s.run()
+	}()
 	return nil
 }
 
@@ -447,15 +461,20 @@ func (s *SpeedTestSession) GetResult() *SpeedTestResult {
 	return &result
 }
 
-// Cancel stops the current request and all remaining phase work.
+// Cancel stops the current request, aborts any in-progress box startup, and cancels remaining phase work.
 func (s *SpeedTestSession) Cancel() {
-	if s == nil || s.cancel == nil {
+	if s == nil {
 		return
 	}
-	s.cancel()
+	if s.cancel != nil {
+		s.cancel()
+	}
+	if s.box != nil {
+		s.box.CancelPendingOperations()
+	}
 }
 
-// Close cancels the session, waits for an active run and releases its box.
+// Close cancels the session, aborts any in-progress box startup, waits for an active run and releases its box.
 func (s *SpeedTestSession) Close() error {
 	if s == nil {
 		return nil
@@ -469,8 +488,20 @@ func (s *SpeedTestSession) Close() error {
 		if s.cancel != nil {
 			s.cancel()
 		}
+		if s.box != nil {
+			s.box.CancelPendingOperations()
+		}
 		if started && s.done != nil {
-			<-s.done
+			select {
+			case <-s.done:
+			case <-time.After(5 * time.Second):
+				// A component inside box.Start() ignored cancellation: never block
+				// the caller forever waiting on a lifecycle goroutine that still holds
+				// the box mutex. Leave teardown to that goroutine when it unblocks.
+				s.closeErr = errors.New("speed-test session close timed out waiting for box startup/teardown")
+				s.signalDone()
+				return
+			}
 		}
 		if s.box != nil {
 			s.closeErr = s.box.Close()

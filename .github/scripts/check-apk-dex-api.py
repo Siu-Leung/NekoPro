@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scan compiled DEX bytecode in built APKs to ensure zero API 26+ java.nio.file calls in app classes."""
+"""Scan compiled DEX bytecode in built APKs to ensure zero API 26+ java.nio.file calls in packaged classes."""
 
 import os
 import subprocess
@@ -18,6 +18,7 @@ MIN_EXPECTED_APP_CLASSES = 150
 
 def verify_apk(dexdump_bin: str, apk_path: str) -> None:
     app_classes_scanned = 0
+    total_classes_scanned = 0
     violations = []
     with zipfile.ZipFile(apk_path, "r") as zf, tempfile.TemporaryDirectory() as tmpdir:
         dex_entries = sorted(n for n in zf.namelist() if n.startswith("classes") and n.endswith(".dex"))
@@ -37,17 +38,16 @@ def verify_apk(dexdump_bin: str, apk_path: str) -> None:
                 check=True,
             )
             current_class = None
-            in_app_class = False
             for line in proc.stdout.splitlines():
                 stripped = line.strip()
                 if stripped.startswith("Class descriptor"):
                     _, _, desc = stripped.partition(":")
                     current_class = desc.strip()
-                    in_app_class = current_class.startswith(APP_PREFIXES)
-                    if in_app_class:
+                    total_classes_scanned += 1
+                    if current_class.startswith(APP_PREFIXES):
                         app_classes_scanned += 1
                     continue
-                if in_app_class:
+                if current_class is not None:
                     for token in FORBIDDEN_TOKENS:
                         if token in stripped:
                             violations.append(f"{apk_path}:{dex_name} [{current_class}] -> {stripped}")
@@ -62,7 +62,7 @@ def verify_apk(dexdump_bin: str, apk_path: str) -> None:
         raise SystemExit(
             f"Found {len(violations)} forbidden API 26+ (java.nio.file / java.util.Base64) reference(s) in {apk_path}:\n{sample}"
         )
-    print(f"Verified 0 API 26+ (java.nio.file / java.util.Base64) references across {app_classes_scanned} app classes in {apk_path}")
+    print(f"Verified 0 API 26+ (java.nio.file / java.util.Base64) references across {total_classes_scanned} packaged classes in {apk_path}")
 
 
 def main() -> None:

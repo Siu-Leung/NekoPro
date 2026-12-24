@@ -54,10 +54,25 @@ class AssetsActivity : ThemedActivity() {
         binding.recyclerView.layoutManager = FixedLinearLayoutManager(binding.recyclerView)
         adapter = AssetAdapter()
         binding.recyclerView.adapter = adapter
+        runOnIoDispatcher {
+            runCatching { Libcore.ensureAssetsReady() }
+            if (!isFinishing && !isDestroyed) {
+                adapter.reloadAssets()
+            }
+        }
 
         binding.refreshLayout.setOnRefreshListener {
-            adapter.reloadAssets()
-            binding.refreshLayout.isRefreshing = false
+            runOnIoDispatcher {
+                runCatching { Libcore.ensureAssetsReady() }
+                if (!isFinishing && !isDestroyed) {
+                    adapter.reloadAssets()
+                }
+                onMainDispatcher {
+                    if (!isFinishing && !isDestroyed) {
+                        binding.refreshLayout.isRefreshing = false
+                    }
+                }
+            }
         }
         binding.refreshLayout.setColorSchemeColors(getColorAttr(R.attr.primaryOrTextPrimary))
 

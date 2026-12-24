@@ -59,6 +59,22 @@ func hasActiveMainInstance() bool {
 	return active
 }
 
+func hasActiveVpnMainInstance() bool {
+	mainInstanceAccess.RLock()
+	active := mainInstance != nil && mainInstance.hasTunInbound
+	mainInstanceAccess.RUnlock()
+	return active
+}
+
+func hasTunInboundOption(inbounds []option.Inbound) bool {
+	for _, inb := range inbounds {
+		if inb.Type == constant.TypeTun {
+			return true
+		}
+	}
+	return false
+}
+
 func VersionBox() string {
 	version := []string{
 		"sing-box: " + constant.Version,
@@ -116,7 +132,9 @@ func ResetAllConnections(system bool) {
 		}
 		log.Println("Reset all connections done")
 	} else {
-		if connManager := service.FromContext[adapter.ConnectionManager](resetCtx); connManager != nil {
+		if instance.connManager != nil {
+			instance.connManager.CloseAll()
+		} else if connManager := service.FromContext[adapter.ConnectionManager](resetCtx); connManager != nil {
 			connManager.CloseAll()
 		}
 		log.Println("Reset user connections done")
@@ -128,9 +146,10 @@ type BoxInstance struct {
 	inFlight sync.WaitGroup
 
 	*box.Box
-	ctx    context.Context
-	cancel context.CancelFunc
-	state  int
+	ctx           context.Context
+	cancel        context.CancelFunc
+	state         int
+	hasTunInbound bool
 
 	closeOnce   sync.Once
 	closeErr    error
@@ -139,8 +158,20 @@ type BoxInstance struct {
 	statsService        atomic.Pointer[v2rayapi.StatsService]
 	selector            *group.Selector
 	pauseManager        pause.Manager
+	connManager         adapter.ConnectionManager
 	dnsRouter           adapter.DNSRouter
 	dnsTransportManager adapter.DNSTransportManager
+}
+
+// CancelPendingOperations signals this instance's context without waiting for shutdown.
+// The owner must still call Close to release resources; the instance cannot be reused.
+func (b *BoxInstance) CancelPendingOperations() {
+	if b == nil {
+		return
+	}
+	if b.cancel != nil {
+		b.cancel()
+	}
 }
 
 func (b *BoxInstance) acquireActiveBox() (*box.Box, context.Context, func(), error) {
@@ -162,6 +193,7 @@ func (b *BoxInstance) acquireActiveBox() (*box.Box, context.Context, func(), err
 }
 
 func NewSingBoxInstance(config string, localTransport LocalDNSTransport) (b *BoxInstance, err error) {
+	EnsureAssetsReady()
 	syncRootCACertsFromDisk()
 	defer device.DeferPanicToError("NewSingBoxInstance", func(err_ error) { err = err_ })
 
@@ -182,6 +214,7 @@ func NewSingBoxInstance(config string, localTransport LocalDNSTransport) (b *Box
 		return nil, fmt.Errorf("decode config: %v", err)
 	}
 	injectCustomRootCA(&options)
+	hasTun := hasTunInboundOption(options.Inbounds)
 
 	// create box
 	instance, err := box.New(box.Options{
@@ -196,9 +229,11 @@ func NewSingBoxInstance(config string, localTransport LocalDNSTransport) (b *Box
 
 	b = &BoxInstance{
 		Box:                 instance,
-		ctx:                 baseCtx,
+		ctx:                 ctx,
 		cancel:              cancel,
+		hasTunInbound:       hasTun,
 		pauseManager:        service.FromContext[pause.Manager](ctx),
+		connManager:         service.FromContext[adapter.ConnectionManager](ctx),
 		dnsRouter:           service.FromContext[adapter.DNSRouter](ctx),
 		dnsTransportManager: service.FromContext[adapter.DNSTransportManager](ctx),
 	}
@@ -215,6 +250,7 @@ func NewSingBoxInstance(config string, localTransport LocalDNSTransport) (b *Box
 
 // NewTestSingBoxInstance 供 URL 测速与 SpeedTest 实例使用：不注册全局 PlatformLogWriter
 func NewTestSingBoxInstance(config string, localTransport LocalDNSTransport) (b *BoxInstance, err error) {
+	EnsureAssetsReady()
 	syncRootCACertsFromDisk()
 	defer device.DeferPanicToError("NewTestSingBoxInstance", func(err_ error) { err = err_ })
 
@@ -236,6 +272,7 @@ func NewTestSingBoxInstance(config string, localTransport LocalDNSTransport) (b 
 		return nil, fmt.Errorf("decode config: %v", err)
 	}
 	injectCustomRootCA(&options)
+	hasTun := hasTunInboundOption(options.Inbounds)
 
 	instance, err := box.New(box.Options{
 		Options: options,
@@ -248,9 +285,11 @@ func NewTestSingBoxInstance(config string, localTransport LocalDNSTransport) (b 
 
 	b = &BoxInstance{
 		Box:                 instance,
-		ctx:                 baseCtx,
+		ctx:                 ctx,
 		cancel:              cancel,
+		hasTunInbound:       hasTun,
 		pauseManager:        service.FromContext[pause.Manager](ctx),
+		connManager:         service.FromContext[adapter.ConnectionManager](ctx),
 		dnsRouter:           service.FromContext[adapter.DNSRouter](ctx),
 		dnsTransportManager: service.FromContext[adapter.DNSTransportManager](ctx),
 	}
@@ -310,9 +349,7 @@ func (b *BoxInstance) Close() error {
 
 		// Cancel baseCtx before acquiring b.access so an in-progress Start() or
 		// in-flight UrlTest/probe dial aborts promptly instead of stalling Close().
-		if b.cancel != nil {
-			b.cancel()
-		}
+		b.CancelPendingOperations()
 
 		var (
 			rawBox   *box.Box

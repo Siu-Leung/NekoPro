@@ -159,6 +159,9 @@ data class ProxyGroup(
         @Query("SELECT * FROM proxy_groups WHERE id = :groupId")
         fun getById(groupId: Long): ProxyGroup?
 
+        @Query("SELECT * FROM proxy_groups WHERE ungrouped = 1 LIMIT 1")
+        fun ungrouped(): ProxyGroup?
+
         @Query("DELETE FROM proxy_groups WHERE id = :groupId")
         fun deleteById(groupId: Long): Int
 

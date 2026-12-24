@@ -51,4 +51,96 @@ class StableSelectorTrafficTest {
         assertEquals(members, selectorOnlyTrafficTags(members, tags, sequenceOf(0L, -1L, -2L, 99L)))
         assertEquals(emptySet<String>(), selectorOnlyTrafficTags(members, tags, sequenceOf(1L, 2L)))
     }
+
+    @Test
+    fun selectorGroup300NodesEmitsAndPersistsOnlyDirtyActiveNodeInSingleTransaction() = runBlocking {
+        var nowMs = 1_000L
+        val entities = (1L..300L).map { id ->
+            ProxyEntity(id = id, groupId = 7L, tx = id * 10L, rx = id * 20L)
+        }
+        val trafficMap = LinkedHashMap<String, List<ProxyEntity>>(300)
+        val profileTags = LinkedHashMap<Long, String>(300)
+        for (ent in entities) {
+            val tag = "node-${ent.id}"
+            trafficMap[tag] = listOf(ent)
+            profileTags[ent.id] = tag
+        }
+        val candidateTags = trafficMap.keys.toSet()
+        val counters = HashMap<Pair<String, String>, Long>()
+
+        val tracker = SelectorTrafficTracker(clockMs = { nowMs })
+        tracker.ensureInitialized(
+            trafficMap = trafficMap,
+            selectorGroupId = 7L,
+            activeProfileId = 42L,
+            queryStats = { tag, dir -> counters.remove(tag to dir) ?: 0L },
+            selectorCandidateTags = candidateTags,
+            profileTags = profileTags,
+        )
+
+        // Idle tick: 0 bytes transferred -> 0 per-profile snapshots emitted across all 300 nodes
+        nowMs += 1_000L
+        val idleTick = tracker.sampleTick(includeProfileSnapshots = true)
+        assertTrue(idleTick.perProfileSnapshots.isEmpty())
+
+        // Active node 42L transfers traffic -> ONLY node 42L is emitted
+        counters["proxy" to "uplink"] = 500L
+        counters["proxy" to "downlink"] = 1_500L
+        nowMs += 1_000L
+        val activeTick = tracker.sampleTick(includeProfileSnapshots = true)
+        assertEquals(1, activeTick.perProfileSnapshots.size)
+        val emitted = activeTick.perProfileSnapshots.single()
+        assertEquals(42L, emitted.id)
+        assertEquals(42L * 10L + 500L, emitted.tx)
+        assertEquals(42L * 20L + 1_500L, emitted.rx)
+
+        // Next idle tick without further traffic -> 0 snapshots emitted again
+        nowMs += 1_000L
+        assertTrue(tracker.sampleTick(includeProfileSnapshots = true).perProfileSnapshots.isEmpty())
+
+        // Trailing bytes before settlement on node 42L -> persistSettledTraffic updates ONLY node 42L in 1 transaction
+        counters["proxy" to "uplink"] = 100L
+        val updatedCalls = ArrayList<Triple<Long, Long, Long>>()
+        var txCount = 0
+        val stateLock = Any()
+        val persistMutex = Mutex()
+        val settled = persistSettledTraffic(
+            tracker = tracker,
+            stateLock = stateLock,
+            persistMutex = persistMutex,
+            trafficMap = trafficMap,
+            ensureInitialized = { true },
+            runInTx = { block ->
+                txCount++
+                block()
+            },
+            updateTraffic = { id, tx, rx ->
+                updatedCalls.add(Triple(id, tx, rx))
+            },
+        )
+        assertEquals(1, txCount)
+        assertEquals(listOf(Triple(42L, 42L * 10L + 600L, 42L * 20L + 1_500L)), updatedCalls)
+        assertEquals(setOf(42L), settled.keys)
+
+        // Second persistSettledTraffic with no new bytes -> 0 DB updates and 0 transactions opened
+        updatedCalls.clear()
+        txCount = 0
+        val secondSettled = persistSettledTraffic(
+            tracker = tracker,
+            stateLock = stateLock,
+            persistMutex = persistMutex,
+            trafficMap = trafficMap,
+            ensureInitialized = { true },
+            runInTx = { block ->
+                txCount++
+                block()
+            },
+            updateTraffic = { id, tx, rx ->
+                updatedCalls.add(Triple(id, tx, rx))
+            },
+        )
+        assertEquals(0, txCount)
+        assertTrue(updatedCalls.isEmpty())
+        assertTrue(secondSettled.isEmpty())
+    }
 }

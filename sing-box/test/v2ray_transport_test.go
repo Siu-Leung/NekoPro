@@ -33,19 +33,23 @@ func testV2RayTransportSelf(t *testing.T, transport *option.V2RayTransportOption
 }
 
 func testV2RayTransportSelfWith(t *testing.T, server, client *option.V2RayTransportOptions) {
+	testV2RayTransportSelfWithStarter(t, server, client, startInstance)
+}
+
+func testV2RayTransportSelfWithStarter(t *testing.T, server, client *option.V2RayTransportOptions, start instanceStarter) {
 	t.Run("vmess", func(t *testing.T) {
-		testVMessTransportSelf(t, server, client)
+		testVMessTransportSelf(t, server, client, start)
 	})
 	t.Run("trojan", func(t *testing.T) {
-		testTrojanTransportSelf(t, server, client)
+		testTrojanTransportSelf(t, server, client, start)
 	})
 }
 
-func testVMessTransportSelf(t *testing.T, server *option.V2RayTransportOptions, client *option.V2RayTransportOptions) {
+func testVMessTransportSelf(t *testing.T, server, client *option.V2RayTransportOptions, start instanceStarter) {
 	user, err := uuid.DefaultGenerator.NewV4()
 	require.NoError(t, err)
 	_, certPem, keyPem := createSelfSignedCertificate(t, "example.org")
-	startInstance(t, option.Options{
+	start(t, option.Options{
 		Inbounds: []option.Inbound{
 			{
 				Type: C.TypeMixed,
@@ -130,11 +134,11 @@ func testVMessTransportSelf(t *testing.T, server *option.V2RayTransportOptions, 
 	testSuit(t, clientPort, testPort)
 }
 
-func testTrojanTransportSelf(t *testing.T, server *option.V2RayTransportOptions, client *option.V2RayTransportOptions) {
+func testTrojanTransportSelf(t *testing.T, server, client *option.V2RayTransportOptions, start instanceStarter) {
 	user, err := uuid.DefaultGenerator.NewV4()
 	require.NoError(t, err)
 	_, certPem, keyPem := createSelfSignedCertificate(t, "example.org")
-	startInstance(t, option.Options{
+	start(t, option.Options{
 		Inbounds: []option.Inbound{
 			{
 				Type: C.TypeMixed,

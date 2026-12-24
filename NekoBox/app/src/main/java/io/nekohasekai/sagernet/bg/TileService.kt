@@ -11,7 +11,12 @@ import io.nekohasekai.sagernet.database.SagerDatabase
 import io.nekohasekai.sagernet.ktx.Logs
 import io.nekohasekai.sagernet.ktx.runOnIoDispatcher
 import io.nekohasekai.sagernet.ktx.runOnMainDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import android.service.quicksettings.TileService as BaseTileService
 
 @RequiresApi(24)
@@ -25,9 +30,27 @@ class TileService : BaseTileService(), SagerConnection.Callback {
     private var isListening = false
     @Volatile
     private var currentServiceState: BaseService.State = BaseService.State.Idle
+    private val tileScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var selectorUpdateJob: Job? = null
+    private var reconnectJob: Job? = null
 
     private val connection = SagerConnection(SagerConnection.CONNECTION_ID_TILE, listenForDeath = true)
+
+    private fun scheduleReconnect() {
+        if (!isListening || reconnectJob?.isActive == true) return
+        reconnectJob = tileScope.launch {
+            retryServiceBinding(
+                isReady = { !isListening || connection.service != null },
+                bind = {
+                    if (isListening) {
+                        connection.disconnect(this@TileService)
+                        connection.connect(this@TileService, this@TileService)
+                    }
+                },
+            )
+        }
+    }
+
     override fun stateChanged(state: BaseService.State, profileName: String?, msg: String?) {
         currentServiceState = state
         if (state != BaseService.State.Connected) {
@@ -43,8 +66,7 @@ class TileService : BaseTileService(), SagerConnection.Callback {
         currentServiceState = BaseService.State.Idle
         updateTile(BaseService.State.Idle, null)
         if (isListening) {
-            connection.disconnect(this)
-            connection.connect(this, this)
+            scheduleReconnect()
         }
     }
 
@@ -53,6 +75,8 @@ class TileService : BaseTileService(), SagerConnection.Callback {
     }
 
     override fun onServiceConnected(service: ISagerNetService) {
+        reconnectJob?.cancel()
+        reconnectJob = null
         val stateOrdinal = try {
             service.state
         } catch (e: RemoteException) {
@@ -98,11 +122,25 @@ class TileService : BaseTileService(), SagerConnection.Callback {
     override fun onStopListening() {
         isListening = false
         tapPending = false
+        reconnectJob?.cancel()
+        reconnectJob = null
         selectorUpdateJob?.cancel()
         selectorUpdateJob = null
         currentServiceState = BaseService.State.Idle
         connection.disconnect(this)
         super.onStopListening()
+    }
+
+    override fun onDestroy() {
+        isListening = false
+        tapPending = false
+        reconnectJob?.cancel()
+        reconnectJob = null
+        selectorUpdateJob?.cancel()
+        selectorUpdateJob = null
+        connection.disconnect(this)
+        tileScope.cancel()
+        super.onDestroy()
     }
 
     override fun onClick() {
@@ -154,6 +192,9 @@ class TileService : BaseTileService(), SagerConnection.Callback {
         val service = connection.service
         if (service == null) {
             tapPending = true
+            if (!connection.isConnectionActive && reconnectJob?.isActive != true) {
+                connection.connect(this, this)
+            }
             return
         }
         val stateOrdinal = try {
@@ -161,6 +202,7 @@ class TileService : BaseTileService(), SagerConnection.Callback {
         } catch (e: RemoteException) {
             Logs.w(e)
             tapPending = true
+            scheduleReconnect()
             return
         }
         val state = BaseService.State.values().getOrNull(stateOrdinal) ?: return
@@ -187,7 +229,7 @@ class TileService : BaseTileService(), SagerConnection.Callback {
                         startActivityAndCollapse(intent)
                     }
                 } else {
-                    SagerNet.startService()
+                    runCatching { SagerNet.startService() }.onFailure { Logs.w(it) }
                 }
             }
         }

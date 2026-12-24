@@ -76,6 +76,8 @@ class SagerConnection internal constructor(
 
     @Volatile
     private var connectionActive = false
+    internal val isConnectionActive: Boolean
+        get() = connectionActive
     @Volatile
     private var callbackRegistered = false
     @Volatile

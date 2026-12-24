@@ -172,6 +172,7 @@ func fetchOptionalGeoSHA256(client HTTPClient, assetURL string) ([]byte, bool, e
 
 func downloadGeoAsset(fileName, assetURL string, socksPort int32, minSize int64, validate func(string) error, onSuccess func()) (string, error) {
 	geoUpdateMu.Lock()
+	EnsureAssetsReady()
 	defer geoUpdateMu.Unlock()
 
 	if strings.TrimSpace(externalAssetsPath) == "" {

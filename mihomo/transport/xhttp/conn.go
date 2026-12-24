@@ -3,7 +3,6 @@ package xhttp
 import (
 	"errors"
 	"io"
-	"os"
 	"sync"
 	"time"
 
@@ -59,9 +58,12 @@ func (c *Conn) Close() error {
 	return c.closeErr
 }
 
-func (c *Conn) SetReadDeadline(t time.Time) error  { return os.ErrInvalid }
-func (c *Conn) SetWriteDeadline(t time.Time) error { return os.ErrInvalid }
-func (c *Conn) SetDeadline(t time.Time) error      { return os.ErrInvalid }
+// Deadline setters are best-effort no-ops on streaming HTTP XHTTP bodies: returning
+// EINVAL breaks standard net/http and mux stacks, whereas callers that
+// respect NeedAdditionalReadDeadline manage stream timeouts via context/cancel.
+func (c *Conn) SetReadDeadline(t time.Time) error  { return nil }
+func (c *Conn) SetWriteDeadline(t time.Time) error { return nil }
+func (c *Conn) SetDeadline(t time.Time) error      { return nil }
 
 func (c *Conn) NeedAdditionalReadDeadline() bool {
 	return true

@@ -87,6 +87,7 @@ func loadGeoIPRules(reader *maxminddb.Reader, key, countryCode string) ([]option
 }
 
 func getGeoIPRules(countryCode string) ([]option.HeadlessRule, error) {
+	EnsureAssetsReady()
 	dbPath := filepath.Join(externalAssetsPath, geoipDat)
 	key := strings.ToLower(strings.TrimSpace(countryCode))
 	currentInfo, statErr := os.Stat(dbPath)

@@ -41,7 +41,7 @@ fetch_asset() {
 
 # Pin public upstream assets so clean and repeated builds use the same rules.
 fetch_asset geoip 20261212 093703c41bc539eefa0d6f70c20219166739608001716cc3ce746396e2ac63ed
-fetch_asset geosite 20261216034132 3a9514e3af7f189df56be33f14d21e77309eb4b92affbe82e49a9148997a5147
+fetch_asset geosite 20261220104844 c7a251fd351e6cdfb3a328f6a07ca9a8e200ba5361b0f318a0117dbdcbe8dbfe
 
 shopt -s nullglob
 for asset in "$work"/*; do

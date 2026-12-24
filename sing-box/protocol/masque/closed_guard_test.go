@@ -44,6 +44,8 @@ type racingProxyAdapter struct {
 	dialConn   *spyConn
 	packetConn *spyPacketConn
 	dialCalls  atomic.Int32
+	closed     atomic.Bool
+	closeCh    chan struct{}
 }
 
 func (p *racingProxyAdapter) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
@@ -62,7 +64,12 @@ func (p *racingProxyAdapter) ListenPacketContext(ctx context.Context, metadata *
 	return p.packetConn, nil
 }
 
-func (p *racingProxyAdapter) Close() error { return nil }
+func (p *racingProxyAdapter) Close() error {
+	if p.closed.CompareAndSwap(false, true) && p.closeCh != nil {
+		close(p.closeCh)
+	}
+	return nil
+}
 
 func newTestOutbound(proxy C.ProxyAdapter) *Outbound {
 	return &Outbound{
@@ -127,4 +134,83 @@ func TestMasqueClosedGuardsBeforeAndAfterDial(t *testing.T) {
 			t.Fatal("expected leaked PacketConn to be closed after racing Close()")
 		}
 	})
+}
+
+func TestMasqueStreamTrackingPreservesActiveStreamsAndRetiresWhenUnreferenced(t *testing.T) {
+	dest := M.ParseSocksaddrHostPort("198.51.100.2", 443)
+
+	gen1 := &racingProxyAdapter{
+		dialConn:   &spyConn{},
+		packetConn: &spyPacketConn{},
+		closeCh:    make(chan struct{}),
+	}
+	gen2 := &racingProxyAdapter{
+		dialConn:   &spyConn{},
+		packetConn: &spyPacketConn{},
+		closeCh:    make(chan struct{}),
+	}
+	var created atomic.Int32
+	out := &Outbound{
+		Adapter: outboundAdapter.NewAdapterWithDialerOptions(boxConstant.TypeMasque, "test-masque", []string{N.NetworkTCP, N.NetworkUDP}, option.DialerOptions{}),
+		ctx:     context.Background(),
+		pool: mihomo_adapter.NewProxyPool(gen1, func() (C.ProxyAdapter, error) {
+			created.Add(1)
+			return gen2, nil
+		}),
+		logger: log.NewNOPFactory().Logger(),
+	}
+	defer out.Close()
+
+	// (a) Active TCP + UDP streams must keep gen1 open across CloseIdleConnections() / SetKeepIdleConnections(false).
+	tcpConn, err := out.DialContext(context.Background(), N.NetworkTCP, dest)
+	if err != nil {
+		t.Fatalf("DialContext TCP: %v", err)
+	}
+	if up, ok := tcpConn.(interface{ Upstream() any }); !ok || up.Upstream() == nil {
+		t.Fatalf("expected TCP wrapper to expose Upstream(), got %T", tcpConn)
+	}
+	udpConn, err := out.ListenPacket(context.Background(), dest)
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	if up, ok := udpConn.(interface{ Upstream() any }); !ok || up.Upstream() == nil {
+		t.Fatalf("expected UDP wrapper to expose Upstream(), got %T", udpConn)
+	}
+
+	out.CloseIdleConnections()
+	out.SetKeepIdleConnections(false)
+
+	if gen1.closed.Load() {
+		t.Fatal("gen1 proxy closed while active TCP and UDP streams were still open")
+	}
+
+	// Closing only TCP stream leaves UDP stream active, so gen1 must still remain open (and duplicate Close is idempotent).
+	_ = tcpConn.Close()
+	_ = tcpConn.Close()
+	if gen1.closed.Load() {
+		t.Fatal("gen1 proxy closed while active UDP stream was still open")
+	}
+
+	// Closing the last active stream retires and closes gen1.
+	_ = udpConn.Close()
+	select {
+	case <-gen1.closeCh:
+	default:
+		// closeAsyncLocked runs in a goroutine; wait briefly on closeCh.
+		<-gen1.closeCh
+	}
+
+	// (b) Dialing while SetKeepIdleConnections(false) creates gen2 and closes gen2 as soon as the stream closes.
+	probeConn, err := out.DialContext(context.Background(), N.NetworkTCP, dest)
+	if err != nil {
+		t.Fatalf("probe DialContext: %v", err)
+	}
+	if created.Load() != 1 {
+		t.Fatalf("expected 1 new generation created, got %d", created.Load())
+	}
+	if gen2.closed.Load() {
+		t.Fatal("gen2 proxy closed while probe stream was still open")
+	}
+	_ = probeConn.Close()
+	<-gen2.closeCh
 }

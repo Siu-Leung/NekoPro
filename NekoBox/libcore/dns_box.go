@@ -78,14 +78,23 @@ func (p *platformLocalDNSTransport) ExchangeAsync(ctx context.Context, message *
 	}()
 }
 
+// missingPhysicalNetworkHandle is returned by LocalResolverImpl.networkHandle()
+// when NekoPro's VPN TUN is active (in :bg or UI) and no physical network is
+// available. Exact -1 (0xffffffff_ffffffff) never collides with any valid
+// Android net_handle_t (whose low 32 bits carry magic 0xcafed00d, or 0).
+const missingPhysicalNetworkHandle int64 = -1
+
 func (p *platformLocalDNSTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
 	if p.raw && rawQueryFunc != nil {
 		// Raw - Android 10 及以上才有
 		networkHandle := p.iif.NetworkHandle()
-		if isBgProcess && networkHandle == 0 && hasActiveMainInstance() {
-			// WHY: Passing 0 (NETWORK_UNSPECIFIED) to android_res_nsend while VPN/core
-			// is active binds the query to Android's default network (tun0), causing
-			// recursive DNS loops or leaks when physical network tracking is momentarily 0.
+		if networkHandle == missingPhysicalNetworkHandle ||
+			(isBgProcess && networkHandle == 0 && hasActiveVpnMainInstance()) {
+			// WHY: Passing 0 (NETWORK_UNSPECIFIED) to android_res_nsend while NekoPro's
+			// VPN TUN is active binds the query to Android's default network (tun0),
+			// causing recursive DNS loops or FakeIP leaks in both :bg and UI test boxes.
+			// Proxy-only mode (hasTunInbound == false) legitimately uses 0 when chained
+			// over a third-party VPN or unvalidated LAN.
 			return nil, syscall.ENETUNREACH
 		}
 		messageBytes, err := message.Pack()

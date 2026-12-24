@@ -123,9 +123,6 @@ func (t *Transport) CloseIdleConnections() {
 }
 
 func shouldInvalidateQUICConn(err error) bool {
-	if errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
 	var transportErr *quic.TransportError
 	if errors.As(err, &transportErr) && transportErr.ErrorCode != 0 {
 		return true
@@ -190,6 +187,10 @@ func (t *Transport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg,
 			t.connection.Invalidate(conn, err)
 			return nil, err
 		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.connection.Release(conn, false)
+			return nil, err
+		}
 		t.connection.Release(conn, !t.disableKeepIdle.Load())
 		return nil, err
 	}
@@ -216,11 +217,17 @@ func (t *Transport) exchange(ctx context.Context, message *mDNS.Msg, conn *quic.
 	err = transport.WriteMessage(stream, 0, message)
 	if err != nil {
 		stream.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		return nil, E.Cause(err, "write request")
 	}
 	stream.Close()
 	response, err := transport.ReadMessage(stream)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		return nil, E.Cause(err, "read response")
 	}
 	return response, nil
@@ -237,13 +244,11 @@ func isQUICRetryError(err error) (ok bool) {
 		return true
 	}
 
-	var qIdleErr *quic.IdleTimeoutError
-	if errors.As(err, &qIdleErr) {
+	if _, ok := errors.AsType[*quic.IdleTimeoutError](err); ok {
 		return true
 	}
 
-	var resetErr *quic.StatelessResetError
-	if errors.As(err, &resetErr) {
+	if _, ok := errors.AsType[*quic.StatelessResetError](err); ok {
 		return true
 	}
 

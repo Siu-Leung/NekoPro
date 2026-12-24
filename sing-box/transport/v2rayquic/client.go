@@ -23,16 +23,18 @@ import (
 var _ adapter.V2RayMultiplexClientTransport = (*Client)(nil)
 
 type Client struct {
-	ctx        context.Context
-	dialer     N.Dialer
-	serverAddr M.Socksaddr
-	tlsConfig  tls.Config
-	quicConfig *quic.Config
-	connAccess sync.Mutex
-	closed     bool
-	conn       common.TypedValue[*clientConnection]
-	rawConn    net.Conn
-	closeIdle  atomic.Bool
+	ctx         context.Context
+	dialer      N.Dialer
+	serverAddr  M.Socksaddr
+	tlsConfig   tls.Config
+	quicConfig  *quic.Config
+	connAccess  sync.Mutex
+	resetGen    uint64
+	resetCtx    context.Context
+	resetCancel context.CancelFunc
+	conn        common.TypedValue[*clientConnection]
+	rawConn     net.Conn
+	closeIdle   atomic.Bool
 }
 
 type clientConnection struct {
@@ -95,16 +97,20 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 }
 
 func (c *Client) offer(ctx context.Context) (*clientConnection, error) {
-	c.connAccess.Lock()
-	if c.closed {
-		c.connAccess.Unlock()
-		return nil, net.ErrClosed
+	if err := c.ctx.Err(); err != nil {
+		return nil, err
 	}
+	c.connAccess.Lock()
 	conn := c.conn.Load()
 	if conn != nil && conn.active() {
 		c.connAccess.Unlock()
 		return conn, nil
 	}
+	if c.resetCtx == nil {
+		c.resetCtx, c.resetCancel = context.WithCancel(context.Background())
+	}
+	gen := c.resetGen
+	resetCtx := c.resetCtx
 	c.connAccess.Unlock()
 
 	if err := ctx.Err(); err != nil {
@@ -112,18 +118,36 @@ func (c *Client) offer(ctx context.Context) (*clientConnection, error) {
 	}
 	dialCtx, cancelDial := context.WithCancel(ctx)
 	stopParent := context.AfterFunc(c.ctx, cancelDial)
+	stopReset := context.AfterFunc(resetCtx, cancelDial)
 	newConn, rawConn, err := c.offerNew(dialCtx)
+	stopReset()
 	stopParent()
 	cancelDial()
 	if err != nil {
+		if ctxErr := c.ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		c.connAccess.Lock()
+		aborted := c.resetGen != gen
+		c.connAccess.Unlock()
+		if aborted {
+			return nil, net.ErrClosed
+		}
 		return nil, err
 	}
 
 	c.connAccess.Lock()
-	if c.closed {
+	if c.resetGen != gen || c.ctx.Err() != nil {
+		ctxErr := c.ctx.Err()
 		c.connAccess.Unlock()
 		newConn.CloseWithError(0, "")
 		_ = rawConn.Close()
+		if ctxErr != nil {
+			return nil, ctxErr
+		}
 		return nil, net.ErrClosed
 	}
 	if existing := c.conn.Load(); existing != nil && existing.active() {
@@ -202,12 +226,21 @@ func (c *Client) CloseIdleConnections() {
 
 func (c *Client) Close() error {
 	c.connAccess.Lock()
-	c.closed = true
+	c.resetGen++
+	resetCancel := c.resetCancel
+	c.resetCtx = nil
+	c.resetCancel = nil
 	conn := c.conn.Swap(nil)
 	rawConn := c.rawConn
 	c.rawConn = nil
 	c.connAccess.Unlock()
+	if resetCancel != nil {
+		resetCancel()
+	}
 	if conn != nil {
+		conn.access.Lock()
+		conn.markClosedLocked()
+		conn.access.Unlock()
 		conn.CloseWithError(0, "")
 	}
 	if rawConn != nil {

@@ -128,16 +128,28 @@ object Plugins {
             Logs.w("Rejecting untrusted plugin provider $pkg for $pluginId")
             return false
         }
-        val digest = signingDigest(pkg) ?: run {
+        val key = KEY_CERT_PIN_PREFIX + pkg
+        val currentHashes = signingCertificateHashes(pkg) ?: run {
             Logs.w("Rejecting plugin $pkg: unable to read signing certificate")
             return false
         }
-        val key = KEY_CERT_PIN_PREFIX + pkg
+        if (currentHashes.isEmpty()) return false
         val pinned = DataStore.configurationStore.getString(key)
+        val digest = currentHashes.sorted().joinToString(",")
         if (!pinned.isNullOrBlank()) {
-            if (pinned != digest) {
-                Logs.w("Rejecting plugin $pkg: signing certificate changed")
+            val pinnedSet = pinned.split(",").filter { it.isNotBlank() }.toSet()
+            val currentSet = currentHashes.toSet()
+            // Accept a normal Android v3 signing lineage rotation (every previously pinned
+            // certificate appears in the system-verified signingCertificateHistory chain),
+            // while still rejecting an unrelated signer certificate.
+            val isLineageContinuation = currentSet.containsAll(pinnedSet)
+            if (!isLineageContinuation) {
+                Logs.w("Rejecting plugin $pkg: signing certificate changed outside known lineage")
                 return false
+            }
+            if (pinned != digest) {
+                // Roll the pin forward to the current lineage chain.
+                DataStore.configurationStore.putString(key, digest)
             }
             return true
         }
@@ -148,19 +160,21 @@ object Plugins {
             return true
         }
         // Trust on first use for third-party official ecosystem plugins (e.g. Matsuri/SagerNet);
-        // subsequent updates must keep the exact same signing certificate.
-        Logs.i("Pinning first-use signing certificate for plugin $pkg")
+        // subsequent updates must stay in the same signing certificate lineage.
+        Logs.i("Pinning first-use signing certificate lineage for plugin $pkg")
         DataStore.configurationStore.putString(key, digest)
         return true
     }
 
     @Suppress("DEPRECATION")
     @SuppressLint("PackageManagerGetSignatures")
-    private fun signingDigest(packageName: String): String? = runCatching {
+    private fun signingCertificateHashes(packageName: String): List<String>? = runCatching {
         val pm = SagerNet.application.packageManager
         val signatures = if (Build.VERSION.SDK_INT >= 28) {
             val info = pm.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES)
             val signingInfo = info.signingInfo ?: return@runCatching null
+            // Keep the system-verified lineage history (or current signers for multi-signer)
+            // so legitimate key rotations remain a continuation of the pinned chain.
             if (signingInfo.hasMultipleSigners()) signingInfo.apkContentsSigners
             else signingInfo.signingCertificateHistory
         } else {
@@ -170,8 +184,13 @@ object Plugins {
         val md = MessageDigest.getInstance("SHA-256")
         sigs.map { sig ->
             md.digest(sig.toByteArray()).joinToString("") { "%02x".format(it) }
-        }.sorted().joinToString(",")
+        }.distinct()
     }.getOrNull()
+
+    private fun signingDigest(packageName: String): String? {
+        val hashes = signingCertificateHashes(packageName) ?: return null
+        return hashes.sorted().joinToString(",")
+    }
 
     private fun getExtPluginNew(pluginId: String): List<ProviderInfo> {
         PackageCache.awaitLoadSync()

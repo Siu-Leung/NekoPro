@@ -18,6 +18,16 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// fdOnlyTun owns the duplicated descriptor without probing it; the stack is never started.
+type fdOnlyTun struct{ fd int }
+
+func (t *fdOnlyTun) Read([]byte) (int, error)             { return 0, os.ErrClosed }
+func (t *fdOnlyTun) Write(p []byte) (int, error)          { return len(p), nil }
+func (t *fdOnlyTun) Name() (string, error)                { return "tun-test", nil }
+func (t *fdOnlyTun) Start() error                         { return nil }
+func (t *fdOnlyTun) Close() error                         { return unix.Close(t.fd) }
+func (t *fdOnlyTun) UpdateRouteOptions(tun.Options) error { return nil }
+
 type testUIDPlatform struct {
 	BoxPlatformInterface
 	clients           []string
@@ -48,8 +58,11 @@ func (p *testUIDPlatform) PackageNameByUid(int32) (string, error) {
 }
 
 func TestAndroidTunUIDRules(t *testing.T) {
-	orig, proc := intfBox, useProcfs
-	t.Cleanup(func() { intfBox, useProcfs = orig, proc })
+	orig, proc, origNewTun := intfBox, useProcfs, newTunDevice
+	t.Cleanup(func() { intfBox, useProcfs, newTunDevice = orig, proc, origNewTun })
+	newTunDevice = func(options tun.Options) (tun.Tun, error) {
+		return &fdOnlyTun{fd: options.FileDescriptor}, nil
+	}
 	const v4, v6 = "172.19.0.1", "fdfe:dcba:9876::1"
 	platform := &testUIDPlatform{clients: []string{v4, v6}, uid: 12345}
 	intfBox, useProcfs = platform, false

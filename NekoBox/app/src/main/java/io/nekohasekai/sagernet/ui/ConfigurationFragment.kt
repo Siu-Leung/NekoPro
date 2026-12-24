@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
+import android.os.Looper
 import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.text.SpannableStringBuilder
@@ -112,6 +113,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -303,10 +305,32 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
 
     fun getCurrentGroupFragment(): GroupFragment? {
         return try {
-            findGroupFragment(DataStore.selectedGroup)
+            // Resolve by the visible ViewPager2 page so picker mode (select=true, where
+            // DataStore.selectedGroup is intentionally not updated) filters the tab on screen.
+            val visibleId = if (::groupPager.isInitialized && ::adapter.isInitialized) {
+                adapter.groupList.getOrNull(groupPager.currentItem)?.id
+            } else {
+                null
+            }
+            findGroupFragment(visibleId ?: DataStore.selectedGroup)
         } catch (e: Exception) {
             Logs.e(e)
             null
+        }
+    }
+
+    private val filterCurrentTabOnPageSelected = object : ViewPager2.OnPageChangeCallback() {
+        override fun onPageSelected(position: Int) {
+            val activeQuery = surgeSearchInput?.text?.toString().orEmpty()
+            val visibleFragment = if (::adapter.isInitialized) {
+                adapter.groupList.getOrNull(position)?.let { findGroupFragment(it.id) }
+            } else {
+                null
+            }
+            val currentAdapter = (visibleFragment ?: getCurrentGroupFragment())?.adapter ?: return
+            if (activeQuery.isNotEmpty() || currentAdapter.isFilterActive) {
+                currentAdapter.filter(activeQuery)
+            }
         }
     }
 
@@ -320,10 +344,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
         }
 
         override fun onPageSelected(position: Int) {
-            val activeQuery = surgeSearchInput?.text?.toString().orEmpty()
-            if (activeQuery.isNotEmpty()) {
-                getCurrentGroupFragment()?.adapter?.filter(activeQuery)
-            }
+            filterCurrentTabOnPageSelected.onPageSelected(position)
         }
     }
 
@@ -388,7 +409,16 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: android.text.Editable?) {
-                getCurrentGroupFragment()?.adapter?.filter(s?.toString().orEmpty())
+                val query = s?.toString().orEmpty()
+                if (query.isEmpty()) {
+                    getCurrentGroupFragment()?.adapter?.filter("")
+                    activeGroupFragments().forEach { frag ->
+                        val listAdapter = frag.adapter ?: return@forEach
+                        if (listAdapter.isFilterActive) listAdapter.filter("")
+                    }
+                } else {
+                    getCurrentGroupFragment()?.adapter?.filter(query)
+                }
             }
         })
         surgeSearchClose?.setOnClickListener {
@@ -621,7 +651,14 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
         val currentHidden = DataStore.hideNodeAddress
         if (lastHideNodeAddress != currentHidden) {
             lastHideNodeAddress = currentHidden
-            activeGroupFragments().forEach { it.adapter?.notifyDataSetChanged() }
+            activeGroupFragments().forEach { fragment ->
+                val listAdapter = fragment.adapter ?: return@forEach
+                if (listAdapter.isFilterActive) {
+                    listAdapter.filter(listAdapter.activeFilterQuery)
+                } else {
+                    listAdapter.notifyDataSetChanged()
+                }
+            }
         }
         updatePrivacyMaskMenuItem()
         refreshSurgeStatusHeader()
@@ -664,7 +701,14 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
         DataStore.hideNodeAddress = nextHidden
         lastHideNodeAddress = nextHidden
         updatePrivacyMaskMenuItem()
-        activeGroupFragments().forEach { it.adapter?.notifyDataSetChanged() }
+        activeGroupFragments().forEach { fragment ->
+            val listAdapter = fragment.adapter ?: return@forEach
+            if (listAdapter.isFilterActive) {
+                listAdapter.filter(listAdapter.activeFilterQuery)
+            } else {
+                listAdapter.notifyDataSetChanged()
+            }
+        }
         refreshSurgeStatusHeader()
         snackbar(
             if (nextHidden) R.string.privacy_mask_enabled_toast
@@ -698,6 +742,10 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
             bar.isVisible = false
         }
         getCurrentGroupFragment()?.adapter?.filter("")
+        activeGroupFragments().forEach { frag ->
+            val listAdapter = frag.adapter ?: return@forEach
+            if (listAdapter.isFilterActive) listAdapter.filter("")
+        }
     }
 
     /**
@@ -1382,6 +1430,26 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
         }
     }
 
+    private fun cancelActiveSingleIpProbe() {
+        ipInfoJob?.cancel()
+        ipInfoJob = null
+        val oldProbingId = probingProxyId
+        if (oldProbingId != null) {
+            probingProxyId = null
+            val refreshCard = {
+                if (isAdded) {
+                    applyTopologyOutcomeOnMain(oldProbingId, null)
+                    refreshSurgeStatusHeader()
+                }
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                refreshCard()
+            } else {
+                runOnMainDispatcher { refreshCard() }
+            }
+        }
+    }
+
     private fun requestNodeIpInfo(id: Long, isSilent: Boolean = false) {
         if (view == null || ipInfoJob?.isActive == true) return
         if (DataStore.runningTest) {
@@ -1397,20 +1465,22 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
         applyTopologyOutcomeOnMain(id, null)
         refreshSurgeStatusHeader()
         if (!isSilent && isResumed) snackbar(R.string.card_ip_probe_started).show()
-        ipInfoJob = viewLifecycleOwner.lifecycleScope.launch {
+        val launchedJob = viewLifecycleOwner.lifecycleScope.launch {
             var outcome: IpCardProbeOutcome? = null
+            var wasCancelled = false
             try {
                 outcome = withContext(Dispatchers.IO) {
                     probeAndPersistNodeIpInfo(id)
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
+                wasCancelled = true
                 throw e
             } catch (e: Exception) {
                 Logs.w(e)
             } finally {
                 if (outcome?.hasVerifiedExit == true) {
                     autoProbeFailureAt.remove(id)
-                } else {
+                } else if (!wasCancelled) {
                     recordBoundedProbeFailure(
                         cache = autoProbeFailureAt,
                         profileId = id,
@@ -1419,7 +1489,12 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                         maxEntries = MAX_AUTO_PROBE_FAILURE_CACHE_SIZE,
                     )
                 }
-                probingProxyId = null
+                if (probingProxyId == id) {
+                    probingProxyId = null
+                }
+                if (ipInfoJob === coroutineContext[Job]) {
+                    ipInfoJob = null
+                }
                 withContext(Dispatchers.Main.immediate + NonCancellable) {
                     applyTopologyOutcomeOnMain(id, outcome)
                     refreshSurgeStatusHeader()
@@ -1440,6 +1515,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                 ).show()
             }
         }
+        ipInfoJob = launchedJob
     }
 
     private data class IpCardProbeOutcome(
@@ -1497,6 +1573,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
             null
         }
 
+        val cancellation = box?.let { io.nekohasekai.sagernet.ktx.cancelPendingBoxOperationsOnCancellation(it) }
         try {
             val isBoxStarted = if (box != null) {
                 runCatching { box.start(); true }.onFailure { Logs.w(it) }.getOrDefault(false)
@@ -1533,6 +1610,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                 }
             }
         } finally {
+            cancellation?.dispose()
             runCatching { box?.close() }
         }
 
@@ -1644,6 +1722,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
             probeGroupIpInfo(force = true)
         }
         if (testToken == 0) return
+        cancelActiveSingleIpProbe()
 
         val group = DataStore.currentGroup()
         val titleText = "${group.displayName()} · ${getString(R.string.card_ip_probe_short)}"
@@ -1773,6 +1852,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
      * (such as a minimized group test on the main screen when a `select = true` picker closes).
      */
     private fun cancelOwnActiveTest() {
+        cancelActiveSingleIpProbe()
         val previous = activeTestHandle ?: return
         activeTestHandle = null
         previous.cancel(dismissDialog = true)
@@ -1787,6 +1867,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
      * Pass `false` when immediately claiming a replacement token via [DataStore.forceTestToken].
      */
     private fun cancelAllTests(releaseToken: Boolean = true) {
+        cancelActiveSingleIpProbe()
         val previous = activeTestHandle
         activeTestHandle = null
         previous?.cancel(dismissDialog = true)
@@ -1818,6 +1899,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
         if (!isAdded) return
         val preToken = acquireOrPromptTestToken(force) { retryFailedSpeedTest(force = true) }
         if (preToken == 0) return
+        cancelActiveSingleIpProbe()
         val group = DataStore.currentGroup()
         runOnDefaultDispatcher {
             val allProfiles = SagerDatabase.proxyDao.getByGroup(group.id)
@@ -1859,6 +1941,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
             }
         }
         if (testToken == 0) return
+        cancelActiveSingleIpProbe()
 
         val group = DataStore.currentGroup()
         val isSingle = targetProfile != null
@@ -2072,11 +2155,19 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                     }
                 }
                 DataStore.releaseTestToken(testToken)
-                if (isSingle && targetProfile != null && DataStore.ipProbeConsentGranted) {
-                    val refreshed = SagerDatabase.proxyDao.getById(targetProfile.id)
+                if (shouldAutoTriggerSingleSpeedTestIpProbe(
+                        isSingle = isSingle,
+                        hasTargetProfile = targetProfile != null,
+                        consentGranted = DataStore.ipProbeConsentGranted,
+                        hasFailures = failures.isNotEmpty(),
+                        hasTestFailure = testFailure != null,
+                        singleResult = singleResult,
+                    )
+                ) {
+                    val refreshed = SagerDatabase.proxyDao.getById(targetProfile!!.id)
                     if (refreshed != null && refreshed.exitIp.isBlank() && supportsCardIpProbe(refreshed)) {
                         onMainDispatcher {
-                            if (isAdded && ipInfoJob?.isActive != true) {
+                            if (isAdded && ipInfoJob?.isActive != true && !DataStore.runningTest) {
                                 requestNodeIpInfo(refreshed.id, isSilent = true)
                             }
                         }
@@ -2405,6 +2496,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
             pingTest(icmpPing, force = true)
         }
         if (testToken == 0) return
+        cancelActiveSingleIpProbe()
 
         val test = TestDialog(testToken)
         val dialog = test.builder.show()
@@ -2585,6 +2677,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
             urlTest(force = true)
         }
         if (testToken == 0) return
+        cancelActiveSingleIpProbe()
 
         val test = TestDialog(testToken)
         val dialog = test.builder.show()
@@ -2701,6 +2794,12 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
         private var groupListSnapshot: List<ProxyGroup> = emptyList()
         var groupFragments: HashMap<Long, GroupFragment> = HashMap()
 
+        private fun updateGroupTabVisibility() {
+            val hideTab = groupList.size < 2
+            tabLayout.isGone = hideTab
+            groupTabDivider?.isGone = hideTab
+        }
+
         fun reload(now: Boolean = false) {
 
             if (!select && ::groupPager.isInitialized) {
@@ -2710,7 +2809,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
             runOnDefaultDispatcher {
                 var newGroupList = ArrayList(SagerDatabase.groupDao.allGroups())
                 if (newGroupList.isEmpty()) {
-                    SagerDatabase.groupDao.createGroup(ProxyGroup(ungrouped = true))
+                    DataStore.ensureDefaultGroup()
                     newGroupList = ArrayList(SagerDatabase.groupDao.allGroups())
                 }
                 newGroupList.find { it.ungrouped }?.let {
@@ -2750,12 +2849,15 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                         if (set && selectedGroupIndex in groupList.indices) {
                             groupPager.setCurrentItem(selectedGroupIndex, false)
                         }
-                        val hideTab = groupList.size < 2
-                        tabLayout.isGone = hideTab
-                        groupTabDivider?.isGone = hideTab
+                        updateGroupTabVisibility()
                         toolbar.elevation = 0F
                         if (!select) {
                             groupPager.registerOnPageChangeCallback(updateSelectedCallback)
+                        } else {
+                            // Picker mode keeps the inline search bar visible too: re-apply
+                            // the active query when switching group tabs without mutating
+                            // the main screen's persisted selectedGroup.
+                            groupPager.registerOnPageChangeCallback(filterCurrentTabOnPageSelected)
                         }
                     }
                 }
@@ -2793,14 +2895,8 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                 if (!isAdded || view == null) return@post
                 groupList.add(group)
                 groupListSnapshot = groupList.toList()
-
-                if (groupList.any { !it.ungrouped }) tabLayout.post {
-                    if (isAdded && view != null) {
-                        tabLayout.visibility = View.VISIBLE
-                    }
-                }
-
                 notifyItemInserted(groupList.size - 1)
+                updateGroupTabVisibility()
                 tabLayout.getTabAt(groupList.size - 1)?.select()
             }
         }
@@ -2814,6 +2910,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                 groupListSnapshot = groupList.toList()
                 groupFragments.remove(groupId)
                 notifyItemRemoved(index)
+                updateGroupTabVisibility()
             }
         }
 
@@ -3176,6 +3273,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
             }
 
             var configurationIdList: MutableList<Long> = mutableListOf()
+            val allOrderedIds = ArrayList<Long>()
             val configurationList = HashMap<Long, ProxyEntity>()
 
             fun updateSpeedTestResult(profileId: Long, outcome: SpeedTestOutcome, latencyMs: Int = 0) {
@@ -3266,30 +3364,31 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
 
             private val updatedOrders = LinkedHashMap<Long, Long>()
             @Volatile
+            var activeFilterQuery: String = ""
+                private set
+            @Volatile
             var isFilterActive: Boolean = false
                 private set
 
             fun filter(name: String) {
                 if (name.isEmpty()) {
+                    activeFilterQuery = ""
                     isFilterActive = false
-                    reloadProfiles()
+                    configurationIdList.clear()
+                    configurationIdList.addAll(allOrderedIds)
+                    notifyDataSetChanged()
                     return
                 }
+                activeFilterQuery = name
                 isFilterActive = true
+                val filtered = filterOrderedProfileIds(
+                    allOrderedIds = allOrderedIds,
+                    profilesById = configurationList,
+                    query = name,
+                    hideAddress = DataStore.hideNodeAddress,
+                )
                 configurationIdList.clear()
-                val lower = name.lowercase()
-                val hideAddress = DataStore.hideNodeAddress
-                configurationIdList.addAll(configurationList.filter { (_, entity) ->
-                    if (hideAddress) {
-                        val safeTitle = AddressRedactor.beanTitle(entity.requireBean(), true)
-                        safeTitle.lowercase().contains(lower) ||
-                            entity.displayType().lowercase().contains(lower)
-                    } else {
-                        entity.displayName().lowercase().contains(lower) ||
-                            entity.displayType().lowercase().contains(lower) ||
-                            entity.displayAddress().lowercase().contains(lower)
-                    }
-                }.keys)
+                configurationIdList.addAll(filtered)
                 notifyDataSetChanged()
             }
 
@@ -3310,6 +3409,8 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                     )
                 }
                 if (moved) {
+                    allOrderedIds.clear()
+                    allOrderedIds.addAll(configurationIdList)
                     notifyItemMoved(from, to)
                 }
             }
@@ -3336,7 +3437,8 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
 
             fun remove(pos: Int) {
                 if (pos !in configurationIdList.indices) return
-                configurationIdList.removeAt(pos)
+                val removedId = configurationIdList.removeAt(pos)
+                allOrderedIds.remove(removedId)
                 notifyItemRemoved(pos)
             }
 
@@ -3345,11 +3447,21 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                 pendingUndoDeleteIds.removeAll(restoredIds)
                 for ((index, item) in actions) {
                     configurationListView.post {
-                        if (item.id in configurationIdList) return@post
                         configurationList[item.id] = item
-                        val safeIndex = index.coerceIn(0, configurationIdList.size)
-                        configurationIdList.add(safeIndex, item.id)
-                        notifyItemInserted(safeIndex)
+                        if (item.id !in allOrderedIds) {
+                            val safeAllIndex = index.coerceIn(0, allOrderedIds.size)
+                            allOrderedIds.add(safeAllIndex, item.id)
+                        }
+                        val matches = !isFilterActive || matchesProfileSearchQuery(
+                            entity = item,
+                            lowerQuery = activeFilterQuery.lowercase(),
+                            hideAddress = DataStore.hideNodeAddress,
+                        )
+                        if (matches && item.id !in configurationIdList) {
+                            val safeIndex = index.coerceIn(0, configurationIdList.size)
+                            configurationIdList.add(safeIndex, item.id)
+                            notifyItemInserted(safeIndex)
+                        }
                     }
                 }
             }
@@ -3375,22 +3487,31 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                     if (::undoManager.isInitialized) {
                         undoManager.flush()
                     }
-                    val pos = itemCount
                     configurationList[profile.id] = profile
-                    configurationIdList.add(profile.id)
-                    notifyItemInserted(pos)
+                    if (profile.id !in allOrderedIds) {
+                        allOrderedIds.add(profile.id)
+                    }
+                    val matches = !isFilterActive || matchesProfileSearchQuery(
+                        entity = profile,
+                        lowerQuery = activeFilterQuery.lowercase(),
+                        hideAddress = DataStore.hideNodeAddress,
+                    )
+                    if (matches && profile.id !in configurationIdList) {
+                        val pos = itemCount
+                        configurationIdList.add(profile.id)
+                        notifyItemInserted(pos)
+                    }
                 }
             }
 
             override suspend fun onUpdated(profile: ProxyEntity, noTraffic: Boolean) {
                 if (profile.groupId != proxyGroup.id) return
                 configurationListView.post {
-                    val index = configurationIdList.indexOf(profile.id)
-                    if (index < 0) return@post
+                    val oldProfile = configurationList[profile.id]
+                    if (oldProfile == null && profile.id !in allOrderedIds) return@post
                     if (::undoManager.isInitialized) {
                         undoManager.flush()
                     }
-                    val oldProfile = configurationList[profile.id]
                     // WHY: Preserve live rx/tx counters directly on the new entity before binding
                     // instead of scheduling a second TrafficData callback that could re-bind a
                     // recycled or not-yet-swapped holder.entity with stale fields.
@@ -3399,12 +3520,40 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                         profile.tx = oldProfile.tx
                     }
                     configurationList[profile.id] = profile
-                    val holder = layoutManager.findViewByPosition(index)
-                        ?.let { configurationListView.getChildViewHolder(it) } as? ConfigurationHolder
-                    if (holder != null && holder.entity.id == profile.id) {
-                        holder.bind(profile)
-                    } else {
-                        notifyItemChanged(index)
+                    val index = configurationIdList.indexOf(profile.id)
+                    if (index >= 0) {
+                        if (isFilterActive && !matchesProfileSearchQuery(
+                                entity = profile,
+                                lowerQuery = activeFilterQuery.lowercase(),
+                                hideAddress = DataStore.hideNodeAddress,
+                            )
+                        ) {
+                            configurationIdList.removeAt(index)
+                            notifyItemRemoved(index)
+                        } else {
+                            val holder = layoutManager.findViewByPosition(index)
+                                ?.let { configurationListView.getChildViewHolder(it) } as? ConfigurationHolder
+                            if (holder != null && holder.entity.id == profile.id) {
+                                holder.bind(profile)
+                            } else {
+                                notifyItemChanged(index)
+                            }
+                        }
+                    } else if (isFilterActive && profile.id in allOrderedIds && matchesProfileSearchQuery(
+                            entity = profile,
+                            lowerQuery = activeFilterQuery.lowercase(),
+                            hideAddress = DataStore.hideNodeAddress,
+                        )
+                    ) {
+                        val filtered = filterOrderedProfileIds(
+                            allOrderedIds = allOrderedIds,
+                            profilesById = configurationList,
+                            query = activeFilterQuery,
+                            hideAddress = DataStore.hideNodeAddress,
+                        )
+                        configurationIdList.clear()
+                        configurationIdList.addAll(filtered)
+                        notifyDataSetChanged()
                     }
                 }
             }
@@ -3413,13 +3562,13 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                 try {
                     onMainDispatcher {
                         if (!isAdded) return@onMainDispatcher
-                        val index = configurationIdList.indexOf(data.id)
-                        if (index < 0) return@onMainDispatcher
                         val latestEntity = configurationList[data.id]
                         if (latestEntity != null) {
                             latestEntity.rx = data.rx
                             latestEntity.tx = data.tx
                         }
+                        val index = configurationIdList.indexOf(data.id)
+                        if (index < 0) return@onMainDispatcher
                         val holder = layoutManager.findViewByPosition(index)
                             ?.let { configurationListView.getChildViewHolder(it) } as? ConfigurationHolder
                         if (holder != null && holder.entity.id == data.id) {
@@ -3434,11 +3583,13 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
             override suspend fun onRemoved(groupId: Long, profileId: Long) {
                 if (groupId != proxyGroup.id) return
                 configurationListView.post {
-                    val index = configurationIdList.indexOf(profileId)
-                    if (index < 0) return@post
-                    configurationIdList.removeAt(index)
+                    allOrderedIds.remove(profileId)
                     configurationList.remove(profileId)
-                    notifyItemRemoved(index)
+                    val index = configurationIdList.indexOf(profileId)
+                    if (index >= 0) {
+                        configurationIdList.removeAt(index)
+                        notifyItemRemoved(index)
+                    }
                 }
             }
 
@@ -3484,25 +3635,47 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
 
                 val newProfileMap = newProfiles.associateBy { it.id }
                 val newProfileIds = newProfiles.map { it.id }
-
-                var selectedProfileIndex = -1
-
-                if (selected) {
-                    val selectedProxy = selectedItem?.id ?: DataStore.selectedProxy
-                    selectedProfileIndex = newProfileIds.indexOf(selectedProxy)
+                val selectedProxyId = if (selected) {
+                    selectedItem?.id ?: DataStore.selectedProxy
+                } else {
+                    0L
                 }
 
                 configurationListView.post {
-                    isFilterActive = false
+                    allOrderedIds.clear()
+                    allOrderedIds.addAll(newProfileIds)
                     configurationList.clear()
                     configurationList.putAll(newProfileMap)
+
+                    val parentSearchInput = (parentFragment as? ConfigurationFragment)
+                        ?.surgeSearchInput
+                    val effectiveQuery = parentSearchInput?.text?.toString() ?: activeFilterQuery
+                    activeFilterQuery = effectiveQuery
+                    isFilterActive = effectiveQuery.isNotEmpty()
+
                     configurationIdList.clear()
-                    configurationIdList.addAll(newProfileIds)
+                    if (isFilterActive) {
+                        configurationIdList.addAll(
+                            filterOrderedProfileIds(
+                                allOrderedIds = allOrderedIds,
+                                profilesById = configurationList,
+                                query = effectiveQuery,
+                                hideAddress = DataStore.hideNodeAddress,
+                            )
+                        )
+                    } else {
+                        configurationIdList.addAll(allOrderedIds)
+                    }
                     notifyDataSetChanged()
 
+                    val selectedProfileIndex = if (selected && selectedProxyId != 0L) {
+                        configurationIdList.indexOf(selectedProxyId)
+                    } else {
+                        -1
+                    }
                     if (selectedProfileIndex != -1) {
                         configurationListView.scrollTo(selectedProfileIndex, true)
-                    } else if (newProfiles.isNotEmpty()) {
+                    } else if (configurationIdList.isNotEmpty()) {
                         configurationListView.scrollTo(0, true)
                     }
                 }
@@ -4112,4 +4285,54 @@ internal class CoalescingProfileReloadCoordinator {
             }
         }
     }
+}
+
+internal fun filterOrderedProfileIds(
+    allOrderedIds: List<Long>,
+    profilesById: Map<Long, ProxyEntity>,
+    query: String,
+    hideAddress: Boolean,
+    matchesQuery: (ProxyEntity, String, Boolean) -> Boolean = ::matchesProfileSearchQuery,
+): List<Long> {
+    if (query.isEmpty()) return ArrayList(allOrderedIds)
+    val lower = query.lowercase()
+    val result = ArrayList<Long>(allOrderedIds.size)
+    for (id in allOrderedIds) {
+        val entity = profilesById[id] ?: continue
+        if (matchesQuery(entity, lower, hideAddress)) {
+            result.add(id)
+        }
+    }
+    return result
+}
+
+internal fun matchesProfileSearchQuery(
+    entity: ProxyEntity,
+    lowerQuery: String,
+    hideAddress: Boolean,
+): Boolean {
+    if (lowerQuery.isEmpty()) return true
+    return if (hideAddress) {
+        val safeTitle = AddressRedactor.beanTitle(entity.requireBean(), true)
+        safeTitle.lowercase().contains(lowerQuery) ||
+            entity.displayType().lowercase().contains(lowerQuery)
+    } else {
+        entity.displayName().lowercase().contains(lowerQuery) ||
+            entity.displayType().lowercase().contains(lowerQuery) ||
+            entity.displayAddress().lowercase().contains(lowerQuery)
+    }
+}
+
+internal fun shouldAutoTriggerSingleSpeedTestIpProbe(
+    isSingle: Boolean,
+    hasTargetProfile: Boolean,
+    consentGranted: Boolean,
+    hasFailures: Boolean,
+    hasTestFailure: Boolean,
+    singleResult: SpeedTestSnapshot?,
+): Boolean {
+    if (!isSingle || !hasTargetProfile || !consentGranted) return false
+    if (hasFailures || hasTestFailure) return false
+    val result = singleResult ?: return false
+    return result.done && !result.cancelled && result.error.isNullOrBlank()
 }

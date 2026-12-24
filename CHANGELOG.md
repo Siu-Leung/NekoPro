@@ -2,6 +2,66 @@
 
 本文件归档 **NekoPro** 历次版本的完整改动日志。当前最新正式版说明亦可参见 [`README.md`](README.md)。
 
+### v1.5.10 正式版改动日志 (2026-12-24)
+
+> 基于 v1.5.10 候选版回归结果。`VERSION_CODE=104`（APK `versionCode=520`）。与旧版保持相同包名及签名，支持原地升级。
+
+- **内核与传输**：保留 sing-box v1.14.10 与 Mieru v3.41.0；修复 MASQUE L4 断连重拨、XHTTP 正常关闭丢尾包、共享连接池的在途拨号回收、FakeIP 单族切换与 TCP Fast Open 期限。
+- **规则与应用**：空屏蔽规则不再扩大匹配范围；保留合法自定义条件与逻辑子规则，恢复纯域名屏蔽的 DNS 应答。修正连续节点选择、嵌套测速地址、IP 探测取消和 Clash API 无效模式返回值。
+- **发布验证**：增加入站 XHTTP、回环协议、全 APK DEX 检查及从 RC3 的同签名覆盖升级。真机测试使用隔离副本与原有节点，保持日用数据不变。详见 [审计修复与验收](docs/rc3-audit-remediation.md)。
+
+### v1.5.10-rc4 预览版改动日志 (2026-12-24)
+
+> 基于 RC3 的两轮独立审计修复；APK `versionCode` 为 515。不替换正式版。
+
+- 修正 MASQUE、XHTTP、共享连接池、FakeIP、TFO 的生命周期与数据一致性。
+- 修正路由条件、屏蔽 DNS 派生、过期节点快切、嵌套测速和 IP 探测取消；Clash API 无效模式明确返错。
+- 扩大协议集成与 APK DEX 检查。逐项见 [审计修复与验收](docs/rc3-audit-remediation.md)。
+
+### v1.5.10-rc3 预览版改动日志 (2026-12-24)
+
+> 本版本基于 `v1.5.10-rc2` 的独立二次复核结果（源码、字节码与配对实测交叉核验）继续收口，修正了 rc2 复核中残留的可达性缺陷，并对误报项不做破坏性改动。`nb4a.properties` `VERSION_CODE=102`（APK `versionCode` 为 `102×5=510`）。
+
+- **跨源重定向与 SOCKS5 防泄露收口（修正 `A-09` 残余边界）**：修复 `queryDNSOverSocks5` 在远端 `1.1.1.1:53` 黑洞时耗尽单一 5s 预算导致次选 `8.8.8.8` 零尝试、`ctx` 超时被误标为本地 SOCKS5 失联（`errFailConnectSocks5`）的问题——现在区分本地监听器不可达与调用方超时/远端失败，并为每个 DNS 服务器分配独立子预算；`TrySocks5` 在跨源重定向路径下若解析经本地代理成功但代理 CONNECT 失败，直接 fail-closed 返回错误，不再回退 OS DNS 直连或 `doH3Direct()`（仅保留初始请求或本地监听器确认死亡时的既有回退策略）。
+- **订阅自定义 JSON 出站安全清洗**：对订阅导入的 sing-box JSON 出站（`outbounds` / `endpoints`）递归剥离本地文件路径/目录类字段（`certificate_path`、`private_key_path`、`config_path`、`state_directory` 等 23 项），防止恶意订阅指定读取或写入 App 私有目录文件（包括 `no_backup` 下的 `clash_api.secret`）；精确按完整键名匹配，**不影响 WebSocket / HTTPUpgrade 的 `path`**。
+- **共享连接池与 Mieru / MASQUE 桥接稳定性（`ProxyPool` / `A-04` / `A-24`）**：
+  - `ProxyPool` 新增 `inFlight` 在途握手计数与优雅退役延迟取消：当 `CloseIdle()` / 未引用清理触发时，只标记代际退役并放入 draining，不再立即 `cancel()` 掐断正在握手的连接上下文，也不会在 `FinishStream` 时把优雅退役中的合法连接错杀为 `net.ErrClosed`；所有在途拨号与已建流归零后再异步关闭旧底层实例。同时修正 `recordHandshakeLocked` 在代际已退役时仍写当前池状态的问题。
+  - **Mieru `mieruEarlyConn` 超时分类与 TOCTOU 修复**：增加 `deadlineFired` 原子标记，统一在锁内判定 `localClosed` 与超时原因——本地 `Close()` 一律返回 `net.ErrClosed` 且不触发失败上报；非本地关闭的读超时（无论是 mieru Session 的 `"TIMEOUT"`、通用 socket 的小写 `"i/o timeout"` 还是内部 timer `abort()`）100% 确定性包装为 `ErrMieruHandshakeFailure + context.DeadlineExceeded` 并触发失败上报，消除原先 17.5% 概率丢失哨兵导致死链不轮换与测试 flaky 的竞态（修复后本地 30 个独立进程与 100 次连跑全部通过）。
+  - **MASQUE `h3-l4proxy` `L4Client` 连接隔离**：不再因单流 `OpenRequestStream` 超时、本地 ctx 取消或单流 `RST_STREAM` 关闭共享的底层 HTTP/3 `clientConn`（仅在底层 QUIC 连接 `Context().Err() != nil` 真正死亡时才按指针精确清理缓存）；`dialConn` 复用缓存前检查连接存活并消除并发重复建连竞态，避免误杀同节点全部并发流及服务端空闲关连后首次拨号必失败。
+- **DNS、FakeIP 与资源生命周期修复（`A-16` / `A-25` / `A-17`）**：
+  - FakeIP 仅在地址段本身变更（`rangeChanged`）时才重置全部游标与持久化记录；单独禁用后重新开启 IPv6（或 IPv4）时保留另一地址族未变动的映射与游标，杜绝重绕游标后新域名抢占旧域名 FakeIP 引发跨站连接串号。
+  - `fallback` DNS 移除 `250ms` `fallbackMinimumAttempt` 下限（避免在 250–500ms 剩余预算下饿死后续健康备用成员），改为均分剩余预算并仅在非末位成员剩余预算不足 20ms 时 fail-fast。
+  - `SpeedTestSession` 将可能阻塞的 `box.Start()` 放入独立生命周期 goroutine 执行，`Close()` 等待 `<-s.done` 增加 5s 有界超时兜底，防止 `box.Start()` 卡在不响应 `ctx` 的组件（如 JNI `OpenTun`）时永久死锁调用线程。
+  - Mihomo `PacketUpWriter` 在 `writeMu` 内仅摘取待发缓冲，`RoundTrip` 网络发送移到锁外并通过 `sendMu` 串行化保证序号顺序；`Close()` 第一时间在锁内原子置 `closed` 并唤醒等待者，杜绝 `Close` 超时后与 `Write` 交错导致的静默丢数据及持锁网络 I/O 卡顿。
+- **路由、旧系统分应用与代理传输细节（`A-01` / `A-20` / `A-26`）**：
+  - 重构 `reconcileUserRouteRule`：改为**一次性合并** `ruleObj` 与自定义 JSON 为最终 `Map` 后写入 `_hack_config_map`（并清空 `_hack_custom_config`，彻底消除序列化时的二次盲 merge 覆盖）；按 sing-box 1.14.10 严格 `RuleAction` 各动作白名单字段清洗（非 `route` 动作移除非法 `outbound`/`sniff_override_destination` 等冲突键、`outbound` 仅允许非空字符串并拒绝对 `route` 动作输出空 `outbound`、`route-options` 空配置与互斥项自动收敛）。
+  - Android 5–9 `procfs` 分应用路由查找现在使用目标地址端口过滤 `rem_address`、排除 `TIME_WAIT`/`CLOSE`/`LISTEN` 状态行，且在本地通配端口匹配到多个不同 UID 时返回歧义 `-1` 而非盲猜第一行，杜绝把其他 App 残留连接的归属错配给当前连接。
+  - Clash API `/group/{name}/delay`：显式传入 `?url=` 时不再对 `URLTest` 组静默改用组内 `g.link`（仅在未指定 `testURL` 时才回退调用组自身 `URLTest`）；内置面板静态服务新增 `X-Content-Type-Options`、`Referrer-Policy` 与 CSP 安全响应头。
+- **XHTTP / TFO / 客户端本地细节修复**：
+  - Mihomo `xhttp.Conn` 的 `SetReadDeadline` / `SetWriteDeadline` / `SetDeadline` 改为返回 `nil` 的非破坏性空操作（配合 `NeedAdditionalReadDeadline`），不再向标准 `net/http`、mux 或客户端 TLS 写关闭路径返回 `EINVAL`（修复 CI 未覆盖的 `listener/inbound` `TestInboundVless_XHTTP` 失败）。
+  - `tfo.go` `slowOpenConn` 在底层 TCP 连接建立前缓存 `SetDeadline`/`SetReadDeadline`/`SetWriteDeadline` 并返回 `nil`，建连完成后立即应用缓存的 deadline，不再返回 `EINVAL` 丢超时设置。
+  - 节点选择器（`select=true`）切分组 Tab 后立即对当前可见 Tab 应用搜索过滤（原先只过滤持久化的初始 `selectedGroup`）；单节点 IP 探测协程取消时立即关闭临时测试 `BoxInstance`，加快打断阻塞中的原生探测。
+  - `TrafficLooper` 内存持久化去重水位移至 `withTransaction` 成功提交后再更新，事务回滚时不再丢失已回滚的字节计数（下个周期自动重试）；插件 TOFU 证书校验支持 Android v3 签名证书 lineage 包含关系滚动更新（作者正常轮换密钥不再误拒）；导出日志脱敏补齐带引号 `private_key="..."`、`auth=`、逗号后 `token=`、`server_password` 及无 scheme `user:pass@` 口令遮蔽；CI 发布步骤显式设置 `overwrite_files: false` 防覆盖已发布 Release 资产。
+- **构建工具链固定修正（`init.sh`）**：移除 `init.sh` 中的 `gomobile init` 调用（该命令在内部忽略 `GOBIND` 并执行 `go install golang.org/x/mobile/cmd/gobind@latest`，违背 commit 固定原则），改为编译固定 commit `17d6af34` 的 `gomobile-matsuri` / `gobind-matsuri` 后用 `go version -m` 强制校验二进制模块版本包含固定 commit。注：经复核确认原 `build.sh` 本就通过 `GOBIND=gobind-matsuri` 使用固定 commit 生成胶水，本次修正旨在消除构建环境残留未固定工具与脚本自相矛盾的问题。
+- **明确不做改动的复核项（避免破坏既有设计）**：不为 STUN 测试 socket 加 `protect()`（STUN 本应按 TUN 内当前路由规则测量对应出站链路的 NAT 行为，强行 `protect` 会绕过 VPN 并向 STUN 服务器暴露物理公网 IP）；不改动 `mihomo` 原生 TUIC ECH 与 `CustomCAOnly` 子分支（NekoPro 常规 TUIC 走 sing-box 原生，桥接 `vless_xhttp` 不映射 ShadowTLS/Restls 子选项，均不可达）。
+
+### v1.5.10-rc2 预览版改动日志 (2026-12-23)
+
+- **`sing-box 1.14.10` 严格规则兼容与配置链路修复（`A-01` / `A-12`）**：修复自定义路由规则 JSON（`rule.config` 声明 `route-options` / `reject` / `hijack-dns` / `sniff` / `resolve` 或覆盖 `outbound`）时残留默认 `outbound` / `action: "reject"` 导致 `1.14.10` 严格解析启动失败的回归；修复 `Hysteria v1 FakeTCP` / `NekoBean` 作为链式出口跳时 `pastInboundTag` 未初始化崩溃。
+- **Go 双内核连接、DNS 与协议栈修复（`A-02` / `A-03` / `A-04` / `A-14` / `A-15` / `A-16` / `A-24` / `A-25` / `A-26`）**：修复 `v2rayquic` / `v2raygrpc` 首次切网 `InterfaceUpdated` 后永久 `net.ErrClosed` 变砖；为 `masque` / `vless_xhttp` / `anytls` 补齐活跃流引用计数，防止切组或 `CloseIdleConnections` 硬杀进行中的连接及未引用节点探测泄漏；DoQ 读写超时透传 `ctx.Err()` 并优雅退役黑洞 QUIC 连接；修复并发切节点 `registerInterrupt` 失败时的 `trafficcontrol` 僵尸连接泄漏、跨会话 FakeIP 地址段禁用重开越界缓存、`fallback` DNS 未引用时误 `Reset()` 共享成员、Mieru `HANDSHAKE_NO_WAIT` 本地提前关闭误轮换健康 mux、Clash API `/group/{name}/delay` 嵌套组 `direct` SSRF 校验遗漏，以及 `sing-box` REALITY 证书签名改为常量时间 `hmac.Equal`。
+- **`libcore` 跨层边界、启动与旧系统分应用路由（`A-08` / `A-09` / `A-13` / `A-17` / `A-20` / `A-27`）**：统一 Android 10+ 本地 DNS 的 VPN 物理网缺失哨兵（`-1L`），消除 UI 测速切网期间向 `tun0`/FakeIP 的 DNS 泄露，同时放行仅代理模式（`ProxyService`）与第三方 VPN/局域网共存时的本地 DNS；`queryDNSOverSocks5` 区分本地 SOCKS5 握手失联与远端 `1.1.1.1:53` 失败，确保自动回退 `8.8.8.8:53` 且不触发 `TrySocks5` 直连泄露；`InitCore` 先初始化日志再异步解压资产（消除主线程跨进程 `flock` 阻塞）；`SpeedTestSession` 取消/关闭时即时打断阻塞中的 `box.Start()`；`procfs` 补齐双栈 `::ffff:` 与通配符 UDP 查找以修复 Android 5–9 分应用路由；保留服务上下文修复 `ResetAllConnections(false)`。
+- **Android `:bg` 服务生命周期、订阅、流量与 UI 调度（`A-05` / `A-06` / `A-07` / `A-10` / `A-11` / `A-18` / `A-19` / `A-21` / `A-22` / `A-23` / `A-28` / `A-29` / `A-30`）**：阻止 `Stopping`/已停止状态收到 `RELOAD` 时复活用户主动停止的服务并处理 Android 12–15 前台异常；加锁同步 `BoxInstance` 创建/关闭与 `VpnService.startProcesses` 销毁回滚，并在 `stopRunner` 等待前主动中断阻塞启动；消除 `TileService` `bindService` 失败时的同步无限递归 `StackOverflowError`；`TrafficLooper` 引入脏标记按增量广播并在单事务内批量落盘；修复订阅端点指纹匹配的纯改名节点被 `AbstractBean.equals` 丢弃及自定义 JSON 破坏指纹匹配；串行化 Doze 休眠唤醒、修复在线切换 VPN↔Proxy 重启目标与 `:bg` `Executable.killAll` 误杀 UI 测速插件；修复节点搜索乱序/主线程查库/被刷新覆盖、单节点 IP 探测与测速并发冲突、全局自定义配置修改重载提示及关于页重复版本前缀（`VERSION_CODE=101`）。
+
+### v1.5.10-rc1 预览版改动日志 (2026-12-22)
+
+- **核心升级 `sing-box 1.14.8 → 1.14.10`（同一稳定分支的补丁版本，配置格式不变）**：合入上游 62 个修复提交，包括 TUN TCP/NAT 连接泄漏与端口耗尽、deadline 定时器导致连接无法释放、全局 logger 驻留、v2ray H2 / gRPC-lite 拨号 goroutine 泄漏与空消息读取、UDP/QUIC 嗅探资源耗尽、WireGuard 被误识别为 BitTorrent、IPv6 `tcp_multi_path` 与 SOCKS5 UDP 中继；同步 `sing-tun` / `sing-quic` / `sing-shadowsocks` / `wireguard-go` 等依赖。路由与 DNS 规则动作开始拒绝未知字段，NekoPro 的 `sniff_override_destination` 补丁已保留并验证。
+- **外部 UI 下载安全**：在 NekoPro 已有的路径穿越/符号链接/体积限制之上，额外合入上游 `filepath.IsLocal` 校验；保留 `sing-anytls v0.0.13`（上游仍为 v0.0.11）与 NekoPro 的缓存数据库锁与损坏恢复逻辑。
+- **Mieru `v3.40.0 → v3.41.0`**：修复 UDP 会话关闭时的数据丢失，优化 UDP 重传与 TCP 分片模式（客户端兼容性不变）。
+- **Mihomo WSS + ECH**：合入上游 `39a03b84`，使用 ECH 时不再改写外层 ClientHello 的 ALPN，仅在 ECH 内层使用 `http/1.1`，指纹更接近真实浏览器。
+- **内置资产**：MetaCubeXD 更新至 `v1.281.0`（保留本机回环 `config.js`），Yacd-meta 更新至 `v0.9.0`（`gh-pages@4ca0ede7`，含两项连接列表显示修复）；`sing-geosite` 更新至 `20261220104844`。
+- **libcore 适配**：实现 sing-box 1.14.10 新增的平台接口；新版 `sing-tun` 会在 VpnService TUN 描述符上探测 `TUNGETIFF` 以自动启用卸载（已核对 Android 8–9 允许应用对 TUN 执行全部 ioctl，Android 10+ 显式放行 `TUNGETIFF`），单元测试改用桩设备。
+- **发布验证**：CI 覆盖升级基线改为上一正式版 `v1.5.9`（另保留 `v1.2.2` / `v1.5.1`）；`VERSION_CODE=100`。
+
 ### v1.5.9 正式版改动日志
 
 - **纯蜂窝网与切节点稳定性**：将 `:bg` 服务的冷启动、切节点与 Doze 休眠唤醒重活全面移至后台 IO 线程，`DefaultNetworkListener` 改用独立 `HandlerThread` 并在建 TUN 前后主动探测同步底层物理网络；重载改为就地保留前台通知以消除 Android 12–15 后台拉起异常，修复快速连续切节点及异步回声导致的选择覆写与卡死。

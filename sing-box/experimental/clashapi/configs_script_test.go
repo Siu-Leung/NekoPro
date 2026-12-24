@@ -90,6 +90,17 @@ func TestPatchConfigsAllowsModeAndRejectsUnsupportedKeys(t *testing.T) {
 		t.Fatalf("mode mutated by rejected mixed PATCH: got %q, want Global", got)
 	}
 
+	for _, invalidMode := range []string{"bogus", ""} {
+		t.Run("rejects unsupported mode "+invalidMode, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPatch, "/", strings.NewReader(`{"mode":"`+invalidMode+`"}`))
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest || srv.clashMode.Mode() != "Global" {
+				t.Fatalf("status=%d mode=%q, want 400 and unchanged Global", rec.Code, srv.clashMode.Mode())
+			}
+		})
+	}
+
 	malformedPayloads := []string{
 		`null`,
 		`[]`,
