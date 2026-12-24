@@ -39,3 +39,10 @@
 - 节点切换 JVM 配对：正常、乱序均保留最后一次选择。12 组路由 JVM 输出经 sing-box 严格解析及实际规则构造，无解析或构造错误。该夹具不等同于完整 Router 或 VPN 启动。
 - DEX 全类扫描重验四个已发布 RC3 包，每包 5,339 个类，均未检出受检旧系统不兼容引用。`actionlint`、`git diff --check` 通过。
 - `sing-box/test` 的四个协议用例本身通过，但模块退出时 `goleak` 报告 `sing-tun` netlink 监视 goroutine 未退出。原版 RC3 同环境同命令亦复现。未屏蔽泄漏检查，不将该步骤计为通过；完整 GitHub Actions、Android 构建及真机仍未验收。
+
+### 发布前复验
+
+- 原生 netlink 不是回环协议用例的测试对象，改为仅在这些测试实例注册无接口发现的测试平台，生产实现不变。保留 `goleak` 检查，唯一例外是已确认随 mihomo 日志包初始化并随进程退出的常驻 observable。同一门禁在本地连跑三轮，ECH、uTLS、Trojan 和 HTTPUpgrade（包括 VMess / Trojan 子项）均通过，测试进程正常退出。
+- 候选分支的 Go、Android 发版构建、JUnit、Lint 和四 ABI 检查均通过。Linux 沙箱的本地执行与官方 CI 互为对照。
+- Android 16 / arm64 真机：将旧节点库复制至隔离测试包（831 条，SQLite 完整性正常），测试前清除日志并临时停用 BFK 接管。三条原有节点（Trojan ×2、Shadowsocks ×1）的 VPN 和 SOCKS 路径均返回 HTTPS 204，TUN 收发计数同步增长；其余未通过的节点不视为已验证。测试包无新增崩溃，BFK 的 IPv4/IPv6 接管规则在测试后恢复。
+- 正式候选使用签名预验工作流出包，不在此阶段创建 Release。发布门禁包含 API 24 VPN 冒烟、API 35 覆盖升级、签名和四 ABI 校验。真机隔离包与正式签名包的结果分别记录。
