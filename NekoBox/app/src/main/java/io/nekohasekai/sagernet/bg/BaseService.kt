@@ -16,6 +16,9 @@ import io.nekohasekai.sagernet.bg.proto.testBudget
 import io.nekohasekai.sagernet.bg.proto.ProxyInstance
 import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.database.ProxyEntity
+import io.nekohasekai.sagernet.database.preference.PublicDatabase
+import io.nekohasekai.sagernet.fmt.resolveChainHops
+import moe.matsuri.nb4a.proxy.config.ConfigBean
 import io.nekohasekai.sagernet.database.SagerDatabase
 import io.nekohasekai.sagernet.ktx.*
 import io.nekohasekai.sagernet.plugin.PluginManager
@@ -322,6 +325,7 @@ class BaseService {
                 }
                 val s = data.state
                 val initialProxy = data.proxy
+                val initialGeneration = data.generation
                 Logs.d("reload($reason) state=$s active=${initialProxy?.activeProfileId ?: 0L} selected=$selectedInStore")
                 if (!ReloadDecision.requiresFullRebuild(reason) && reason is ReloadReason.SelectorOnly) {
                     var targetProxyRef: ProxyInstance? = null
@@ -405,6 +409,13 @@ class BaseService {
                                 Logs.d("Drop superseded SelectorOnly reload for profile ${reason.profileId}")
                                 return@launch
                             }
+                            val active = data.proxy
+                            if (s == State.Connected && (initialProxy !== active ||
+                                initialGeneration != data.generation || data.state != State.Connected)
+                            ) return@launch
+                            if (data.state == State.Connected && active != null &&
+                                !preflightSelectorRestart(active, reason.profileId, requestSeq)
+                            ) return@launch
                             Logs.d("SelectorOnly falling back to full reload for profile ${reason.profileId}")
                         }
                     }
@@ -422,6 +433,62 @@ class BaseService {
                     else -> Logs.w("Illegal state $currentState when invoking use")
                 }
             }
+        }
+
+        // Do not allocate a second native core or stop A to discover that B no longer exists.
+        // Reuse the builder's chain semantics, including its full-custom-config root exception.
+        private suspend fun preflightSelectorRestart(active: ProxyInstance, requested: Long, seq: Long): Boolean {
+            val generation = data.generation
+            val activeId = active.activeProfileId
+            fun current() = data.generation == generation && data.state == State.Connected &&
+                data.proxy === active && active.activeProfileId == activeId &&
+                data.uiSwitchSeq.get() == seq && !data.stoppingForShutdown
+            return permitSelectorRestart(::current, inspect = {
+                withContext(Dispatchers.IO) {
+                    SagerDatabase.instance.runInTransaction<SelectorTargetCheck> {
+                        checkSelectorTarget({ SagerDatabase.proxyDao.getById(requested) }) { target ->
+                            val bean = target.requireBean()
+                            if (bean is ConfigBean && bean.type == 0) {
+                                check(!bean.config.isNullOrBlank())
+                            } else {
+                                val group = SagerDatabase.groupDao.getById(target.groupId)
+                                resolveChainHops(
+                                    root = target,
+                                    lookupEntities = { ids -> SagerDatabase.proxyDao.getEntities(ids).associateBy { it.id } },
+                                    frontProxyId = group?.frontProxy ?: -1L,
+                                    landingProxyId = group?.landingProxy ?: -1L,
+                                    onWarning = {}, // only report the category, not user-defined node names
+                                )
+                            }
+                        }
+                    }
+                }
+            }, keepActive = { problem ->
+                if (data.pendingReloadProfileId == requested) data.pendingReloadProfileId = 0L
+                val repaired = try {
+                    withContext(Dispatchers.IO) {
+                        PublicDatabase.instance.runInTransaction<Boolean> {
+                            current() && repairRejectedSelection(requested, activeId, DataStore.selectedProxy) {
+                                DataStore.selectedProxy = it
+                            }
+                        }
+                    }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    Logs.w("Unable to restore selection after rejected switch")
+                    false
+                }
+                if (current() && repaired) {
+                    data.binder.broadcast { it.cbSelectorUpdate(activeId) }
+                    if (current()) {
+                        Logs.w("Rejected SelectorOnly before restart: profile=$requested check=$problem")
+                        val message = if (problem == SelectorTargetCheck.MISSING) R.string.profile_empty
+                            else R.string.selector_target_not_ready
+                        Toast.makeText(this@Interface as Context, message, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            })
         }
 
         suspend fun startProcesses() {
@@ -776,6 +843,8 @@ class BaseService {
             this as Context
             data.changeState(State.Connecting)
             val startGeneration = ++data.generation
+            fun ownsStartup() = ownsStartOutcome(startGeneration, data.generation,
+                data.state == State.Connecting || data.state == State.Connected)
             val connectingJob = data.serviceScope.launch(start = CoroutineStart.LAZY) {
                 try {
                     check(serviceTeardown.awaitIdle()) { getString(R.string.service_previous_session_stopping) }
@@ -790,6 +859,7 @@ class BaseService {
                         }
                         SagerDatabase.proxyDao.getById(targetId)
                     }
+                    if (!ownsStartup()) return@launch
                     if (profile == null) { // gracefully shutdown: https://stackoverflow.com/q/47337857/2245107
                         stopRunner(false, getString(R.string.profile_empty))
                         return@launch
@@ -838,13 +908,16 @@ class BaseService {
                     lateInit()
                 } catch (_: CancellationException) { // if the job was cancelled, it is canceller's responsibility to call stopRunner
                 } catch (_: UnknownHostException) {
+                    if (!ownsStartup()) return@launch
                     stopRunner(false, getString(R.string.invalid_server))
                 } catch (e: PluginManager.PluginNotFoundException) {
+                    if (!ownsStartup()) return@launch
                     Toast.makeText(this@Interface, e.readableMessage, Toast.LENGTH_SHORT).show()
                     Logs.w(e)
                     data.binder.missingPlugin(e.plugin)
                     stopRunner(false, null)
                 } catch (exc: Throwable) {
+                    if (!ownsStartup()) return@launch
                     val sanitized = Protocols.sanitizeErrorMessage(exc.readableMessage)
                     if (exc.javaClass.name.endsWith("proxyerror")) {
                         // error from golang

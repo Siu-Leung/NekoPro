@@ -686,4 +686,5 @@
     <string name="direct_dns_system_fallback_sum">加密直连 DNS 不可达时自动回退到本地/运营商 DNS（可提升纯蜂窝网可靠性，但回退时为明文查询）。</string>
     <string name="group_missing_chain_proxy">⚠ 前置/落地代理已失效，请重新配置分组</string>
     <string name="dangling_chain_proxy_warning">提示：已删除节点仍被以下分组引用为前置/落地代理：%1$s</string>
+    <string name="selector_target_not_ready">无法切换：请检查目标节点及其代理链。当前节点保持连接。</string>
 </resources>

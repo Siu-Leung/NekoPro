@@ -352,12 +352,12 @@ object RawUpdater : GroupUpdater() {
      * @return Pair of `(rawConfigText, winningUserAgent)`.
      */
     internal suspend fun fetchSubscriptionConfigText(
-        link: String,
+        fetchPlan: SubscriptionFetchPlan,
         userAgents: List<String> = DNS_CANDIDATE_USER_AGENTS,
-        forceProxy: Boolean = DataStore.serviceState.connected,
         customUserAgent: String? = null,
     ): Pair<String, String> {
         currentCoroutineContext().ensureActive()
+        val link = fetchPlan.link
         if (link.startsWith("content://")) {
             return readSubscriptionFile(link) to "content-uri"
         }
@@ -370,6 +370,9 @@ object RawUpdater : GroupUpdater() {
             add("sing-box/1.14.0")
         }.distinct()
 
+        val forceProxy = fetchPlan.forceProxyForDownload(
+            io.nekohasekai.sagernet.bg.ServiceStateObserver::awaitReadyForRequest,
+        )
         var fallbackBody: Pair<String, String>? = null
         var lastError: Exception? = null
         for (userAgent in effectiveUserAgents) {
@@ -455,7 +458,8 @@ object RawUpdater : GroupUpdater() {
         proxyGroup: ProxyGroup,
         subscription: SubscriptionBean,
         userInterface: GroupManager.Interface?,
-        byUser: Boolean
+        byUser: Boolean,
+        fetchPlan: SubscriptionFetchPlan,
     ) {
         // Capture pre-download edit revision token once up front so local-edit evaluation and
         // post-download CAS compare the exact same snapshot without a TOCTOU window.
@@ -475,7 +479,10 @@ object RawUpdater : GroupUpdater() {
                 return
             }
         }
-        val link = subscription.link.orEmpty()
+        check(fetchPlan.matches(subscription.link.orEmpty(), subscription.updateWhenConnectedOnly == true)) {
+            "Subscription source or transport policy changed; retry the update"
+        }
+        val link = fetchPlan.link
         val requireAdoptedDns = proxyGroup.requiresNodeDnsAdoption()
         var adoptedNodeDnsCandidate: List<String> = emptyList()
         var proxies: List<AbstractBean>
@@ -534,8 +541,9 @@ object RawUpdater : GroupUpdater() {
             var lastDisposition = ""
             proxies = emptyList()
 
-            val forceProxy = io.nekohasekai.sagernet.bg.ServiceStateObserver.awaitReadyForRequest() ||
-                (!byUser && subscription.updateWhenConnectedOnly == true)
+            val forceProxy = fetchPlan.forceProxyForDownload(
+                io.nekohasekai.sagernet.bg.ServiceStateObserver::awaitReadyForRequest,
+            )
 
             for (candidate in candidateUserAgents) {
                 try {

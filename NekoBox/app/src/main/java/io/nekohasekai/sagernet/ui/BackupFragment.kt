@@ -316,14 +316,14 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
                         .show()
                     runOnDefaultDispatcher {
                         runCatching {
-                            check(io.nekohasekai.sagernet.bg.ServiceStateObserver.stopAndAwait()) {
-                                app.getString(R.string.backup_service_busy)
-                            }
-                            finishImport(
-                                parsed,
-                                importProfiles,
-                                importRules,
-                                importSettings,
+                            runBackupRestore(
+                                prepare = { prepareImport(parsed, importProfiles, importRules, importSettings) },
+                                stop = {
+                                    check(io.nekohasekai.sagernet.bg.ServiceStateObserver.stopAndAwait()) {
+                                        app.getString(R.string.backup_service_busy)
+                                    }
+                                },
+                                apply = ::applyImport,
                             )
                             triggerFullRestart(appCtx)
                         }.onFailure {
@@ -402,7 +402,7 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
     }
 
     /**
-     * Imports selected sections from a streamed backup payload into two Room databases.
+     * Prepares only the requested sections without changing the running VPN or either database.
      *
      * All selected sections are strictly decoded and validated in memory before any table is
      * cleared so a corrupt, truncated, or future-version backup never wipes existing user data.
@@ -414,9 +414,9 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
      * @throws IllegalArgumentException When any entry fails strict validation.
      * @throws com.esotericsoftware.kryo.KryoException When any Kryo payload is corrupted.
      */
-    internal suspend fun finishImport(
+    private fun prepareImport(
         parsed: ParsedBackupJson, profile: Boolean, rule: Boolean, setting: Boolean
-    ) {
+    ): PreparedImport {
         val formatVersion = parsed.version
         require(formatVersion == 1) { "Unsupported backup format version: $formatVersion" }
 
@@ -453,6 +453,7 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
                 require(seenKeys.add(pair.key)) {
                     "Backup settings contains duplicate key '${pair.key}'"
                 }
+                if (pair.key == Key.SERVICE_MODE) requireBackupServiceMode(pair.string)
                 pair.takeUnless { isExcludedBackupSettingKey(it.key) }
             }
         } else null
@@ -466,6 +467,31 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
             ) { app.getString(R.string.invalid_backup_file) }
         }
 
+        if (rules != null) {
+            require(validBackupRuleIds(rules.map { it.id })) { app.getString(R.string.invalid_backup_file) }
+        }
+        return PreparedImport(profiles, groups, rules, settings, profileIds, groupIds).also { it.checkRuleTargets() }
+    }
+
+    private data class PreparedImport(
+        val profiles: List<ProxyEntity>?, val groups: List<ProxyGroup>?,
+        val rules: List<RuleEntity>?, val settings: List<KeyValuePair>?,
+        val profileIds: Set<Long>?, val groupIds: Set<Long>?,
+    ) {
+        fun checkRuleTargets() {
+            val issue = checkBackupRuleTargets(profileIds, rules?.map { it.outbound }) {
+                SagerDatabase.rulesDao.allRules().map { it.outbound }
+            }
+            when (issue) {
+                BackupRuleIssue.PARTIAL -> error(app.getString(R.string.backup_fixed_rule_requires_profiles))
+                BackupRuleIssue.MISSING -> error(app.getString(R.string.backup_rule_missing_profile))
+                null -> Unit
+            }
+        }
+    }
+
+    private suspend fun applyImport(plan: PreparedImport) {
+        val (profiles, groups, rules, settings, profileIds, groupIds) = plan
         fun applySettings() {
             if (settings == null && profiles == null) return
             PublicDatabase.instance.runInTransaction {
@@ -496,15 +522,8 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
 
         if (profiles != null || rules != null) {
             SagerDatabase.instance.runInTransaction {
-                // Check retained rules inside the write transaction, before any reset.
-                val issue = checkBackupRuleTargets(profileIds, rules?.map { it.outbound }) {
-                    SagerDatabase.rulesDao.allRules().map { it.outbound }
-                }
-                when (issue) {
-                    BackupRuleIssue.PARTIAL -> error(app.getString(R.string.backup_fixed_rule_requires_profiles))
-                    BackupRuleIssue.MISSING -> error(app.getString(R.string.backup_rule_missing_profile))
-                    null -> Unit
-                }
+                // Another writer could change retained rules while the service is stopping.
+                plan.checkRuleTargets()
                 if (profiles != null && groups != null) {
                     SagerDatabase.proxyDao.reset()
                     SagerDatabase.proxyDao.insert(profiles)

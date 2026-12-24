@@ -130,4 +130,5 @@
     <string name="direct_dns_system_fallback_sum">加密直連 DNS 無法連線時自動回退至本地/電訊商 DNS（可提升流動網絡可靠性，但回退時為明文查詢）。</string>
     <string name="group_missing_chain_proxy">⚠ 前置/落地代理已失效，請重新設定分組</string>
     <string name="dangling_chain_proxy_warning">提示：已刪除的節點仍被以下分組引用為前置/落地代理：%1$s</string>
+    <string name="selector_target_not_ready">無法切換：請檢查目標節點及其代理鏈。目前節點保持連線。</string>
 </resources>

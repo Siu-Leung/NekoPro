@@ -340,6 +340,19 @@ jobs:
           target: google_apis
           disable-linux-hw-accel: false
           script: bash .github/scripts/check-android-upgrade.sh "$RUNNER_TEMP/nekopro-v1.5.9-x86_64.apk"
+      - name: Prepare v1.5.10 upgrade baseline
+        run: |
+          curl --fail --location --retry 3 --max-time 90 -o "$RUNNER_TEMP/nekopro-v1.5.10-x86_64.apk" \
+            'https://github.com/Siu-Leung/NekoPro/releases/download/v1.5.10/NekoBox-Neko-Pro-1.5.10-x86_64.apk'
+          printf '%s  %s\n' 'e6c8d52fcd396c5e2db0459ab3d4c0ee1bcb77e79153b9bd7cf7f46fb1c25ad2' "$RUNNER_TEMP/nekopro-v1.5.10-x86_64.apk" | sha256sum --check
+      - name: Verify signed upgrade from v1.5.10 preserves saved profile
+        uses: ReactiveCircus/android-emulator-runner@e89f39f1abbbd05b1113a29cf4db69e7540cae5a # v2.37.0
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          disable-linux-hw-accel: false
+          script: bash .github/scripts/check-android-upgrade.sh "$RUNNER_TEMP/nekopro-v1.5.10-x86_64.apk"
       - name: Prepare RC3 upgrade baseline
         if: >-
           github.ref == 'refs/tags/v1.5.10-rc4' || github.ref == 'refs/tags/v1.5.10' ||

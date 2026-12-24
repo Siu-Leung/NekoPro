@@ -26,6 +26,7 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import io.nekohasekai.sagernet.GroupType
 import io.nekohasekai.sagernet.R
 import io.nekohasekai.sagernet.SagerNet
+import io.nekohasekai.sagernet.bg.ServiceStateObserver
 import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.database.GroupManager
 import io.nekohasekai.sagernet.database.ProxyGroup
@@ -34,6 +35,7 @@ import io.nekohasekai.sagernet.databinding.LayoutSubscriptionConfigBinding
 import io.nekohasekai.sagernet.group.ClashDnsCandidates
 import io.nekohasekai.sagernet.group.RawUpdater
 import io.nekohasekai.sagernet.group.StoredSubscriptionConfig
+import io.nekohasekai.sagernet.group.SubscriptionFetchPlan
 import io.nekohasekai.sagernet.group.SubscriptionConfigStore
 import io.nekohasekai.sagernet.ktx.Logs
 import io.nekohasekai.sagernet.ktx.getColour
@@ -320,10 +322,10 @@ class SubscriptionConfigActivity : ThemedActivity() {
             } else {
                 val link = group.subscription?.link.orEmpty()
                 val updateWhenConnectedOnly = group.subscription?.updateWhenConnectedOnly == true
-                val connected = io.nekohasekai.sagernet.bg.ServiceStateObserver.resolveCurrentState().connected
-                if (shouldAutoFetchSubscriptionConfig(link, updateWhenConnectedOnly, connected)) {
+                val plan = editorFetchPlan(link, updateWhenConnectedOnly) ?: return@launch
+                if (shouldAutoFetchSubscriptionConfig(link, updateWhenConnectedOnly, plan.startedWithProxy)) {
                     // Automatically download the raw configuration on first open if allowed.
-                    fetchRemoteSubscriptionConfig(preferredUserAgents = null, isAutoLoad = true)
+                    fetchRemoteSubscriptionConfig(plan, preferredUserAgents = null, isAutoLoad = true)
                 } else {
                     Toast.makeText(
                         this@SubscriptionConfigActivity,
@@ -429,7 +431,20 @@ class SubscriptionConfigActivity : ThemedActivity() {
         }
     }
 
+    private suspend fun editorFetchPlan(link: String, connectedOnly: Boolean): SubscriptionFetchPlan? = try {
+        SubscriptionFetchPlan.forEditor(link, connectedOnly, ServiceStateObserver::awaitReadyForRequest)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Logs.w(e)
+        if (!isFinishing && !isDestroyed) {
+            Toast.makeText(this, R.string.group_dns_candidates_failed, Toast.LENGTH_LONG).show()
+        }
+        null
+    }
+
     private fun fetchRemoteSubscriptionConfig(
+        plan: SubscriptionFetchPlan,
         preferredUserAgents: List<String>?,
         isAutoLoad: Boolean,
     ) {
@@ -448,14 +463,15 @@ class SubscriptionConfigActivity : ThemedActivity() {
                     return@launch
                 }
                 val customUa = group.subscription?.customUserAgent?.trim()?.takeIf { it.isNotEmpty() }
-                val forceProxy = io.nekohasekai.sagernet.bg.ServiceStateObserver.awaitReadyForRequest()
+                check(plan.matches(link, group.subscription?.updateWhenConnectedOnly == true)) {
+                    "Subscription source or transport policy changed; retry the download"
+                }
                 if (isAutoLoad) {
                     val (body, stored, seeded) = withContext(Dispatchers.IO) {
                         val preToken = SubscriptionConfigStore.snapshotToken(groupId)
                         val (fetchedBody, winningUa) = RawUpdater.fetchSubscriptionConfigText(
-                            link = link,
+                            fetchPlan = plan,
                             userAgents = preferredUserAgents ?: RawUpdater.DNS_CANDIDATE_USER_AGENTS,
-                            forceProxy = forceProxy,
                             customUserAgent = if (preferredUserAgents == null) customUa else null,
                         )
                         val canSeed = withContext(Dispatchers.Main.immediate) {
@@ -506,9 +522,8 @@ class SubscriptionConfigActivity : ThemedActivity() {
                         // the request must trigger a conflict when applying the draft.
                         val beforeDownload = SubscriptionConfigStore.read(groupId)
                         val (fetchedBody, _) = RawUpdater.fetchSubscriptionConfigText(
-                            link = link,
+                            fetchPlan = plan,
                             userAgents = preferredUserAgents ?: RawUpdater.DNS_CANDIDATE_USER_AGENTS,
-                            forceProxy = forceProxy,
                             customUserAgent = if (preferredUserAgents == null) customUa else null,
                         )
                         fetchedBody to beforeDownload
@@ -559,17 +574,18 @@ class SubscriptionConfigActivity : ThemedActivity() {
     ) {
         lifecycleScope.launch {
             if (isFinishing || isDestroyed) return@launch
-            val connected = io.nekohasekai.sagernet.bg.ServiceStateObserver.resolveCurrentState().connected
-            if (requiresSubscriptionFetchConfirmation(link, updateWhenConnectedOnly, connected)) {
+            val plan = editorFetchPlan(link, updateWhenConnectedOnly) ?: return@launch
+            if (isFinishing || isDestroyed) return@launch
+            if (requiresSubscriptionFetchConfirmation(link, updateWhenConnectedOnly, plan.startedWithProxy)) {
                 MaterialAlertDialogBuilder(this@SubscriptionConfigActivity)
                     .setMessage(R.string.update_subscription_warning)
                     .setPositiveButton(android.R.string.ok) { _, _ ->
-                        fetchRemoteSubscriptionConfig(preferredUserAgents, isAutoLoad = false)
+                        fetchRemoteSubscriptionConfig(plan, preferredUserAgents, isAutoLoad = false)
                     }
                     .setNegativeButton(android.R.string.cancel, null)
                     .show()
             } else {
-                fetchRemoteSubscriptionConfig(preferredUserAgents, isAutoLoad = false)
+                fetchRemoteSubscriptionConfig(plan, preferredUserAgents, isAutoLoad = false)
             }
         }
     }

@@ -846,6 +846,7 @@ fun buildConfig(
                 ruleOutboundId = rule.outbound,
                 resolvedOutboundTag = resolvedOutboundTag,
                 rawCustomConfig = rule.config,
+                ruleId = rule.id,
             )
             if (reconciled.recordReferencedOutbound) {
                 referencedProfileIds.add(rule.outbound)
@@ -1587,6 +1588,7 @@ private val ACTION_SPECIFIC_ALLOWED_KEYS: Map<String, Set<String>> = mapOf(
     "resolve" to setOf("server", "timeout", "strategy", "disable_cache", "disable_optimistic_cache", "rewrite_ttl", "client_subnet"),
 )
 private val VALID_RULE_ACTIONS = ACTION_SPECIFIC_ALLOWED_KEYS.keys
+private val ALL_ROUTE_ACTION_OPTIONS = ACTION_SPECIFIC_ALLOWED_KEYS.values.flatten().toSet()
 
 // Keep in sync with sing-box/option/rule.go (RawDefaultRule and RawLogicalRule).
 private val DEFAULT_ROUTE_MATCH_KEYS = setOf(
@@ -1618,16 +1620,23 @@ internal fun reconcileUserRouteRule(
     ruleOutboundId: Long,
     resolvedOutboundTag: String,
     rawCustomConfig: String?,
+    ruleId: Long? = null,
 ): ReconciledUserRouteRule {
-    // 1. Parse custom JSON into a map first (never attach raw string to _hack_custom_config).
-    val customMap: Map<String, Any?> = runCatching {
-        if (rawCustomConfig.isNullOrBlank()) emptyMap()
-        else {
-            val parsed = com.google.gson.JsonParser.parseString(rawCustomConfig)
-            if (!parsed.isJsonObject) return ReconciledUserRouteRule(null, false, false, false)
-            gson.fromJson<Map<String, Any?>>(rawCustomConfig, Map::class.java) ?: emptyMap()
+    // Do not drop a broken rule or fall back to a partial GUI rule: a later rule would
+    // then decide traffic for which the user explicitly supplied different conditions.
+    fun invalid(reason: String): Nothing = throw IllegalArgumentException(
+        "Invalid custom route rule" + (ruleId?.let { " #$it" } ?: "") + ": " + reason,
+    )
+    val customMap: Map<String, Any?> = if (rawCustomConfig.isNullOrBlank()) emptyMap() else {
+        try {
+            val json = com.google.gson.JsonParser.parseString(rawCustomConfig)
+            if (!json.isJsonObject) invalid("expected a JSON object")
+            gson.fromJson<Map<String, Any?>>(json, Map::class.java)
+                ?: invalid("expected a JSON object")
+        } catch (_: com.google.gson.JsonParseException) {
+            invalid("expected a JSON object")
         }
-    }.getOrDefault(emptyMap())
+    }
 
     // 2. Build GUI baseline action + outbound without raw custom overwrite.
     val guiOutbound = resolvedOutboundTag.takeIf { it.isNotBlank() }
@@ -1656,15 +1665,32 @@ internal fun reconcileUserRouteRule(
     val isLogical = merged["type"] == "logical"
     val matchKeys = if (isLogical) LOGICAL_ROUTE_MATCH_KEYS else DEFAULT_ROUTE_MATCH_KEYS
     val actionKeys = ACTION_SPECIFIC_ALLOWED_KEYS.getValue(effectiveAction)
+    // Validate the custom fields *before* pruning GUI fields and stale options belonging
+    // to other actions. Merge into an empty map to use the very same +list/list+ semantics.
+    val customKeys = Util.mergeMap(linkedMapOf(), filteredCustom).keys
+    if (merged["type"] !in setOf(null, "", "default", "logical")) invalid("unknown rule type")
+    if (customKeys.any { it != "type" && it !in matchKeys && it !in ALL_ROUTE_ACTION_OPTIONS }) {
+        invalid("unsupported condition or option for this rule type; check the custom JSON field names")
+    }
     merged.entries.removeIf { (key, value) ->
         value == null || key == "action" || key == "outbound" ||
             (key != "type" && key !in matchKeys && key !in actionKeys)
     }
 
-    // An edited GUI rule can be enabled despite no longer producing any match fields.
-    // Do not make it a catch-all. This gate is only for user rules without custom directives.
-    if (customMap.isEmpty() && matchKeys.none { it != "invert" && hasRouteMatchValue(merged[it]) }) {
-        return ReconciledUserRouteRule(null, false, false, false)
+    // Invert and rule-set source flags only modify matchers; by themselves they do not
+    // create one. Logical rules match via their children, never via the mode alone.
+    fun effectiveMatcher(key: String): Boolean = when (key) {
+        "invert", "mode", "rule_set_ip_cidr_match_source", "rule_set_ipcidr_match_source" -> false
+        // These Listable numeric matchers accept a scalar zero (e.g. the root UID).
+        "user_id", "port", "source_port" -> merged[key] is Number || hasRouteMatchValue(merged[key])
+        else -> hasRouteMatchValue(merged[key])
+    }
+    if (matchKeys.none(::effectiveMatcher)) {
+        if (customMap.isEmpty()) return ReconciledUserRouteRule(null, false, false, false)
+        if (isLogical || customKeys.any { it in matchKeys } ||
+            (customActionStr == null && customOutStr == null)) {
+            invalid("no effective match condition; specify a condition or an explicit unconditional action")
+        }
     }
 
     // Preserve the existing fallback for an empty route-options action, which the core rejects.
