@@ -45,11 +45,7 @@ func SetFingerprint(config *Config, fingerprint string, nameCertVerify string) (
 	}
 	config.InsecureSkipVerify = true
 	config.VerifyConnection = func(state tls.ConnectionState) error {
-		serverName := state.ServerName
-		if nameCertVerify != "" {
-			serverName = nameCertVerify
-		}
-		return verifier(state.PeerCertificates, serverName)
+		return verifier(state.PeerCertificates, ca.ExpectedServerName(state.ServerName, config.ServerName, nameCertVerify))
 	}
 	return nil
 }

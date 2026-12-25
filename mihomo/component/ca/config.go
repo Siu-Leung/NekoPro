@@ -167,11 +167,7 @@ func GetTLSConfig(opt Option) (tlsConfig *tls.Config, err error) {
 			// [ConnectionState.ServerName] can return the actual ServerName needed for verification,
 			// avoiding inconsistencies caused by [tlsConfig.ServerName] being modified after the [NewFingerprintVerifier] call.
 			// https://github.com/golang/go/issues/36736#issuecomment-587925536
-			serverName := state.ServerName
-			if opt.NameCertVerify != "" {
-				serverName = opt.NameCertVerify
-			}
-			return verifier(state.PeerCertificates, serverName)
+			return verifier(state.PeerCertificates, ExpectedServerName(state.ServerName, tlsConfig.ServerName, opt.NameCertVerify))
 		}
 		tlsConfig.InsecureSkipVerify = true
 	} else if opt.NameCertVerify != "" {

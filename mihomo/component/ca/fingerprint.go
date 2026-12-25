@@ -10,6 +10,20 @@ import (
 	"time"
 )
 
+// ExpectedServerName returns the host name the peer certificate must be valid for in a
+// VerifyConnection callback. [tls.ConnectionState.ServerName] only carries the SNI that was
+// actually sent, which is empty when the configured ServerName is an IP literal, so the
+// configured name is used as a fallback to keep IP SAN verification.
+func ExpectedServerName(stateServerName, configServerName, nameCertVerify string) string {
+	if nameCertVerify != "" {
+		return nameCertVerify
+	}
+	if stateServerName != "" {
+		return stateServerName
+	}
+	return configServerName
+}
+
 // NewFingerprintVerifier returns a function that verifies whether a certificate's SHA-256 fingerprint matches the given one.
 func NewFingerprintVerifier(fingerprint string, time func() time.Time) (func(certs []*x509.Certificate, serverName string) error, error) {
 	if strings.Contains(fingerprint, ",") {
