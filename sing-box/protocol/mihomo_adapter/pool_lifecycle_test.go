@@ -165,13 +165,17 @@ func TestPoolCloseTimeoutStillReleasesProtectHook(t *testing.T) {
 	}
 	select {
 	case <-released:
+		t.Fatal("Close timeout released protect hook before background proxy.Close finished")
 	default:
-		t.Fatal("Close timeout returned without invoking protect hook release")
 	}
 
-	// Unblock background proxy.Close() and verify release is not called a second time.
+	// Unblock background proxy.Close() and verify release runs promptly exactly once.
 	closeUnblock()
-	time.Sleep(30 * time.Millisecond)
+	select {
+	case <-released:
+	case <-time.After(time.Second):
+		t.Fatal("protect hook was not released after background proxy.Close finished")
+	}
 	if len(released) != 0 || releaseCount != 1 {
 		t.Fatalf("expected protect hook release once, got count=%d extra=%d", releaseCount, len(released))
 	}

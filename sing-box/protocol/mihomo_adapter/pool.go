@@ -140,10 +140,6 @@ func (p *ProxyPool) Close(timeout time.Duration) error {
 		old.cancel()
 	}
 	p.mu.Unlock()
-	var releaseOnce func()
-	if release != nil {
-		releaseOnce = sync.OnceFunc(release)
-	}
 	done := make(chan error, 1)
 	go func() {
 		var err error
@@ -151,8 +147,8 @@ func (p *ProxyPool) Close(timeout time.Duration) error {
 			err = old.proxy.Close()
 		}
 		p.retiring.Wait()
-		if releaseOnce != nil {
-			releaseOnce()
+		if release != nil {
+			release()
 		}
 		done <- err
 	}()
@@ -162,9 +158,6 @@ func (p *ProxyPool) Close(timeout time.Duration) error {
 	case err := <-done:
 		return err
 	case <-timer.C:
-		if releaseOnce != nil {
-			releaseOnce()
-		}
 		return nil
 	}
 }
