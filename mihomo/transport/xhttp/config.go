@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -89,21 +90,41 @@ func (c *Config) EffectiveMode(hasReality bool) string {
 	return "packet-up"
 }
 
-func (c *Config) NormalizedPath() string {
-	path := c.Path
-	if path == "" {
-		path = "/"
+func (c *Config) NormalizedPathAndQuery() (string, string) {
+	rawPath := c.Path
+	rawQuery := ""
+	if idx := strings.IndexByte(rawPath, '?'); idx >= 0 {
+		rawQuery = rawPath[idx+1:]
+		rawPath = rawPath[:idx]
 	}
-	if !strings.HasPrefix(path, "/") {
-		path = "/" + path
+	if rawPath == "" {
+		rawPath = "/"
+	}
+	if !strings.HasPrefix(rawPath, "/") {
+		rawPath = "/" + rawPath
 	}
 	if c.GetNormalizedSessionPlacement() == PlacementPath ||
 		c.GetNormalizedSeqPlacement() == PlacementPath {
-		if path[len(path)-1] != '/' {
-			path = path + "/"
+		if rawPath[len(rawPath)-1] != '/' {
+			rawPath = rawPath + "/"
 		}
 	}
+	return rawPath, rawQuery
+}
+
+func (c *Config) NormalizedPath() string {
+	path, _ := c.NormalizedPathAndQuery()
 	return path
+}
+
+func (c *Config) BuildURL() url.URL {
+	path, rawQuery := c.NormalizedPathAndQuery()
+	return url.URL{
+		Scheme:   "https",
+		Host:     c.Host,
+		Path:     path,
+		RawQuery: rawQuery,
+	}
 }
 
 func (c *Config) GetRequestHeader() http.Header {

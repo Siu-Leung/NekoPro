@@ -171,13 +171,12 @@ func unzip(data []byte, dest string) error {
 	if len(r.File) > maxUIEntries {
 		return fmt.Errorf("too many UI entries")
 	}
-	remaining := uint64(maxUIBytes)
+	remaining := int64(maxUIBytes)
 
 	for _, f := range r.File {
-		if f.UncompressedSize64 > remaining {
+		if f.UncompressedSize64 > uint64(remaining) {
 			return fmt.Errorf("UI archive exceeds 256 MiB")
 		}
-		remaining -= f.UncompressedSize64
 		fpath := filepath.Join(dest, f.Name)
 
 		if !inDest(fpath, dest) {
@@ -203,12 +202,17 @@ func unzip(data []byte, dest string) error {
 			_ = outFile.Close()
 			return err
 		}
-		_, err = io.Copy(outFile, rc)
+		written, err := io.Copy(outFile, io.LimitReader(rc, remaining+1))
 		outFile.Close()
 		rc.Close()
 		if err != nil {
 			return err
 		}
+		if written > remaining {
+			_ = os.Remove(fpath)
+			return fmt.Errorf("UI archive exceeds 256 MiB")
+		}
+		remaining -= written
 	}
 	return nil
 }
@@ -231,7 +235,7 @@ func untgz(data []byte, dest string) error {
 			return err
 		}
 
-		if i >= maxUIEntries || header.Size > remaining {
+		if i >= maxUIEntries || header.Size < 0 || header.Size > remaining {
 			return fmt.Errorf("UI archive exceeds extraction limits")
 		}
 		remaining -= header.Size

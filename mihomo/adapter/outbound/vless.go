@@ -758,6 +758,12 @@ func NewVless(option VlessOption) (*Vless, error) {
 
 			downloadServer := lo.FromPtrOr(ds.Server, v.option.Server)
 			downloadPort := lo.FromPtrOr(ds.Port, v.option.Port)
+			if (v.option.TLS || v.realityConfig != nil) && ds.TLS != nil && !*ds.TLS {
+				return nil, errors.New("xhttp download-settings cannot disable TLS when main transport uses TLS or REALITY")
+			}
+			if !v.option.SkipCertVerify && ds.SkipCertVerify != nil && *ds.SkipCertVerify {
+				return nil, errors.New("xhttp download-settings cannot enable skip-cert-verify when main transport verifies certificates")
+			}
 			downloadTLS := lo.FromPtrOr(ds.TLS, v.option.TLS)
 			downloadALPN := lo.FromPtrOr(ds.ALPN, v.option.ALPN)
 			downloadSkipCertVerify := lo.FromPtrOr(ds.SkipCertVerify, v.option.SkipCertVerify)
@@ -808,6 +814,15 @@ func NewVless(option VlessOption) (*Vless, error) {
 					return nil, err
 				}
 			}
+			if downloadRealityCfg != nil {
+				if strings.TrimSpace(downloadFingerprint) != "" {
+					return nil, errors.New("xhttp download-settings: TLS certificate fingerprint cannot be combined with REALITY")
+				}
+				if strings.TrimSpace(downloadCustomCA) != "" {
+					return nil, errors.New("xhttp download-settings: custom CA certificate cannot be combined with REALITY")
+				}
+			}
+			downloadCustomCAOnly := v.option.CustomCAOnly && downloadRealityCfg == nil && strings.TrimSpace(downloadCustomCA) != ""
 			downloadSecurityModes := make([]string, 0, 4)
 			if downloadShadowTLSConfig != nil {
 				downloadSecurityModes = append(downloadSecurityModes, "ShadowTLS")
@@ -885,7 +900,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 								NameCertVerify:    downloadNameCertVerify,
 								FingerPrint:       downloadFingerprint,
 								CustomCA:          downloadCustomCA,
-								CustomCAOnly:      v.option.CustomCAOnly,
+								CustomCAOnly:      downloadCustomCAOnly,
 								Certificate:       downloadCertificate,
 								PrivateKey:        downloadPrivateKey,
 								ClientFingerprint: downloadClientFingerprint,
@@ -918,7 +933,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 							NameCertVerify:    downloadNameCertVerify,
 							FingerPrint:       downloadFingerprint,
 							CustomCA:          downloadCustomCA,
-							CustomCAOnly:      v.option.CustomCAOnly,
+							CustomCAOnly:      downloadCustomCAOnly,
 							Certificate:       downloadCertificate,
 							PrivateKey:        downloadPrivateKey,
 							ClientFingerprint: downloadClientFingerprint,

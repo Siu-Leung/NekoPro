@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/buf"
@@ -39,6 +40,7 @@ type websocketConn struct {
 }
 
 type websocketWithEarlyDataConn struct {
+	dialMu   sync.Mutex
 	conn     N.ExtendedConn
 	underlay net.Conn
 	dialed   chan struct{}
@@ -173,7 +175,7 @@ func (wsc *websocketConn) Close() error {
 	return nil
 }
 
-func (wsedc *websocketWithEarlyDataConn) dial(earlyData []byte) error {
+func (wsedc *websocketWithEarlyDataConn) dialLocked(earlyData []byte) error {
 	base64DataBuf := &bytes.Buffer{}
 	base64EarlyDataEncoder := base64.NewEncoder(base64.RawURLEncoding, base64DataBuf)
 
@@ -208,7 +210,20 @@ func (wsedc *websocketWithEarlyDataConn) Write(b []byte) (int, error) {
 	case <-wsedc.dialed:
 		return wsedc.conn.Write(b)
 	default:
-		if err := wsedc.dial(b); err != nil {
+	}
+	wsedc.dialMu.Lock()
+	select {
+	case <-wsedc.ctx.Done():
+		wsedc.dialMu.Unlock()
+		return 0, io.ErrClosedPipe
+	case <-wsedc.dialed:
+		conn := wsedc.conn
+		wsedc.dialMu.Unlock()
+		return conn.Write(b)
+	default:
+		err := wsedc.dialLocked(b)
+		wsedc.dialMu.Unlock()
+		if err != nil {
 			return 0, err
 		}
 		return len(b), nil
@@ -222,10 +237,20 @@ func (wsedc *websocketWithEarlyDataConn) WriteBuffer(buffer *buf.Buffer) error {
 	case <-wsedc.dialed:
 		return wsedc.conn.WriteBuffer(buffer)
 	default:
-		if err := wsedc.dial(buffer.Bytes()); err != nil {
-			return err
-		}
-		return nil
+	}
+	wsedc.dialMu.Lock()
+	select {
+	case <-wsedc.ctx.Done():
+		wsedc.dialMu.Unlock()
+		return io.ErrClosedPipe
+	case <-wsedc.dialed:
+		conn := wsedc.conn
+		wsedc.dialMu.Unlock()
+		return conn.WriteBuffer(buffer)
+	default:
+		err := wsedc.dialLocked(buffer.Bytes())
+		wsedc.dialMu.Unlock()
+		return err
 	}
 }
 

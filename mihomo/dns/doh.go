@@ -718,11 +718,12 @@ func (doh *dnsOverHTTPS) probeH3(
 	probeTLSCfg := tlsConfig.Clone()
 	probeTLSCfg.ClientSessionCache = nil
 
-	// Do not expose probe connections to the callbacks that are passed to
-	// the bootstrap options to avoid side-effects.
-	// TODO(ameshkov): consider exposing, somehow mark that this is a probe.
-	probeTLSCfg.VerifyPeerCertificate = nil
-	probeTLSCfg.VerifyConnection = nil
+	// Do not expose probe connections to bootstrap callbacks unless custom verification
+	// is the active verifier (InsecureSkipVerify=true with Fingerprint/CustomCAOnly).
+	if !probeTLSCfg.InsecureSkipVerify {
+		probeTLSCfg.VerifyPeerCertificate = nil
+		probeTLSCfg.VerifyConnection = nil
+	}
 
 	// Run probeQUIC and probeTLS in parallel and see which one is faster.
 	chQuic := make(chan error, 1)
