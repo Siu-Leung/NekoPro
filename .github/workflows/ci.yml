@@ -45,6 +45,9 @@ jobs:
             sing-box/go.sum
             sing-box/test/go.sum
             NekoBox/libcore/go.sum
+      - name: Verify structural anti-regression invariants
+        shell: bash
+        run: bash .github/scripts/check-invariants.sh
       - name: Verify sing-box version constant
         shell: bash
         run: |
@@ -80,11 +83,13 @@ jobs:
             ./adapter/... \
             ./common/dialer/... \
             ./common/geosite/... \
+            ./common/releaseconn/... \
             ./common/tls/... \
             ./log/... \
             ./protocol/anytls/... \
             ./protocol/group/... \
             ./protocol/mieru/... \
+            ./protocol/ssh/... \
             ./protocol/vless_xhttp/... \
             ./protocol/masque/... \
             ./protocol/mihomo_adapter/... \
@@ -100,7 +105,7 @@ jobs:
           packages=()
           while IFS= read -r pkg; do
             case "$pkg" in
-              ""|*/adapter|*/adapter/*|*/common/dialer|*/common/dialer/*|*/common/geosite|*/common/geosite/*|*/common/netns|*/common/tls|*/common/tls/*|*/log|*/log/*|*/protocol/anytls*|*/protocol/group*|*/protocol/mieru*|*/protocol/vless_xhttp*|*/protocol/masque*|*/protocol/mihomo_adapter*|*/transport/wireguard*|*/transport/v2raywebsocket*|*/transport/v2rayhttpupgrade*|*/transport/v2rayhttp|*/transport/v2rayhttp/*|*/experimental/cachefile*|*/experimental/clashapi*|*/dns|*/dns/*|*/route|*/route/*)
+              ""|*/adapter|*/adapter/*|*/common/dialer|*/common/dialer/*|*/common/geosite|*/common/geosite/*|*/common/netns|*/common/releaseconn|*/common/releaseconn/*|*/common/tls|*/common/tls/*|*/log|*/log/*|*/protocol/anytls*|*/protocol/group*|*/protocol/mieru*|*/protocol/ssh*|*/protocol/vless_xhttp*|*/protocol/masque*|*/protocol/mihomo_adapter*|*/transport/wireguard*|*/transport/v2raywebsocket*|*/transport/v2rayhttpupgrade*|*/transport/v2rayhttp|*/transport/v2rayhttp/*|*/experimental/cachefile*|*/experimental/clashapi*|*/dns|*/dns/*|*/route|*/route/*)
                 continue
                 ;;
             esac

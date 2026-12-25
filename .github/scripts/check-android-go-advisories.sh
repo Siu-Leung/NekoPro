@@ -33,4 +33,21 @@ for abi in arm64-v8a armeabi-v7a x86 x86_64; do
         failed=1
     fi
 done
+
+build_tags='with_conntrack,with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,no_tailscale'
+for mod in libneko mihomo sing-box NekoBox/libcore; do
+    if [[ ! -f "$mod/go.mod" ]]; then
+        continue
+    fi
+    printf '\nSource-mode advisory scan: %s\n' "$mod"
+    extra_flags=()
+    if [[ "$mod" == "sing-box" || "$mod" == "NekoBox/libcore" ]]; then
+        extra_flags+=(-tags="$build_tags")
+    fi
+    if ! (cd "$mod" && timeout 180 "$scanner" -mode=source -show=version "${extra_flags[@]}" ./...); then
+        printf '%s source-mode Go advisory check failed.\n' "$mod" >&2
+        failed=1
+    fi
+done
 exit "$failed"
+

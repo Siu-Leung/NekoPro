@@ -140,7 +140,7 @@ openssl req -x509 -newkey rsa:2048 -noenc -days 1 -subj '/CN=neko-smoke.test' \
   -addext 'subjectAltName=DNS:neko-smoke.test' -keyout "$smoke_dir/key.pem" -out "$smoke_dir/cert.pem" 2>/dev/null
 "${adb_cmd[@]}" push "$smoke_dir/configuration.db" /data/local/tmp/neko-smoke-config.db
 "${adb_cmd[@]}" push "$smoke_dir/cert.pem" /data/local/tmp/neko-smoke-ca.pem
-"${adb_cmd[@]}" shell "set -e; cat /data/local/tmp/neko-smoke-config.db > '$db_path'; cat /data/local/tmp/neko-smoke-ca.pem > '$ca_path'; chown \$(stat -c %u:%g '$db_path') '$ca_path'; restorecon '$ca_path'; rm /data/local/tmp/neko-smoke-config.db /data/local/tmp/neko-smoke-ca.pem"
+"${adb_cmd[@]}" shell "set -e; rm -f '${db_path}-wal' '${db_path}-shm'; cat /data/local/tmp/neko-smoke-config.db > '$db_path'; cat /data/local/tmp/neko-smoke-ca.pem > '$ca_path'; chown \$(stat -c %u:%g '$db_path') '$ca_path'; restorecon '$ca_path'; rm /data/local/tmp/neko-smoke-config.db /data/local/tmp/neko-smoke-ca.pem"
 
 python3 .github/scripts/android-smoke-fixture.py "$smoke_dir/cert.pem" "$smoke_dir/key.pem" > "$smoke_dir/fixture.log" 2>&1 &
 fixture_pid=$!
