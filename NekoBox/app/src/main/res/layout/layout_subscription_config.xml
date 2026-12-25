@@ -135,6 +135,7 @@
             android:background="@null"
             android:completionThreshold="2"
             android:importantForAutofill="no"
+            android:saveEnabled="false"
             android:scrollbars="none" />
 
         <com.blacksquircle.ui.editorkit.widget.TextScroller

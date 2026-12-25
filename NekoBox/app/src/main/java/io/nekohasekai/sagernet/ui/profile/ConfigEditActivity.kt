@@ -42,14 +42,26 @@ class ConfigEditActivity : ThemedActivity() {
         const val EXTRA_RESULT_DRAFT_PATH = "result_config_draft_path"
         private const val INLINE_RESULT_MAX_BYTES = 128 * 1024
 
+        internal const val DRAFT_DIR_NAME = "config_edit_drafts"
+
+        internal fun resolveValidatedDraftFile(
+            draftPath: String,
+            expectedDraftDir: java.io.File,
+        ): java.io.File? = runCatching {
+            val canonicalDir = expectedDraftDir.canonicalFile
+            val candidate = java.io.File(draftPath).canonicalFile
+            if (candidate.parentFile == canonicalDir && candidate.isFile) candidate else null
+        }.getOrNull()
+
         fun readResultConfig(data: android.content.Intent?): Pair<String, String>? {
             if (data == null) return null
             val key = data.getStringExtra(EXTRA_RESULT_KEY)?.takeIf { it.isNotEmpty() } ?: return null
             val draftPath = data.getStringExtra(EXTRA_RESULT_DRAFT_PATH)
             val value = if (!draftPath.isNullOrEmpty()) {
-                val file = java.io.File(draftPath)
+                val expectedDir = java.io.File(io.nekohasekai.sagernet.ktx.app.cacheDir, DRAFT_DIR_NAME)
+                val file = resolveValidatedDraftFile(draftPath, expectedDir) ?: return null
                 try {
-                    if (file.isFile) file.readText(Charsets.UTF_8) else return null
+                    file.readText(Charsets.UTF_8)
                 } finally {
                     runCatching { file.delete() }
                 }

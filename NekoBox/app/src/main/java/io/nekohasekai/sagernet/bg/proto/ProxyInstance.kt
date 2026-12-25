@@ -59,8 +59,8 @@ class ProxyInstance(profile: ProxyEntity, var service: BaseService.Interface? = 
     }
 
     override fun launch() {
+        super.launch() // start box first so a failed start never publishes a dead main instance
         box.setAsMain()
-        super.launch() // start box
         if (config.selectorGroupId >= 0L) {
             val targetId = activeProfileId
             config.profileTagMap[targetId]?.takeIf { it.isNotBlank() }?.let { selectedTag ->

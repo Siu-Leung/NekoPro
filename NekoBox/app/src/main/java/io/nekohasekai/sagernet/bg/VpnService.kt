@@ -295,10 +295,9 @@ class VpnService : BaseVpnService(),
             closeVpnInterface()
             throw kotlinx.coroutines.CancellationException("VpnService destroyed during TUN establish")
         }
-        // Re-apply latest underlying network in case onAvailable arrived while establish() ran.
-        if (SagerNet.underlyingNetwork != null) {
-            updateUnderlyingNetwork()
-        }
+        // Always re-apply latest underlying network after establish() (including null -> emptyArray())
+        // so loss during establish() never leaves the TUN following system default.
+        updateUnderlyingNetwork()
 
         return conn!!.detachFd()
     }

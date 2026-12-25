@@ -43,14 +43,15 @@ object SubscriptionUpdater {
      */
     suspend fun reconfigureUpdater() = reconfigureMutex.withLock {
         val remoteWorkManager = RemoteWorkManager.getInstance(app)
-        withContext(Dispatchers.IO) {
-            runCatching { remoteWorkManager.cancelUniqueWork(WORK_NAME).get() }
-                .onFailure { Logs.w(it) }
-        }
-
         val subscriptions = SagerDatabase.groupDao.subscriptions()
             .filter { it.subscription?.autoUpdate == true }
-        if (subscriptions.isEmpty()) return@withLock
+        if (subscriptions.isEmpty()) {
+            withContext(Dispatchers.IO) {
+                runCatching { remoteWorkManager.cancelUniqueWork(WORK_NAME).get() }
+                    .onFailure { Logs.w(it) }
+            }
+            return@withLock
+        }
 
         // PeriodicWorkRequest.MIN_PERIODIC_INTERVAL_MILLIS requires at least 15 minutes.
         val minDelayMinutes = subscriptions

@@ -134,6 +134,8 @@ class BaseService {
         internal var hadNetworkLoss = false
         @Volatile
         internal var lastNetworkResetAtMs = 0L
+        @Volatile
+        internal var pendingNetworkResetJob: Job? = null
 
         internal fun currentSelectorSnapshot(): SelectorRuntimeSnapshot? {
             val currentProxy = proxy ?: return null
@@ -550,6 +552,8 @@ class BaseService {
             data.lastConnectedNetwork = null
             data.hadNetworkLoss = false
             data.lastNetworkResetAtMs = 0L
+            data.pendingNetworkResetJob?.cancel()
+            data.pendingNetworkResetJob = null
         }
 
         fun onDestroyPlatformCleanup() {}
@@ -582,6 +586,8 @@ class BaseService {
             data.lastConnectedNetwork = null
             data.hadNetworkLoss = false
             data.lastNetworkResetAtMs = 0L
+            data.pendingNetworkResetJob?.cancel()
+            data.pendingNetworkResetJob = null
             data.pendingRestart = false
             data.stoppingForShutdown = false
             data.pendingReloadProfileId = 0L
@@ -720,6 +726,8 @@ class BaseService {
             data.lastConnectedNetwork = null
             data.hadNetworkLoss = false
             data.lastNetworkResetAtMs = 0L
+            data.pendingNetworkResetJob?.cancel()
+            data.pendingNetworkResetJob = null
             DefaultNetworkListener.start(this) { network ->
                 val link = network?.let { SagerNet.connectivity.getLinkProperties(it) }
                 if (network == null || link == null) {
@@ -753,26 +761,48 @@ class BaseService {
                     val previousIdentity = data.lastConnectedNetwork
                     val previousConnected = lastConnectedInterfaceName
                     val hadLoss = data.hadNetworkLoss
-                    data.hadNetworkLoss = false
-                    if (newName.isNotEmpty()) {
-                        lastConnectedInterfaceName = newName
-                        data.lastConnectedNetwork = currentIdentity
+                    val isTransition = shouldResetConnectionsForNetworkTransition(
+                        previousIdentity,
+                        currentIdentity,
+                        hadNetworkLoss = hadLoss,
+                    ) || shouldResetConnectionsForInterfaceTransition(previousConnected, newName)
+                    val canReset = DataStore.networkChangeResetConnections &&
+                        (data.state == State.Connected ||
+                            (data.state == State.Connecting && data.proxy?.isInitialized() == true))
+                    if (!isTransition || canReset || !DataStore.networkChangeResetConnections) {
+                        data.hadNetworkLoss = false
+                        if (newName.isNotEmpty()) {
+                            lastConnectedInterfaceName = newName
+                            data.lastConnectedNetwork = currentIdentity
+                        }
                     }
-                    if (shouldResetConnectionsForNetworkTransition(previousIdentity, currentIdentity, hadNetworkLoss = hadLoss) ||
-                        shouldResetConnectionsForInterfaceTransition(previousConnected, newName)
-                    ) {
-                        Logs.d("Network available: $previousConnected -> $newName (hadLoss=$hadLoss)")
-                        val canReset = DataStore.networkChangeResetConnections &&
-                            (data.state == State.Connected ||
-                                (data.state == State.Connecting && data.proxy?.isInitialized() == true))
+                    if (isTransition) {
+                        Logs.d("Network available: $previousConnected -> $newName (hadLoss=$hadLoss, canReset=$canReset)")
                         if (canReset) {
                             val now = SystemClock.elapsedRealtime()
-                            val elapsed = now - data.lastNetworkResetAtMs
-                            if (hadLoss || data.lastNetworkResetAtMs == 0L || elapsed >= NETWORK_RESET_DEBOUNCE_MS) {
-                                data.lastNetworkResetAtMs = now
-                                data.serviceScope.launch(Dispatchers.IO) {
-                                    runCatching { Libcore.resetAllConnections(true) }.onFailure { Logs.w(it) }
+                            val delayMs = computeNetworkResetDelayMs(
+                                hadLoss = hadLoss,
+                                lastResetAtMs = data.lastNetworkResetAtMs,
+                                nowMs = now,
+                                debounceMs = NETWORK_RESET_DEBOUNCE_MS,
+                            )
+                            val capturedGeneration = data.generation
+                            val capturedProxy = data.proxy
+                            data.pendingNetworkResetJob?.cancel()
+                            data.pendingNetworkResetJob = data.serviceScope.launch(Dispatchers.IO) {
+                                if (delayMs > 0L) {
+                                    delay(delayMs)
                                 }
+                                if (data.generation != capturedGeneration || data.proxy !== capturedProxy) {
+                                    return@launch
+                                }
+                                if (data.state != State.Connected &&
+                                    !(data.state == State.Connecting && capturedProxy?.isInitialized() == true)
+                                ) {
+                                    return@launch
+                                }
+                                data.lastNetworkResetAtMs = SystemClock.elapsedRealtime()
+                                runCatching { Libcore.resetAllConnections(true) }.onFailure { Logs.w(it) }
                             }
                         }
                     }
@@ -1012,3 +1042,15 @@ internal fun shouldIgnoreReload(
     BaseService.State.Stopping -> stoppingForShutdown
     else -> false
 }
+
+internal fun computeNetworkResetDelayMs(
+    hadLoss: Boolean,
+    lastResetAtMs: Long,
+    nowMs: Long,
+    debounceMs: Long = 500L,
+): Long {
+    if (hadLoss || lastResetAtMs <= 0L) return 0L
+    val elapsed = nowMs - lastResetAtMs
+    return if (elapsed >= debounceMs) 0L else (debounceMs - elapsed).coerceAtLeast(1L)
+}
+

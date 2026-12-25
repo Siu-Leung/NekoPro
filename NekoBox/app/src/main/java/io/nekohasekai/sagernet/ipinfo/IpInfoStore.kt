@@ -106,11 +106,13 @@ object IpInfoStore {
         .callTimeout(5, TimeUnit.SECONDS)
         .build()
 
-    @Volatile
-    private var cachedCaSignature: Pair<Long, Long>? = null
+    private data class CustomTrustSnapshot(
+        val signature: Pair<Long, Long>,
+        val pair: Pair<javax.net.ssl.SSLSocketFactory, X509TrustManager>,
+    )
 
     @Volatile
-    private var cachedCustomTrust: Pair<javax.net.ssl.SSLSocketFactory, X509TrustManager>? = null
+    private var cachedCustomTrustSnapshot: CustomTrustSnapshot? = null
 
     /** Pure literal check. Never calls a resolver, including on malformed input. */
     fun isIpLiteral(value: String): Boolean = literal(value) != null
@@ -224,12 +226,13 @@ object IpInfoStore {
         val caFile = runCatching { File(SagerNet.application.filesDir, "ca.pem") }.getOrNull()
             ?: return null
         if (!caFile.isFile || caFile.length() <= 0L) {
-            cachedCaSignature = null
-            cachedCustomTrust = null
+            cachedCustomTrustSnapshot = null
             return null
         }
         val signature = caFile.lastModified() to caFile.length()
-        if (cachedCaSignature == signature) return cachedCustomTrust
+        cachedCustomTrustSnapshot?.let { snapshot ->
+            if (snapshot.signature == signature) return snapshot.pair
+        }
         return runCatching {
             val customCerts = CertificateFactory.getInstance("X.509")
                 .generateCertificates(ByteArrayInputStream(caFile.readBytes()))
@@ -270,8 +273,7 @@ object IpInfoStore {
                 init(null, arrayOf(combinedTm), null)
             }
             (sslContext.socketFactory to combinedTm).also {
-                cachedCaSignature = signature
-                cachedCustomTrust = it
+                cachedCustomTrustSnapshot = CustomTrustSnapshot(signature, it)
             }
         }.getOrNull()
     }
@@ -456,7 +458,7 @@ object IpInfoStore {
                 }
             }
             if (isFatalProxyDialFailure(result.exceptionOrNull())) {
-                return null
+                return bareExitCandidate
             }
             val parsed = provider.parse(result.getOrNull())?.takeIf { isPublicRoutableIp(it.ip) } ?: continue
             if (parsed.asn.isNotBlank() || parsed.organization.isNotBlank()) {

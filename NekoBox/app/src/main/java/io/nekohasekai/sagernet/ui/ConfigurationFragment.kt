@@ -608,8 +608,9 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
 
     override fun onDestroyView() {
         DataStore.profileCacheStore.unregisterChangeListener(this)
-        if (::groupPager.isInitialized && !select) {
+        if (::groupPager.isInitialized) {
             groupPager.unregisterOnPageChangeCallback(updateSelectedCallback)
+            groupPager.unregisterOnPageChangeCallback(filterCurrentTabOnPageSelected)
         }
         if (::adapter.isInitialized) {
             GroupManager.removeListener(adapter)
@@ -2851,6 +2852,8 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                         }
                         updateGroupTabVisibility()
                         toolbar.elevation = 0F
+                        groupPager.unregisterOnPageChangeCallback(updateSelectedCallback)
+                        groupPager.unregisterOnPageChangeCallback(filterCurrentTabOnPageSelected)
                         if (!select) {
                             groupPager.registerOnPageChangeCallback(updateSelectedCallback)
                         } else {

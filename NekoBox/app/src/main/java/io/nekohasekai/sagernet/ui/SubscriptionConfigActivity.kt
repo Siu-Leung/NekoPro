@@ -101,12 +101,24 @@ class SubscriptionConfigActivity : ThemedActivity() {
         }
     }
 
-    private fun draftFile(): java.io.File {
-        val dir = java.io.File(cacheDir, "sub_config_drafts")
-        return java.io.File(dir, "draft_$groupId.tmp")
+    private fun draftDir(): java.io.File = java.io.File(cacheDir, "sub_config_drafts")
+
+    private fun draftFile(): java.io.File = java.io.File(draftDir(), "draft_$groupId.tmp")
+
+    private fun pruneStaleDrafts() {
+        val cutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
+        runCatching {
+            val currentName = "draft_$groupId.tmp"
+            draftDir().listFiles()?.forEach { file ->
+                if (file.isFile && file.name != currentName && file.lastModified() < cutoff) {
+                    file.delete()
+                }
+            }
+        }
     }
 
     private fun persistDraftFile(content: String) {
+        pruneStaleDrafts()
         if (groupId > 0L) {
             runCatching {
                 atomicReplaceFile(
@@ -119,6 +131,7 @@ class SubscriptionConfigActivity : ThemedActivity() {
     }
 
     private fun deleteDraftFile() {
+        pruneStaleDrafts()
         if (groupId > 0L) {
             runCatching { draftFile().delete() }
         }

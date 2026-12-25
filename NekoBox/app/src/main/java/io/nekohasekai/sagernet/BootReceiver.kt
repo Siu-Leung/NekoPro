@@ -38,17 +38,8 @@ open class BootReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         runOnDefaultDispatcher {
             try {
-                runCatching {
-                    SubscriptionUpdater.reconfigureUpdater()
-                }.onFailure { Logs.w(it) }
-
                 enabled = DataStore.persistAcrossReboot && DataStore.selectedProxy > 0L
-                if (!DataStore.persistAcrossReboot) {   // sanity check
-                    enabled = false
-                    return@runOnDefaultDispatcher
-                }
-
-                val doStart = when (action) {
+                val doStart = DataStore.persistAcrossReboot && when (action) {
                     Intent.ACTION_LOCKED_BOOT_COMPLETED -> false // DataStore.directBootAware
                     Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED ->
                         Build.VERSION.SDK_INT < 24 || SagerNet.user.isUserUnlocked
@@ -72,6 +63,10 @@ open class BootReceiver : BroadcastReceiver() {
                         }
                     }
                 }
+
+                runCatching {
+                    SubscriptionUpdater.reconfigureUpdater()
+                }.onFailure { Logs.w(it) }
             } finally {
                 pendingResult.finish()
             }
