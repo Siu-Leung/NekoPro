@@ -181,13 +181,14 @@ func (w *boxPlatformInterfaceWrapper) ReadWIFIState(ctx context.Context) adapter
 	if intfBox == nil {
 		return adapter.WIFIState{}
 	}
-	state := strings.Split(intfBox.WIFIState(), ",")
-	if len(state) < 2 {
+	raw := intfBox.WIFIState()
+	idx := strings.LastIndex(raw, ",")
+	if idx < 0 {
 		return adapter.WIFIState{}
 	}
 	return adapter.WIFIState{
-		SSID:  state[0],
-		BSSID: state[1],
+		SSID:  raw[:idx],
+		BSSID: raw[idx+1:],
 	}
 }
 

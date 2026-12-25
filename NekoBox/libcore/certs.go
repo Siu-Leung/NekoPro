@@ -79,8 +79,11 @@ func syncRootCACertsFromDisk() {
 	customCertMu.Lock()
 	defer customCertMu.Unlock()
 	pem, err := os.ReadFile(filepath.Join(internalAssetsPath, "ca.pem"))
-	if err != nil && !os.IsNotExist(err) {
-		log.Println("cannot read internal ca.pem:", err)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Println("cannot read internal ca.pem:", err)
+			return
+		}
 		pem = nil
 	}
 	if string(pem) != customCertPEM && !replaceRootsLocked(pem) {

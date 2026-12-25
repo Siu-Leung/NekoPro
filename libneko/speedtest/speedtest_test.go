@@ -144,3 +144,33 @@ func TestTcpPingClampsNonPositiveTimeout(t *testing.T) {
 		}
 	}
 }
+
+func TestUrlTestStatusHandlingAndRedirectReuse(t *testing.T) {
+	for _, tc := range []struct {
+		status  int
+		wantErr bool
+	}{
+		{http.StatusOK, false},
+		{http.StatusNoContent, false},
+		{http.StatusFound, false},
+		{http.StatusForbidden, true},
+		{http.StatusProxyAuthRequired, true},
+		{http.StatusBadGateway, true},
+		{http.StatusServiceUnavailable, true},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if tc.status == http.StatusFound {
+				w.Header().Set("Location", "http://redirect-target.invalid/")
+			}
+			w.WriteHeader(tc.status)
+			if tc.status != http.StatusNoContent {
+				_, _ = w.Write([]byte(strings.Repeat("x", 4096)))
+			}
+		}))
+		_, err := UrlTestContext(context.Background(), srv.Client(), srv.URL, 2000, UrlTestStandard_RTT)
+		srv.Close()
+		if (err != nil) != tc.wantErr {
+			t.Errorf("status %d: err=%v, wantErr=%v", tc.status, err, tc.wantErr)
+		}
+	}
+}

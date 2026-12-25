@@ -300,6 +300,21 @@ func (s *SpeedTestSession) Start() error {
 			}
 			return
 		}
+		s.access.RLock()
+		closedAfterStart := s.closed
+		s.access.RUnlock()
+		if closedAfterStart || (s.ctx != nil && s.ctx.Err() != nil) {
+			defer s.signalDone()
+			err := errors.New("speed-test session is closed")
+			if !closedAfterStart && s.ctx != nil && s.ctx.Err() != nil {
+				err = s.ctx.Err()
+			}
+			s.finish(nil, err)
+			if s.box != nil {
+				_ = s.box.Close()
+			}
+			return
+		}
 		s.run()
 	}()
 	return nil
@@ -499,6 +514,7 @@ func (s *SpeedTestSession) Close() error {
 				// the caller forever waiting on a lifecycle goroutine that still holds
 				// the box mutex. Leave teardown to that goroutine when it unblocks.
 				s.closeErr = errors.New("speed-test session close timed out waiting for box startup/teardown")
+				s.finish(nil, s.closeErr)
 				s.signalDone()
 				return
 			}

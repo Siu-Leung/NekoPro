@@ -22,8 +22,6 @@ const (
 	maxUrlTestDrainBytes      = 64 << 10
 )
 
-var errNoRedir = errors.New("no redir")
-
 func UrlTest(client *http.Client, link string, timeout int32, standard int) (int32, error) {
 	return UrlTestContext(context.Background(), client, link, timeout, standard)
 }
@@ -42,7 +40,7 @@ func UrlTestContext(parentCtx context.Context, client *http.Client, link string,
 	}
 
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		return errNoRedir
+		return http.ErrUseLastResponse
 	}
 
 	var times int
@@ -92,18 +90,18 @@ func UrlTestContext(parentCtx context.Context, client *http.Client, link string,
 		timeStart = time.Now().UnixNano()
 		resp, err := client.Do(req)
 		if err != nil {
-			if errors.Is(err, errNoRedir) {
-				err = nil
-			} else {
-				if resp != nil && resp.Body != nil {
-					_ = resp.Body.Close()
-				}
-				return 0, err
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
 			}
+			return 0, err
 		}
-		if resp != nil && resp.Body != nil {
+		statusCode := resp.StatusCode
+		if resp.Body != nil {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxUrlTestDrainBytes))
 			_ = resp.Body.Close()
+		}
+		if statusCode >= 400 {
+			return 0, fmt.Errorf("unexpected HTTP status %d", statusCode)
 		}
 	}
 

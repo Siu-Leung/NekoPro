@@ -318,6 +318,10 @@ func (b *BoxInstance) Start() (err error) {
 	if b.state != boxStateIdle {
 		return errors.New("already started")
 	}
+	if b.ctx != nil && b.ctx.Err() != nil {
+		b.state = boxStateFailed
+		return b.ctx.Err()
+	}
 	if b.Box == nil {
 		b.state = boxStateFailed
 		return errors.New("box is nil")

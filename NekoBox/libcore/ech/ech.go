@@ -89,6 +89,7 @@ func (s *ECHClientConfig) fetchEchKeys(ctx context.Context, conn net.Conn) error
 			},
 		},
 	}
+	message.SetEdns0(1232, false)
 	if isNilDNSTransport(s.localDnsTransport) {
 		return os.ErrInvalid
 	}
