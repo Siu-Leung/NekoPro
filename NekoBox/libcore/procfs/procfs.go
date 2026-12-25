@@ -45,16 +45,19 @@ func ResolveSocketByProcSearch(network string, source, destination netip.AddrPor
 
 	addr := source.Addr().Unmap()
 	port := source.Port()
-	var remoteHex string
+	// The kernel records rem_address in the address family of the table: 4 bytes
+	// in tcp/udp, 16 bytes (IPv4-mapped for dual-stack sockets) in tcp6/udp6.
+	var remoteHex, remote6Hex string
 	remoteSpecified := destination.IsValid() && destination.Port() != 0
 	if remoteSpecified {
 		dest := destination.Addr().Unmap()
+		b16 := dest.As16()
+		remote6Hex = formatProcAddr(b16[:], destination.Port())
 		if dest.Is4() {
 			b := dest.As4()
 			remoteHex = formatProcAddr(b[:], destination.Port())
 		} else {
-			b := dest.As16()
-			remoteHex = formatProcAddr(b[:], destination.Port())
+			remoteHex = remote6Hex
 		}
 	}
 
@@ -80,7 +83,7 @@ func ResolveSocketByProcSearch(network string, source, destination netip.AddrPor
 			var zero16 [16]byte
 			wild6 = formatProcAddr(zero16[:], port)
 		}
-		uid6, wildUID6 := searchProcFile(filepath.Join(procNetRoot, proto+"6"), exact6, wild6, remoteHex, isTCP)
+		uid6, wildUID6 := searchProcFile(filepath.Join(procNetRoot, proto+"6"), exact6, wild6, remote6Hex, isTCP)
 		if uid6 >= 0 {
 			return uid6
 		}
@@ -100,7 +103,7 @@ func ResolveSocketByProcSearch(network string, source, destination netip.AddrPor
 		var zero16 [16]byte
 		wild6 = formatProcAddr(zero16[:], port)
 	}
-	uid6, wildUID6 := searchProcFile(filepath.Join(procNetRoot, proto+"6"), exact6, wild6, remoteHex, isTCP)
+	uid6, wildUID6 := searchProcFile(filepath.Join(procNetRoot, proto+"6"), exact6, wild6, remote6Hex, isTCP)
 	if uid6 >= 0 {
 		return uid6
 	}
