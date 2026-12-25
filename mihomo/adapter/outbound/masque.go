@@ -599,9 +599,20 @@ func (w *Masque) Close() error {
 		_ = w.l4Client.Close()
 	}
 	if w.resolver != nil {
-		w.resolver.ResetConnection()
+		closePrivateResolver(w.resolver)
 	}
 	return nil
+}
+
+func closePrivateResolver(r resolver.Resolver) {
+	if r == nil {
+		return
+	}
+	if closer, ok := r.(interface{ Close() error }); ok {
+		_ = closer.Close()
+		return
+	}
+	r.ResetConnection()
 }
 
 // effectiveTargetResolver selects the resolver for proxied target domains:

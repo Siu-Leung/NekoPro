@@ -240,11 +240,16 @@ func (o *OpenVPN) Close() error {
 	_ = o.runLock.Acquire(context.Background(), 1)
 	client := o.client
 	tunDevice := o.tunDevice
+	remoteResolver := o.resolver
 	o.client = nil
 	o.tunDevice = nil
+	o.resolver = nil
 	o.running = false
 	o.runLock.Release(1)
 
+	if remoteResolver != nil {
+		closePrivateResolver(remoteResolver)
+	}
 	if client != nil {
 		_ = client.Close()
 	}

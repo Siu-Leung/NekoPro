@@ -375,6 +375,7 @@ func zeroTierTransportInterfaces() ([]ZTTransport.Interface, error) {
 func (z *ZeroTier) detachStackLocked() ipStack {
 	device := z.tunDevice
 	z.tunDevice = nil
+	closePrivateResolver(z.resolver)
 	z.resolver = nil
 	return device
 }
@@ -1009,6 +1010,7 @@ func (z *ZeroTier) applyNetworkConfig(config ZT.NetworkConfigData, generation ui
 		return errZeroTierStaleConfig
 	}
 	replacedDevice := z.tunDevice
+	replacedResolver := z.resolver
 	z.config = config
 	z.tunDevice = device
 	z.resolver = remoteResolver
@@ -1018,6 +1020,11 @@ func (z *ZeroTier) applyNetworkConfig(config ZT.NetworkConfigData, generation ui
 	z.configGeneration++
 	z.notifyStateLocked()
 	z.stateMu.Unlock()
+	if replacedResolver != nil && replacedResolver != remoteResolver {
+		if closer, ok := replacedResolver.(interface{ Close() error }); ok {
+			_ = closer.Close()
+		}
+	}
 	if !replaceDevice {
 		return nil
 	}

@@ -811,6 +811,9 @@ func (w *WireGuard) Close() error {
 	if wgDevice != nil {
 		wgDevice.Close()
 	}
+	if w.resolver != nil {
+		closePrivateResolver(w.resolver)
+	}
 	return nil
 }
 

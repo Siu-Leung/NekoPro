@@ -431,6 +431,39 @@ func (r *Resolver) ResetConnection() {
 	}
 }
 
+// Close releases all underlying DNS client resources (including clearing any
+// runtime.SetFinalizer hooks on DoH/DoT/DoQ clients so private resolvers bound
+// to a ProxyAdapter do not form uncollectable finalizer reference cycles).
+func (r *Resolver) Close() error {
+	if r == nil {
+		return nil
+	}
+	r.group.Reset()
+	if r.cache != nil {
+		r.cache.Clear()
+	}
+	closeClient := func(c dnsClient) {
+		if closer, ok := c.(interface{ Close() error }); ok {
+			_ = closer.Close()
+		}
+	}
+	for _, c := range r.main {
+		closeClient(c)
+	}
+	for _, c := range r.fallback {
+		closeClient(c)
+	}
+	for _, p := range r.policy {
+		if closer, ok := p.(interface{ Close() error }); ok {
+			_ = closer.Close()
+		}
+	}
+	if dr := r.defaultResolver; dr != nil {
+		_ = dr.Close()
+	}
+	return nil
+}
+
 type NameServer struct {
 	Net          string
 	Addr         string
