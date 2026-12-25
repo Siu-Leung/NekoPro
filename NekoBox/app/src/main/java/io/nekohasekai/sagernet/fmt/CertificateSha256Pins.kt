@@ -164,3 +164,17 @@ fun firstCertSha256PinAsHexOrNull(raw: String?): String? {
     }
     return null
 }
+
+/**
+ * Single choke-point rule for outbound TLS `insecure`: per-profile `allowInsecure`
+ * is suppressed whenever explicit trust anchors (leaf SHA-256 pins or custom CA PEM)
+ * are configured, while the explicit global debug override (`globalAllowInsecure`)
+ * continues to take effect.
+ */
+fun resolveEffectiveTlsInsecure(
+    allowInsecure: Boolean?,
+    globalAllowInsecure: Boolean,
+    hasCertPin: Boolean,
+    hasCustomCa: Boolean,
+): Boolean = (!hasCertPin && !hasCustomCa && allowInsecure == true) || globalAllowInsecure
+

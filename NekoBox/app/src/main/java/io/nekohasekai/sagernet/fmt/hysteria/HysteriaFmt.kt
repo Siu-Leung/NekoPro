@@ -6,6 +6,7 @@ import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.fmt.LOCALHOST
 import io.nekohasekai.sagernet.fmt.parseCertSha256PinList
 import io.nekohasekai.sagernet.fmt.parseCertSha256PinListStrict
+import io.nekohasekai.sagernet.fmt.resolveEffectiveTlsInsecure
 import io.nekohasekai.sagernet.fmt.v2ray.stripPortFromHostAuthority
 import io.nekohasekai.sagernet.ktx.*
 import moe.matsuri.nb4a.SingBoxOptions
@@ -445,7 +446,12 @@ fun buildSingBoxOutboundHysteriaBean(
                 } else if (pins.isNotEmpty()) {
                     certificate_sha256 = pins
                 }
-                insecure = (pins.isEmpty() && bean.allowInsecure == true) || globalAllowInsecure
+                insecure = resolveEffectiveTlsInsecure(
+                    allowInsecure = bean.allowInsecure,
+                    globalAllowInsecure = globalAllowInsecure,
+                    hasCertPin = pins.isNotEmpty(),
+                    hasCustomCa = !bean.caText.isNullOrBlank(),
+                )
                 enabled = true
             }
         }
@@ -481,7 +487,12 @@ fun buildSingBoxOutboundHysteriaBean(
                 } else if (pins.isNotEmpty()) {
                     certificate_sha256 = pins
                 }
-                insecure = (pins.isEmpty() && bean.allowInsecure == true) || globalAllowInsecure
+                insecure = resolveEffectiveTlsInsecure(
+                    allowInsecure = bean.allowInsecure,
+                    globalAllowInsecure = globalAllowInsecure,
+                    hasCertPin = pins.isNotEmpty(),
+                    hasCustomCa = !bean.caText.isNullOrBlank(),
+                )
                 enabled = true
             }
         }

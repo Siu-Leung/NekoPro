@@ -2,6 +2,7 @@ package moe.matsuri.nb4a.proxy.anytls
 
 import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.fmt.parseCertSha256PinListStrict
+import io.nekohasekai.sagernet.fmt.resolveEffectiveTlsInsecure
 import io.nekohasekai.sagernet.fmt.toUniversalLink
 import io.nekohasekai.sagernet.fmt.v2ray.isCertSha256Fingerprint
 import io.nekohasekai.sagernet.fmt.v2ray.normalizeUtlsFingerprint
@@ -32,8 +33,16 @@ internal fun buildSingBoxOutboundAnyTLSBean(
             enabled = true
             server_name = stripPortFromHostAuthority(bean.sni).blankAsNull()
             val parsedPins = parseAnyTLSCertificatePins(bean.certificateSha256)
-            if ((parsedPins.isEmpty() && bean.allowInsecure == true) || globalAllowInsecure) insecure = true
             val customPem = bean.certificates.blankAsNull()
+            if (resolveEffectiveTlsInsecure(
+                    allowInsecure = bean.allowInsecure,
+                    globalAllowInsecure = globalAllowInsecure,
+                    hasCertPin = parsedPins.isNotEmpty(),
+                    hasCustomCa = customPem != null,
+                )
+            ) {
+                insecure = true
+            }
             // Fail fast before core start: sing-box rejects combining PEM CA certs with leaf SHA-256 pins.
             require(parsedPins.isEmpty() || customPem == null) {
                 "AnyTLS cannot combine custom PEM certificates with certificate SHA-256 pins"

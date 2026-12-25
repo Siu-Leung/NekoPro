@@ -6,6 +6,7 @@ import io.nekohasekai.sagernet.fmt.firstCertSha256PinAsHexOrNull
 import io.nekohasekai.sagernet.fmt.http.HttpBean
 import io.nekohasekai.sagernet.fmt.parseCertSha256PinList
 import io.nekohasekai.sagernet.fmt.parseCertSha256PinListStrict
+import io.nekohasekai.sagernet.fmt.resolveEffectiveTlsInsecure
 import io.nekohasekai.sagernet.fmt.toUniversalLink
 import io.nekohasekai.sagernet.fmt.trojan.TrojanBean
 import io.nekohasekai.sagernet.ktx.*
@@ -938,7 +939,13 @@ fun buildSingBoxOutboundTLS(
             }
         }.distinct()
         val hasCertPin = certPins.isNotEmpty() || isCertSha256Fingerprint(bean.utlsFingerprint)
-        insecure = (!hasCertPin && bean.allowInsecure == true) || globalAllowInsecure
+        val hasCustomCa = !bean.certificates.isNullOrBlank()
+        insecure = resolveEffectiveTlsInsecure(
+            allowInsecure = bean.allowInsecure,
+            globalAllowInsecure = globalAllowInsecure,
+            hasCertPin = hasCertPin,
+            hasCustomCa = hasCustomCa,
+        )
         val effectiveSni = resolveEffectiveTlsServerName(bean)
         if (effectiveSni.isNotEmpty()) server_name = effectiveSni
         alpn = resolveSingBoxAlpn(bean)
@@ -1061,7 +1068,12 @@ fun buildSingBoxOutboundStandardV2RayBean(
                                     ech_config = bean.echConfig
                                 }
                             }
-                            skip_cert_verify = (pinnedHex.isNullOrBlank() && bean.allowInsecure == true) || globalAllowInsecure
+                            skip_cert_verify = resolveEffectiveTlsInsecure(
+                                allowInsecure = bean.allowInsecure,
+                                globalAllowInsecure = globalAllowInsecure,
+                                hasCertPin = !pinnedHex.isNullOrBlank(),
+                                hasCustomCa = !bean.certificates.isNullOrBlank(),
+                            )
                         }
                         if (isXHTTP) {
                             xhttp_path = bean.path

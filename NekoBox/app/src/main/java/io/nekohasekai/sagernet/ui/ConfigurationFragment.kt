@@ -812,7 +812,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                                         val bytes = readBoundedBytes(zip, remaining)
                                         totalBytes += bytes.size
                                         val fileText = String(bytes, Charsets.UTF_8)
-                                        RawUpdater.parseRaw(fileText, entry.name)
+                                        RawUpdater.parseExternalImport(fileText, entry.name)
                                             ?.let { pl -> proxies.addAll(pl) }
                                     } finally {
                                         zip.closeEntry()
@@ -825,7 +825,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                             val fileText = inputStream.use {
                                 String(readBoundedBytes(it, 16 * 1024 * 1024), Charsets.UTF_8)
                             }
-                            RawUpdater.parseRaw(fileText, fileName ?: "")
+                            RawUpdater.parseExternalImport(fileText, fileName ?: "")
                                 ?.let { pl -> proxies.addAll(pl) }
                         }
                         if (proxies.isEmpty()) onMainDispatcher {
@@ -885,7 +885,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                     snackbar(getString(R.string.clipboard_empty)).show()
                 } else runOnDefaultDispatcher {
                     try {
-                        val proxies = RawUpdater.parseRaw(text)
+                        val proxies = RawUpdater.parseExternalImport(text)
                         if (proxies.isNullOrEmpty()) onMainDispatcher {
                             if (!isAdded) return@onMainDispatcher
                             snackbar(getString(R.string.no_proxies_found_in_clipboard)).show()

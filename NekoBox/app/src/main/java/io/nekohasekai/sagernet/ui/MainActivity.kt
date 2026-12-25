@@ -192,7 +192,7 @@ class MainActivity : ThemedActivity(),
             return
         }
         val profiles = try {
-            RawUpdater.parseRaw(sharedText).orEmpty()
+            RawUpdater.parseExternalImport(sharedText).orEmpty()
         } catch (e: SubscriptionFoundException) {
             importSubscription(e.link.toUri())
             return
@@ -285,7 +285,7 @@ class MainActivity : ThemedActivity(),
 
     suspend fun importProfile(uri: Uri) {
         val profiles = try {
-            parseProxies(uri.toString()).takeIf { it.isNotEmpty() }
+            RawUpdater.parseExternalProxies(uri.toString()).takeIf { it.isNotEmpty() }
                 ?: error(getString(R.string.no_proxies_found))
         } catch (e: Exception) {
             onMainDispatcher {

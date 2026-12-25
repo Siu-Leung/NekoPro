@@ -3,6 +3,7 @@ package io.nekohasekai.sagernet.fmt.tuic
 import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.fmt.parseCertSha256PinList
 import io.nekohasekai.sagernet.fmt.parseCertSha256PinListStrict
+import io.nekohasekai.sagernet.fmt.resolveEffectiveTlsInsecure
 import io.nekohasekai.sagernet.fmt.v2ray.stripPortFromHostAuthority
 import io.nekohasekai.sagernet.ktx.linkBuilder
 import io.nekohasekai.sagernet.ktx.redactLink
@@ -128,7 +129,12 @@ internal fun buildSingBoxOutboundTuicBean(
                 certificate_sha256 = pins
             }
             disable_sni = bean.disableSNI!!
-            insecure = (pins.isEmpty() && bean.allowInsecure == true) || globalAllowInsecure
+            insecure = resolveEffectiveTlsInsecure(
+                allowInsecure = bean.allowInsecure,
+                globalAllowInsecure = globalAllowInsecure,
+                hasCertPin = pins.isNotEmpty(),
+                hasCustomCa = !bean.caText.isNullOrBlank(),
+            )
             enabled = true
         }
     }

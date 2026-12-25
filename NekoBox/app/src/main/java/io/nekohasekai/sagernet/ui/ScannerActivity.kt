@@ -161,7 +161,7 @@ class ScannerActivity : ThemedActivity(),
     private suspend fun importScanResult(result: Result?) {
         try {
             val text = result?.text ?: throw Exception("QR code not found")
-            val results = RawUpdater.parseRaw(text)
+            val results = RawUpdater.parseExternalImport(text)
             if (!results.isNullOrEmpty()) {
                 val currentGroupId = DataStore.selectedGroupForImport()
                 if (DataStore.selectedGroup != currentGroupId) {

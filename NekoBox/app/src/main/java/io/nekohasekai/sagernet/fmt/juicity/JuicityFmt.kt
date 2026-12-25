@@ -1,6 +1,7 @@
 package io.nekohasekai.sagernet.fmt.juicity
 
 import io.nekohasekai.sagernet.database.DataStore
+import io.nekohasekai.sagernet.fmt.resolveEffectiveTlsInsecure
 import io.nekohasekai.sagernet.fmt.v2ray.stripPortFromHostAuthority
 import io.nekohasekai.sagernet.ktx.linkBuilder
 import io.nekohasekai.sagernet.ktx.redactLink
@@ -32,8 +33,10 @@ fun parseJuicity(url: String): JuicityBean {
             pinnedCertchainSha256 = normalizePinnedCertChainHash(rawPin.replace(' ', '+'))
                 ?: throw IllegalArgumentException("Invalid Juicity pinned_certchain_sha256")
         }
-        (link.queryParameter("allow_insecure") ?: link.queryParameter("insecure"))?.let {
-            if (it == "1" || it.equals("true", ignoreCase = true)) allowInsecure = true
+        if (pinnedCertchainSha256.isNullOrBlank()) {
+            (link.queryParameter("allow_insecure") ?: link.queryParameter("insecure"))?.let {
+                if (it == "1" || it.equals("true", ignoreCase = true)) allowInsecure = true
+            }
         }
         link.queryParameter("congestion_control")?.takeIf { it.isNotBlank() }?.let {
             congestionControl = it
@@ -58,8 +61,7 @@ fun JuicityBean.toUri(): String {
     val hash = pinnedCertchainSha56OrNull()
     if (!hash.isNullOrBlank()) {
         builder.addQueryParameter("pinned_certchain_sha256", hash)
-    }
-    if (java.lang.Boolean.TRUE == allowInsecure) {
+    } else if (java.lang.Boolean.TRUE == allowInsecure) {
         builder.addQueryParameter("allow_insecure", "1")
     }
     if (!name.isNullOrBlank()) {
@@ -102,7 +104,12 @@ fun buildSingBoxOutboundJuicityBean(
                 server_name = effectiveSni
             }
             val hasHash = !normalizedPin.isNullOrBlank()
-            insecure = java.lang.Boolean.TRUE == bean.allowInsecure || globalAllowInsecure || hasHash
+            insecure = resolveEffectiveTlsInsecure(
+                allowInsecure = bean.allowInsecure,
+                globalAllowInsecure = globalAllowInsecure,
+                hasCertPin = hasHash,
+                hasCustomCa = false,
+            )
         }
 
         if (!normalizedPin.isNullOrBlank()) {

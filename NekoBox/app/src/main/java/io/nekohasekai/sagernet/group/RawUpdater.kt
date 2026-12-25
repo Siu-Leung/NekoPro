@@ -123,12 +123,23 @@ object RawUpdater : GroupUpdater() {
         }
     }
 
-    internal fun sanitizeSubscriptionBeans(beans: List<AbstractBean>): List<AbstractBean> {
+    internal fun sanitizeSubscriptionBeans(beans: List<AbstractBean>): List<AbstractBean> =
+        sanitizeUntrustedBeans(beans)
+
+    internal fun sanitizeUntrustedBeans(beans: List<AbstractBean>): List<AbstractBean> {
         val sanitized = ArrayList<AbstractBean>(beans.size)
         for (bean in beans) {
+            if (bean is moe.matsuri.nb4a.proxy.neko.NekoBean) {
+                // Reject arbitrary third-party Neko plugin beans from untrusted external or subscription imports.
+                continue
+            }
+            if (bean is io.nekohasekai.sagernet.fmt.ssh.SSHBean && bean.publicKey.isNullOrBlank()) {
+                // Reject host-keyless SSH profiles from untrusted imports to prevent MITM fallback.
+                continue
+            }
             if (bean is ConfigBean) {
                 if (bean.type != 1) {
-                    // Reject full sing-box root configs (or unset type defaulting to 0) from untrusted subscriptions.
+                    // Reject full sing-box root configs (or unset type defaulting to 0) from untrusted imports.
                     continue
                 }
                 val rawConfig = bean.config?.trim().orEmpty()
@@ -958,6 +969,22 @@ object RawUpdater : GroupUpdater() {
 
     suspend fun parseRaw(text: String, fileName: String = ""): List<AbstractBean>? =
         parseRaw(text, fileName, forSubscription = false)
+
+    /**
+     * Single choke-point parser for untrusted external UI imports (clipboard, file/ZIP,
+     * QR scanner, ACTION_SEND). Keeps manual multi-line tolerance and subscription-link
+     * detection while rejecting full sing-box root configs, Neko plugin beans, host-keyless
+     * SSH nodes, custom JSON overrides, and local filesystem path options.
+     */
+    suspend fun parseExternalImport(text: String, fileName: String = ""): List<AbstractBean>? =
+        parseRaw(text, fileName, forSubscription = false)?.let(::sanitizeUntrustedBeans)
+
+    /**
+     * Single choke-point parser for untrusted external deep-link / share URI imports
+     * (e.g. BROWSABLE `sn://` links).
+     */
+    suspend fun parseExternalProxies(text: String): List<AbstractBean> =
+        sanitizeUntrustedBeans(parseProxies(text, forSubscription = false))
 
     /** Only the explicit node resolver or a proven listener mirror set is eligible. */
     internal fun extractClashProxyServerNameservers(text: String): List<String> = ClashDnsCandidates.parse(text).auto
