@@ -13,6 +13,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	outboundAdapter "github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/dialer"
+	"github.com/sagernet/sing-box/common/releaseconn"
 	boxConstant "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -162,7 +163,7 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 		if err != nil {
 			return nil, err
 		}
-		return &trackedConn{conn, release}, nil
+		return releaseconn.New(conn, release), nil
 	case N.NetworkUDP:
 		pc, err := h.ListenPacket(ctx, destination)
 		if err != nil {
@@ -196,20 +197,6 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	// mihomo resolved a domain destination into meta.DstIP and the returned
 	// connection only accepts IP addresses; translate between them.
 	return &trackedPacketConn{mihomo_adapter.WrapResolvedPacketConn(pc, meta, destination), release}, nil
-}
-
-type trackedConn struct {
-	net.Conn
-	release func()
-}
-
-func (c *trackedConn) Close() error {
-	defer c.release()
-	return c.Conn.Close()
-}
-
-func (c *trackedConn) Upstream() any {
-	return c.Conn
 }
 
 type trackedPacketConn struct {

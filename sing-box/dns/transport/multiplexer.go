@@ -67,6 +67,7 @@ type queryMultiplexer struct {
 type multiplexConn struct {
 	net.Conn
 	writeAccess      sync.Mutex
+	keepaliveMu      sync.Mutex
 	readEpoch        atomic.Uint64
 	inFlight         atomic.Int32
 	keepaliveTimeout atomic.Int64
@@ -74,34 +75,36 @@ type multiplexConn struct {
 }
 
 func (c *multiplexConn) refreshDeadline() {
+	c.keepaliveMu.Lock()
+	defer c.keepaliveMu.Unlock()
+	if c.expiresAt.Load() < 0 {
+		return
+	}
 	timeout := c.keepaliveTimeout.Load()
 	if timeout <= 0 {
 		return
 	}
-	for {
-		current := c.expiresAt.Load()
-		if current < 0 {
-			return
-		}
-		next := monotonicNow() + timeout
-		if c.expiresAt.CompareAndSwap(current, next) {
-			return
-		}
-	}
+	c.expiresAt.Store(monotonicNow() + timeout)
 }
 
 func (c *multiplexConn) updateKeepalive(timeout time.Duration) {
+	c.keepaliveMu.Lock()
+	defer c.keepaliveMu.Unlock()
 	if timeout <= 0 {
+		c.keepaliveTimeout.Store(0)
 		c.expiresAt.Store(-1)
 		return
 	}
 	effective := timeout - min(timeout/10, time.Second)
 	if effective <= 0 {
+		c.keepaliveTimeout.Store(0)
 		c.expiresAt.Store(-1)
 		return
 	}
 	c.keepaliveTimeout.Store(int64(effective))
-	c.refreshDeadline()
+	if c.expiresAt.Load() >= 0 {
+		c.expiresAt.Store(monotonicNow() + int64(effective))
+	}
 }
 
 func (c *multiplexConn) isAlive() bool {

@@ -21,6 +21,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	outboundAdapter "github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/dialer"
+	"github.com/sagernet/sing-box/common/releaseconn"
 	boxConstant "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -536,7 +537,7 @@ func (h *Outbound) createProxy(ctx context.Context, destination M.Socksaddr) (ne
 	if err != nil {
 		return nil, err
 	}
-	return &trackedConn{conn, release}, nil
+	return releaseconn.New(conn, release), nil
 }
 
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
@@ -606,20 +607,6 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	metadata.Destination = destination
 	h.logger.InfoContext(ctx, "vless-xhttp outbound UoT packet connection to ", destination)
 	return h.uotClient.ListenPacket(ctx, destination)
-}
-
-type trackedConn struct {
-	net.Conn
-	release func()
-}
-
-func (c *trackedConn) Close() error {
-	defer c.release()
-	return c.Conn.Close()
-}
-
-func (c *trackedConn) Upstream() any {
-	return c.Conn
 }
 
 type trackedPacketConn struct {

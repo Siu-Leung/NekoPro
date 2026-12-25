@@ -10,6 +10,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/dialer"
+	"github.com/sagernet/sing-box/common/releaseconn"
 	"github.com/sagernet/sing-box/common/tls"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
@@ -402,24 +403,7 @@ func (h *Outbound) createProxy(ctx context.Context, destination M.Socksaddr) (ne
 		h.releaseClientStream(gen)
 		return nil, net.ErrClosed
 	}
-	return &trackedConn{
-		Conn:    conn,
-		release: sync.OnceFunc(func() { h.releaseClientStream(gen) }),
-	}, nil
-}
-
-type trackedConn struct {
-	net.Conn
-	release func()
-}
-
-func (c *trackedConn) Close() error {
-	defer c.release()
-	return c.Conn.Close()
-}
-
-func (c *trackedConn) Upstream() any {
-	return c.Conn
+	return releaseconn.New(conn, func() { h.releaseClientStream(gen) }), nil
 }
 
 type anytlsDialer func(ctx context.Context, destination M.Socksaddr) (net.Conn, error)
