@@ -612,14 +612,19 @@ class V154ProtocolAndConfigRegressionTest {
 
     @Test
     fun protocolFmtRegressionsAndConfigBuilderMulticastOrder() {
-        // JuicityFmt preserves '+' decoded as space in query parameter (normalized to URL-safe '-') and parses insecure=true
+        // JuicityFmt preserves '+' decoded as space in query parameter (normalized to URL-safe '-'),
+        // suppresses insecure=true when pinned (matching AnyTLS below), and parses insecure=true when unpinned.
         val base64PinWithPlus = "ab+cd/ef0123456789+/0123456789+/01234567890="
         val juicity = parseJuicity(
             "juicity://00000000-0000-4000-8000-000000000001:pw@j.example:443?pinned_certchain_sha256=$base64PinWithPlus&insecure=true"
         )
         assertEquals(base64PinWithPlus.replace('/', '_').replace('+', '-'), juicity.pinnedCertchainSha256)
         assertFalse(juicity.pinnedCertchainSha256!!.contains(' '))
-        assertEquals(true, juicity.allowInsecure)
+        assertFalse(juicity.allowInsecure == true)
+        val juicityUnpinned = parseJuicity(
+            "juicity://00000000-0000-4000-8000-000000000001:pw@j.example:443?insecure=true"
+        )
+        assertEquals(true, juicityUnpinned.allowInsecure)
 
         // AnyTLS URI with 64-hex cert pin in fp clears insecure=1
         val anyTlsPinned = parseAnytls("anytls://pw@any.example:443?fp=$sha256PinHex&insecure=1")
