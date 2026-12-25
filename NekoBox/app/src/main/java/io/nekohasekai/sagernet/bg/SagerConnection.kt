@@ -36,12 +36,18 @@ class SagerConnection internal constructor(
     )
 
     companion object {
-        val serviceClass
-            get() = when (DataStore.serviceMode) {
-                Key.MODE_PROXY -> ProxyService::class
-                Key.MODE_VPN -> VpnService::class
-                else -> throw UnknownError()
-            }.java
+        internal fun resolveServiceClassForMode(mode: String?): Class<out android.app.Service> =
+            when (mode) {
+                Key.MODE_PROXY -> ProxyService::class.java
+                Key.MODE_VPN -> VpnService::class.java
+                else -> {
+                    Logs.w("Unknown serviceMode '${mode.orEmpty()}', falling back to VpnService")
+                    VpnService::class.java
+                }
+            }
+
+        val serviceClass: Class<out android.app.Service>
+            get() = resolveServiceClassForMode(DataStore.serviceMode)
 
         const val CONNECTION_ID_SHORTCUT = 0
         const val CONNECTION_ID_TILE = 1

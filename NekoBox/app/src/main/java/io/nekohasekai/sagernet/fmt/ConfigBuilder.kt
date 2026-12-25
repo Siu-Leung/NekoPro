@@ -737,7 +737,15 @@ fun buildConfig(
         }
         // build outbounds from route item (reuse existing tag if already built in selector group)
         populateExtraProxyTags(extraProxies.keys, tagMap) { key ->
+            referencedProfileIds.add(key)
             val target = extraProxies.getValue(key)
+            (target.requireBean() as? ChainBean)?.proxies?.forEach { hopId ->
+                if (hopId > 0L) referencedProfileIds.add(hopId)
+            }
+            SagerDatabase.groupDao.getById(target.groupId)?.let { targetGroup ->
+                if (targetGroup.frontProxy > 0L) referencedProfileIds.add(targetGroup.frontProxy)
+                if (targetGroup.landingProxy > 0L) referencedProfileIds.add(targetGroup.landingProxy)
+            }
             if (target.type == TYPE_CONFIG && (target.requireBean() as? ConfigBean)?.type == 0) {
                 Logs.w("Skipping full-config profile '${target.displayName()}' (#$key) as routing rule outbound target")
                 null
@@ -1708,8 +1716,9 @@ internal fun reconcileUserRouteRule(
     val chosenOutbound = if (usesOutbound) customOutStr ?: guiTarget else null
     if (chosenOutbound != null) {
         merged["outbound"] = chosenOutbound
-    } else if (action == "route" && (customActionStr == "route" || effectiveAction == "route-options")) {
-        // Honor an explicit request to route even when GUI Block cannot supply an outbound.
+    } else if (action == "route" && guiIsBlock && (customActionStr == "route" || effectiveAction == "route-options")) {
+        // Honor an explicit request to route even when GUI Block cannot supply an outbound,
+        // without silently falling back to TAG_PROXY when a pinned profile failed to build.
         merged["outbound"] = TAG_PROXY
     } else if (action == "route" || (action == "bypass" && ruleOutboundId > 0L)) {
         return ReconciledUserRouteRule(null, true, false, false)
@@ -1723,7 +1732,7 @@ internal fun reconcileUserRouteRule(
         this.action = merged["action"] as? String
         outbound = merged["outbound"] as? String
     }
-    val emitDnsRules = rawCustomConfig.isNullOrBlank() && !isLogical &&
+    val emitDnsRules = customMap.isEmpty() && !isLogical &&
         (action == "route" || (guiIsBlock && action == "reject")) &&
         merged.none { (key, value) ->
             key in DEFAULT_ROUTE_MATCH_KEYS && key !in DNS_PROJECTABLE_MATCH_KEYS && hasRouteMatchValue(value)

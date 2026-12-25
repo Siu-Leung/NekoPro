@@ -69,6 +69,7 @@ object GroupManager {
             affectedGroupIds = setOf(groupId),
             preDeleteDeps = preDeleteDeps,
         )
+        io.nekohasekai.sagernet.group.SubscriptionConfigStore.delete(groupId)
         iterator { groupUpdated(groupId) }
     }
 

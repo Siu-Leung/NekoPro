@@ -20,6 +20,30 @@ import java.util.regex.Pattern
 
 object CrashHandler : Thread.UncaughtExceptionHandler {
 
+    private const val CRASH_LOOP_WINDOW_MS = 10_000L
+    private const val MAX_REBIRTH_CRASHES_IN_WINDOW = 2
+    private const val CRASH_MARKER_FILE = "crash_rebirth_timestamps.txt"
+
+    internal fun shouldTriggerRebirth(
+        markerFile: java.io.File,
+        nowMs: Long = System.currentTimeMillis(),
+        windowMs: Long = CRASH_LOOP_WINDOW_MS,
+        maxCrashesInWindow: Int = MAX_REBIRTH_CRASHES_IN_WINDOW,
+    ): Boolean {
+        val recent = runCatching {
+            if (!markerFile.isFile) emptyList()
+            else markerFile.readLines(Charsets.UTF_8)
+                .mapNotNull { it.trim().toLongOrNull() }
+                .filter { ts -> ts <= nowMs && (nowMs - ts) <= windowMs }
+        }.getOrDefault(emptyList())
+        val updated = (recent + nowMs).takeLast(maxCrashesInWindow + 1)
+        runCatching {
+            markerFile.parentFile?.mkdirs()
+            markerFile.writeText(updated.joinToString("\n"), Charsets.UTF_8)
+        }
+        return recent.size < (maxCrashesInWindow - 1).coerceAtLeast(1)
+    }
+
     @Suppress("UNNECESSARY_SAFE_CALL")
     override fun uncaughtException(thread: Thread, throwable: Throwable) {
         // note: libc / go panic is in android log
@@ -33,6 +57,21 @@ object CrashHandler : Thread.UncaughtExceptionHandler {
             Logs.e(thread.toString())
             Logs.e(throwable.stackTraceToString())
         } catch (e: Exception) {
+        }
+
+        val allowRebirth = runCatching {
+            val marker = java.io.File(app.noBackupFilesDir, CRASH_MARKER_FILE)
+            shouldTriggerRebirth(marker)
+        }.getOrDefault(false)
+
+        if (!allowRebirth) {
+            try {
+                Log.e("CrashHandler", "Rapid crash loop detected; suppressing ProcessPhoenix rebirth")
+            } catch (_: Throwable) {
+            }
+            android.os.Process.killProcess(android.os.Process.myPid())
+            System.exit(10)
+            return
         }
 
         try {

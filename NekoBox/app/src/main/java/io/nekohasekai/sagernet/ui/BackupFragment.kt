@@ -112,6 +112,10 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
             val backupConfigurations = binding.backupConfigurations.isChecked
             val backupRules = binding.backupRules.isChecked
             val backupSettings = binding.backupSettings.isChecked
+            if (!backupConfigurations && !backupRules && !backupSettings) {
+                snackbar(getString(R.string.invalid_backup_file)).show()
+                return@setOnClickListener
+            }
             runOnDefaultDispatcher {
                 if (!writeBackup(pendingExportFile(), backupConfigurations, backupRules, backupSettings)) {
                     return@runOnDefaultDispatcher
@@ -132,6 +136,10 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
             val backupConfigurations = binding.backupConfigurations.isChecked
             val backupRules = binding.backupRules.isChecked
             val backupSettings = binding.backupSettings.isChecked
+            if (!backupConfigurations && !backupRules && !backupSettings) {
+                snackbar(getString(R.string.invalid_backup_file)).show()
+                return@setOnClickListener
+            }
             runOnDefaultDispatcher {
                 val shareDir = File(app.cacheDir, "share_backup").apply { mkdirs() }
                 shareDir.listFiles()?.forEach { it.delete() }
@@ -463,7 +471,12 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
         if (profiles != null && groups != null) {
             require(profileIds != null && profileIds.size == profiles.size && profileIds.all { it > 0L } &&
                 groupIds != null && groupIds.size == groups.size && groupIds.all { it > 0L } &&
-                profiles.all { it.groupId in groupIds }
+                profiles.all { it.groupId in groupIds } &&
+                validBackupProxyGraphReferences(
+                    chainHopIds = profiles.mapNotNull { (it.requireBean() as? io.nekohasekai.sagernet.fmt.internal.ChainBean)?.proxies },
+                    groupFrontLandingIds = groups.map { it.frontProxy to it.landingProxy },
+                    profileIds = profileIds,
+                )
             ) { app.getString(R.string.invalid_backup_file) }
         }
 

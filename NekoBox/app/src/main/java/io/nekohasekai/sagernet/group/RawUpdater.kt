@@ -877,7 +877,6 @@ object RawUpdater : GroupUpdater() {
             }
 
             SagerDatabase.groupDao.updateGroup(mergedGroup)
-            commitDisk()
 
             TxCommitData(
                 mergedGroup = mergedGroup,
@@ -895,6 +894,9 @@ object RawUpdater : GroupUpdater() {
                 deletedIds = deletedIds,
             )
         } ?: return null
+
+        // Persist disk snapshot only after SQLite transaction commits cleanly so a rollback never leaves stale disk state.
+        commitDisk()
 
         return SubscriptionCommitOutcome(
             committedCount = proxies.size,
