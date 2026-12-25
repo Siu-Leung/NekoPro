@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"libcore/device"
+	"libcore/netsafe"
 	"net"
 	"net/http"
 	"net/netip"
@@ -332,7 +333,14 @@ func isUsableLiteralAddr(addr netip.Addr) bool {
 		}
 		return true
 	}
-	return true
+	if v4, ok := netsafe.EmbeddedIPv4(unmapped); ok {
+		return isUsableLiteralAddr(v4)
+	}
+	// Reject deprecated/discard-only IPv6 prefixes while still allowing Tailscale/LAN ULA literals.
+	if unmapped.IsPrivate() {
+		return true
+	}
+	return netsafe.IsPublicUnicast(unmapped)
 }
 
 func isUsableResolvedAddr(addr netip.Addr) bool {
@@ -350,6 +358,9 @@ func isUsableResolvedAddr(addr netip.Addr) bool {
 
 func isPrivateOrCGNATAddr(addr netip.Addr) bool {
 	unmapped := addr.Unmap()
+	if v4, ok := netsafe.EmbeddedIPv4(unmapped); ok {
+		return isPrivateOrCGNATAddr(v4)
+	}
 	if unmapped.IsPrivate() {
 		return true
 	}

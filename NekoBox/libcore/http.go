@@ -14,6 +14,7 @@ import (
 	"io"
 	"libcore/device"
 	"libcore/ech"
+	"libcore/netsafe"
 	"log"
 	"net"
 	"net/http"
@@ -42,6 +43,15 @@ var (
 	errUnsafeRedirect    = errors.New("http redirect blocked by security policy")
 	errBodyReadTimeout   = errors.New("http response body read timed out")
 )
+
+type httpStatusError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *httpStatusError) Error() string {
+	return e.Message
+}
 
 const (
 	// DefaultHTTPResponseMaxSize is the hard cap used by the legacy gomobile
@@ -104,20 +114,34 @@ func validateRedirectPolicy(req *http.Request, via []*http.Request) error {
 		}
 	}
 	targetHost := strings.ToLower(strings.TrimSuffix(req.URL.Hostname(), "."))
-	sameInitialAuthority := len(via) > 0 && via[0].URL != nil &&
-		strings.EqualFold(via[0].URL.Host, req.URL.Host)
+	initialHost := ""
+	if len(via) > 0 && via[0].URL != nil {
+		initialHost = via[0].URL.Host
+	}
+	// Keep the cross-origin guard active for every hop once any prior hop left
+	// the initial authority (e.g. A -> B -> A cannot shed the guard via bounce).
+	stayedOnInitialAuthority := initialHost != "" && strings.EqualFold(initialHost, req.URL.Host)
+	if stayedOnInitialAuthority {
+		for _, prev := range via[1:] {
+			if prev.URL == nil || !strings.EqualFold(initialHost, prev.URL.Host) {
+				stayedOnInitialAuthority = false
+				break
+			}
+		}
+	}
 	if isForbiddenRedirectHost(targetHost) {
-		if !sameInitialAuthority {
+		if !stayedOnInitialAuthority {
 			return fmt.Errorf("%w: private or local redirect target", errUnsafeRedirect)
 		}
 	}
-	if !sameInitialAuthority {
+	if !stayedOnInitialAuthority {
 		*req = *req.WithContext(withCrossOriginRedirectGuard(req.Context()))
 	}
 	return nil
 }
 
 type crossOriginRedirectGuardKey struct{}
+type socks5SessionUsedKey struct{}
 
 func withCrossOriginRedirectGuard(ctx context.Context) context.Context {
 	if ctx == nil {
@@ -134,13 +158,29 @@ func requiresPublicDialAddr(ctx context.Context) bool {
 	return v
 }
 
+func withSocks5SessionTracker(ctx context.Context) (context.Context, *atomic.Bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	used := &atomic.Bool{}
+	return context.WithValue(ctx, socks5SessionUsedKey{}, used), used
+}
+
+func socks5SessionTracker(ctx context.Context) *atomic.Bool {
+	if ctx == nil {
+		return nil
+	}
+	used, _ := ctx.Value(socks5SessionUsedKey{}).(*atomic.Bool)
+	return used
+}
+
 var lookupIPAddrFunc = func(ctx context.Context, host string) ([]net.IPAddr, error) {
 	return net.DefaultResolver.LookupIPAddr(ctx, host)
 }
 
 // isForbiddenRedirectHost checks whether a redirect target host is a local
 // hostname or non-public IP literal (loopback, RFC1918, link-local, CGNAT,
-// FakeIP 198.18.0.0/15, IPv6 ULA, unspecified, multicast, or reserved).
+// FakeIP 198.18.0.0/15, IPv6 ULA/NAT64-private/6to4-private, unspecified, multicast, or reserved).
 func isForbiddenRedirectHost(host string) bool {
 	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") {
 		return true
@@ -153,28 +193,7 @@ func isForbiddenRedirectHost(host string) bool {
 }
 
 func isForbiddenRedirectAddr(addr netip.Addr) bool {
-	if !addr.IsValid() {
-		return true
-	}
-	addr = addr.Unmap()
-	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
-		addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
-		return true
-	}
-	if addr.Is4() {
-		b := addr.As4()
-		// Block 0.0.0.0/8, CGNAT 100.64.0.0/10, FakeIP/benchmark 198.18.0.0/15, and reserved >= 224/3.
-		if b[0] == 0 || b[0] >= 224 {
-			return true
-		}
-		if b[0] == 100 && (b[1]&0xC0) == 0x40 {
-			return true
-		}
-		if b[0] == 198 && (b[1] == 18 || b[1] == 19) {
-			return true
-		}
-	}
-	return false
+	return !netsafe.IsPublicUnicast(addr)
 }
 
 func resolvePublicDialAddresses(ctx context.Context, addr string) ([]string, error) {
@@ -690,11 +709,18 @@ func (c *httpClient) TrySocks5(port int32) {
 		tryH3 := c.tryH3Direct
 		c.mu.Unlock()
 		guarded := requiresPublicDialAddr(ctx)
+		tracker := socks5SessionTracker(ctx)
+		pinnedToProxy := tracker != nil && tracker.Load()
 		targets := []string{addr}
 		socksUnavailable := false
 		if guarded {
 			resolvedTargets, err := resolveSocks5RedirectTarget(ctx, dialer, socksAddr, addr)
 			if err != nil {
+				// Never downgrade to direct once an earlier hop of this request already
+				// traversed SOCKS5 (the redirect target itself was proxy-discovered).
+				if pinnedToProxy {
+					return nil, err
+				}
 				// Only allow the legacy direct fallback when the local SOCKS5 listener is
 				// genuinely unreachable (not when our lookup timeout expired or the exit
 				// node failed remote DNS), so a live proxy is never bypassed on remote failure.
@@ -712,8 +738,14 @@ func (c *httpClient) TrySocks5(port int32) {
 		}
 		if !socksUnavailable {
 			if socksConn, err := dialSocks5Targets(ctx, dialer, socksAddr, targets); err == nil {
+				if tracker != nil {
+					tracker.Store(true)
+				}
 				return socksConn, nil
 			} else {
+				if pinnedToProxy {
+					return nil, err
+				}
 				if tryH3 && !guarded {
 					return nil, errFailConnectSocks5
 				}
@@ -724,8 +756,8 @@ func (c *httpClient) TrySocks5(port int32) {
 				}
 			}
 		}
-		// Direct fallback is only permitted for non-redirect initial requests and
-		// still enforces OS DNS resolution + public IP validation.
+		// Direct fallback is only permitted when no prior hop of this request used SOCKS5,
+		// and still enforces OS DNS resolution + public IP validation on cross-origin redirects.
 		return dialDirectGuarded(ctx, dialer, network, addr)
 	}
 	if c.h1h2Used {
@@ -1009,8 +1041,9 @@ func (r *httpRequest) Execute() (resp HTTPResponse, err error) {
 	}
 
 	client, transportCloser := r.prepareH1H2Client()
+	baseCtx, usedSocks5 := withSocks5SessionTracker(r.request.Context())
 	response, closer, cancel, err := doWithHeaderTimeout(
-		r.request.Context(),
+		baseCtx,
 		r.timeout,
 		func(ctx context.Context) (*http.Response, io.Closer, error) {
 			request, cloneErr := r.cloneRequest(ctx)
@@ -1022,8 +1055,8 @@ func (r *httpRequest) Execute() (resp HTTPResponse, err error) {
 		},
 	)
 	if err != nil {
-		// trySocks5 && tryH3Direct (never bypass when forceSocks5 is set)
-		if !forceSocks5 && tryH3Direct && errors.Is(err, errFailConnectSocks5) {
+		// trySocks5 && tryH3Direct (never bypass when forceSocks5 is set or an earlier hop already used SOCKS5)
+		if !forceSocks5 && tryH3Direct && !usedSocks5.Load() && errors.Is(err, errFailConnectSocks5) {
 			return r.doH3Direct()
 		}
 		return nil, err
@@ -1036,7 +1069,7 @@ func (r *httpRequest) Execute() (resp HTTPResponse, err error) {
 	if response.StatusCode != http.StatusOK {
 		errMsg := httpResp.errorString()
 		httpResp.closeResources()
-		return nil, errors.New(errMsg)
+		return nil, &httpStatusError{StatusCode: response.StatusCode, Message: errMsg}
 	}
 	return httpResp, nil
 }
@@ -1238,7 +1271,8 @@ func (r *httpRequest) raceDirectRequests(funcs []requestFunc) (HTTPResponse, err
 
 			if rsp.StatusCode != http.StatusOK {
 				hr := &httpResponse{Response: rsp, transportCloser: transport, cancelFunc: combinedCancel}
-				err = fmt.Errorf("%s: %s", t, hr.errorString())
+				statusErr := &httpStatusError{StatusCode: rsp.StatusCode, Message: hr.errorString()}
+				err = fmt.Errorf("%s: %w", t, statusErr)
 				hr.closeResources()
 				mu.Lock()
 				finalErr = errors.Join(finalErr, err)

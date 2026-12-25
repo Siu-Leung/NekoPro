@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -153,7 +154,8 @@ func fetchOptionalGeoSHA256(client HTTPClient, assetURL string) ([]byte, bool, e
 	}
 	resp, err := req.Execute()
 	if err != nil {
-		if strings.Contains(err.Error(), "HTTP 404") {
+		var statusErr *httpStatusError
+		if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusNotFound {
 			// Checksum sidecar explicitly absent on mirror; fall back to structural DB verification.
 			return nil, false, nil
 		}
