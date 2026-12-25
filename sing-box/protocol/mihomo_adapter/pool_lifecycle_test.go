@@ -127,3 +127,73 @@ func TestPoolLastStreamCloseLetsConcurrentDialFinish(t *testing.T) {
 	default:
 	}
 }
+
+type blockingCloseProxy struct {
+	C.ProxyAdapter
+	unblock chan struct{}
+}
+
+func (b *blockingCloseProxy) Close() error {
+	<-b.unblock
+	return nil
+}
+
+func TestPoolCloseTimeoutStillReleasesProtectHook(t *testing.T) {
+	unblock := make(chan struct{})
+	unblockClosed := false
+	closeUnblock := func() {
+		if !unblockClosed {
+			unblockClosed = true
+			close(unblock)
+		}
+	}
+	defer closeUnblock()
+	stuck := &blockingCloseProxy{unblock: unblock}
+	pool := NewProxyPool(stuck, nil)
+
+	var releaseCount int
+	released := make(chan struct{}, 2)
+	pool.mu.Lock()
+	pool.release = func() {
+		releaseCount++
+		released <- struct{}{}
+	}
+	pool.mu.Unlock()
+
+	if err := pool.Close(25 * time.Millisecond); err != nil {
+		t.Fatalf("Close returned unexpected error: %v", err)
+	}
+	select {
+	case <-released:
+	default:
+		t.Fatal("Close timeout returned without invoking protect hook release")
+	}
+
+	// Unblock background proxy.Close() and verify release is not called a second time.
+	closeUnblock()
+	time.Sleep(30 * time.Millisecond)
+	if len(released) != 0 || releaseCount != 1 {
+		t.Fatalf("expected protect hook release once, got count=%d extra=%d", releaseCount, len(released))
+	}
+}
+
+func TestPoolFailedInitialDialRetiresIdleGenerationWhenKeepIdleDisabled(t *testing.T) {
+	first := &poolStub{closed: make(chan struct{})}
+	second := &poolStub{closed: make(chan struct{})}
+	pool := NewProxyPool(first, func() (C.ProxyAdapter, error) { return second, nil })
+	t.Cleanup(func() { _ = pool.Close(time.Second) })
+	pool.SetKeepIdleConnections(false)
+
+	lease := acquirePoolLease(t, pool)
+	if _, err := lease.FinishStream(nil, errors.New("dial failed"), false); err == nil {
+		t.Fatal("expected FinishStream to propagate dial error")
+	}
+	lease.Release()
+
+	waitPoolProxyClosed(t, first)
+	nextLease := acquirePoolLease(t, pool)
+	if nextLease.Proxy() != second {
+		t.Fatal("expected replacement proxy after failed initial dial retired idle generation")
+	}
+}
+

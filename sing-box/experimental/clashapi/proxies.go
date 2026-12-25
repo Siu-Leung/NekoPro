@@ -3,6 +3,7 @@ package clashapi
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -19,6 +20,7 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	F "github.com/sagernet/sing/common/format"
 	"github.com/sagernet/sing/common/json/badjson"
+	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 
 	"github.com/go-chi/chi/v5"
@@ -264,47 +266,130 @@ func isDisallowedDelayTestHost(host string) bool {
 }
 
 func validateDelayTestURL(ctx context.Context, rawURL string, server *Server, checkDirectDNS bool) error {
+	_, _, err := validateDelayTestURLWithIPs(ctx, rawURL, server, checkDirectDNS)
+	return err
+}
+
+func validateDelayTestURLWithIPs(ctx context.Context, rawURL string, server *Server, checkDirectDNS bool) (string, []netip.Addr, error) {
 	if rawURL == "" {
-		return nil
+		return "", nil, nil
 	}
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" || trimmed != rawURL {
-		return E.New("invalid delay test url")
+		return "", nil, E.New("invalid delay test url")
 	}
 	for i := 0; i < len(trimmed); i++ {
 		if trimmed[i] <= 0x20 || trimmed[i] == 0x7f {
-			return E.New("invalid control characters in delay test url")
+			return "", nil, E.New("invalid control characters in delay test url")
 		}
 	}
 	parsed, err := url.Parse(trimmed)
 	if err != nil || parsed == nil {
-		return E.New("invalid delay test url: ", err)
+		return "", nil, E.New("invalid delay test url: ", err)
 	}
 	if !strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https") {
-		return E.New("delay test url must use http or https")
+		return "", nil, E.New("delay test url must use http or https")
 	}
 	if parsed.User != nil {
-		return E.New("delay test url must not contain credentials")
+		return "", nil, E.New("delay test url must not contain credentials")
 	}
 	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
 	if host == "" {
-		return E.New("delay test url missing host")
+		return "", nil, E.New("delay test url missing host")
 	}
 	if isDisallowedDelayTestHost(host) {
-		return E.New("delay test url host is not allowed: ", host)
+		return "", nil, E.New("delay test url host is not allowed: ", host)
 	}
 	if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
 		if isDisallowedExternalUIIP(ip) {
-			return E.New("delay test url IP is not publicly routable: ", host)
+			return "", nil, E.New("delay test url IP is not publicly routable: ", host)
 		}
-		return nil
+		return host, []netip.Addr{ip.Unmap()}, nil
 	}
 	if checkDirectDNS && server != nil {
-		if _, err := server.resolvePublicHostIPs(ctx, host); err != nil {
-			return err
+		publicIPs, resolveErr := server.resolvePublicHostIPs(ctx, host)
+		if resolveErr != nil {
+			return "", nil, resolveErr
+		}
+		return host, publicIPs, nil
+	}
+	return host, nil, nil
+}
+
+// publicIPPinnedOutbound wraps a C.TypeDirect outbound during Clash API delay
+// tests so it can only dial the validated public IPs resolved up front, closing
+// split-DNS / TTL=0 DNS rebinding TOCTOU windows.
+type publicIPPinnedOutbound struct {
+	adapter.Outbound
+	allowedHost string
+	pinnedIPs   []netip.Addr
+}
+
+func (o *publicIPPinnedOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	if destination.IsIP() {
+		if isDisallowedExternalUIIP(destination.Addr) {
+			return nil, E.New("refusing direct delay test connection to non-public IP: ", destination.Addr.String())
+		}
+		return o.Outbound.DialContext(ctx, network, destination)
+	}
+	fqdn := strings.ToLower(strings.TrimSuffix(destination.Fqdn, "."))
+	if fqdn != o.allowedHost || len(o.pinnedIPs) == 0 {
+		return nil, E.New("refusing direct delay test connection to unvalidated host: ", destination.Fqdn)
+	}
+	var lastErr error
+	for _, ip := range o.pinnedIPs {
+		if isDisallowedExternalUIIP(ip) {
+			continue
+		}
+		conn, err := o.Outbound.DialContext(ctx, network, M.SocksaddrFrom(ip, destination.Port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			break
 		}
 	}
-	return nil
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, E.New("refusing direct delay test connection without public IP for ", destination.Fqdn)
+}
+
+func wrapDirectOutboundForDelay(ob adapter.Outbound, allowedHost string, pinnedIPs []netip.Addr) adapter.Outbound {
+	if ob == nil || ob.Type() != C.TypeDirect || allowedHost == "" || len(pinnedIPs) == 0 {
+		return ob
+	}
+	return &publicIPPinnedOutbound{
+		Outbound:    ob,
+		allowedHost: allowedHost,
+		pinnedIPs:   pinnedIPs,
+	}
+}
+
+type pinnedDirectOutboundManager struct {
+	adapter.OutboundManager
+	allowedHost string
+	pinnedIPs   []netip.Addr
+}
+
+func (m *pinnedDirectOutboundManager) Outbound(tag string) (adapter.Outbound, bool) {
+	ob, ok := m.OutboundManager.Outbound(tag)
+	if !ok {
+		return nil, false
+	}
+	return wrapDirectOutboundForDelay(ob, m.allowedHost, m.pinnedIPs), true
+}
+
+func wrapDirectOutboundManagerForDelay(mgr adapter.OutboundManager, allowedHost string, pinnedIPs []netip.Addr) adapter.OutboundManager {
+	if mgr == nil || allowedHost == "" || len(pinnedIPs) == 0 {
+		return mgr
+	}
+	return &pinnedDirectOutboundManager{
+		OutboundManager: mgr,
+		allowedHost:     allowedHost,
+		pinnedIPs:       pinnedIPs,
+	}
 }
 
 func getProxyDelay(server *Server) func(w http.ResponseWriter, r *http.Request) {
@@ -330,10 +415,14 @@ func getProxyDelay(server *Server) func(w http.ResponseWriter, r *http.Request) 
 		ctx, cancel := context.WithTimeout(r.Context(), timeout)
 		defer cancel()
 
-		if validateErr := validateDelayTestURL(ctx, testURL, server, targetProxy.Type() == C.TypeDirect); validateErr != nil {
+		allowedHost, pinnedIPs, validateErr := validateDelayTestURLWithIPs(ctx, testURL, server, targetProxy.Type() == C.TypeDirect)
+		if validateErr != nil {
 			render.Status(r, http.StatusBadRequest)
 			render.JSON(w, r, newError(validateErr.Error()))
 			return
+		}
+		if targetProxy.Type() == C.TypeDirect {
+			targetProxy = wrapDirectOutboundForDelay(targetProxy, allowedHost, pinnedIPs)
 		}
 
 		delay, err := urltest.URLTest(ctx, testURL, targetProxy)

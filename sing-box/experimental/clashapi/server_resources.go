@@ -97,11 +97,70 @@ func isDisallowedExternalUIIP(addr netip.Addr) bool {
 	}
 	if addr.Is4() {
 		b := addr.As4()
-		// Block RFC 6598 CGNAT (100.64.0.0/10) and RFC 2544 / FakeIP (198.18.0.0/15).
+		// Block RFC 6598 CGNAT (100.64.0.0/10), RFC 2544 / FakeIP (198.18.0.0/15),
+		// "this network" (0.0.0.0/8), IETF protocol assignments (192.0.0.0/24),
+		// documentation ranges (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24),
+		// and Class E reserved/broadcast (240.0.0.0/4).
+		if b[0] == 0 {
+			return true
+		}
 		if b[0] == 100 && (b[1]&0xC0) == 64 {
 			return true
 		}
+		if b[0] == 192 && b[1] == 0 && (b[2] == 0 || b[2] == 2) {
+			return true
+		}
 		if b[0] == 198 && (b[1] == 18 || b[1] == 19) {
+			return true
+		}
+		if b[0] == 198 && b[1] == 51 && b[2] == 100 {
+			return true
+		}
+		if b[0] == 203 && b[1] == 0 && b[2] == 113 {
+			return true
+		}
+		if b[0] >= 240 {
+			return true
+		}
+		return false
+	}
+	if addr.Is6() {
+		b := addr.As16()
+		// Well-known NAT64 prefix 64:ff9b::/96 -> validate embedded IPv4 address.
+		if b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b &&
+			b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 &&
+			b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0 {
+			return isDisallowedExternalUIIP(netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}))
+		}
+		// Local-use NAT64 prefix 64:ff9b:1::/48 -> always disallowed.
+		if b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b && b[4] == 0x00 && b[5] == 0x01 {
+			return true
+		}
+		// 6to4 prefix 2002::/16 -> validate embedded IPv4 address.
+		if b[0] == 0x20 && b[1] == 0x02 {
+			return isDisallowedExternalUIIP(netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]}))
+		}
+		// Teredo prefix 2001:0000::/32 -> validate obfuscated embedded IPv4 client address.
+		if b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x00 {
+			return isDisallowedExternalUIIP(netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]}))
+		}
+		// Deprecated IPv4-compatible ::/96.
+		if b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0 &&
+			b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 &&
+			b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0 {
+			return true
+		}
+		// Deprecated site-local fec0::/10.
+		if b[0] == 0xfe && (b[1]&0xc0) == 0xc0 {
+			return true
+		}
+		// Discard-only prefix 100::/64.
+		if b[0] == 0x01 && b[1] == 0x00 && b[2] == 0 && b[3] == 0 &&
+			b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 {
+			return true
+		}
+		// Documentation prefix 2001:db8::/32.
+		if b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0d && b[3] == 0xb8 {
 			return true
 		}
 	}
