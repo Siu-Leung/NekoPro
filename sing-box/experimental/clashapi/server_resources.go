@@ -84,9 +84,11 @@ const maxExternalUIRedirects = 5
 var externalUIDownloadTimeout = 2 * time.Minute
 
 func isDisallowedExternalUIIP(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return true
+	}
 	addr = addr.Unmap()
-	if !addr.IsValid() ||
-		!addr.IsGlobalUnicast() ||
+	if !addr.IsGlobalUnicast() ||
 		addr.IsPrivate() ||
 		addr.IsLoopback() ||
 		addr.IsLinkLocalUnicast() ||

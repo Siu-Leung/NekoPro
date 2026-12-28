@@ -2,6 +2,8 @@ package clashapi
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"strings"
 
@@ -54,9 +56,20 @@ func getConfigs(server *Server, logFactory log.Factory) func(w http.ResponseWrit
 
 func patchConfigs(server *Server) func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
+		rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+		if err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				render.Status(r, http.StatusRequestEntityTooLarge)
+				render.JSON(w, r, newError("request body too large"))
+				return
+			}
+			render.Status(r, http.StatusBadRequest)
+			render.JSON(w, r, ErrBadRequest)
+			return
+		}
 		var payload map[string]json.RawMessage
-		err := render.DecodeJSON(r.Body, &payload)
-		if err != nil || payload == nil {
+		if err := json.Unmarshal(rawBody, &payload); err != nil || payload == nil {
 			render.Status(r, http.StatusBadRequest)
 			render.JSON(w, r, ErrBadRequest)
 			return
