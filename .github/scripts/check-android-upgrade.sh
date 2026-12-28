@@ -120,21 +120,28 @@ trap cleanup EXIT
 db_path="/data/user/0/$pkg/databases/configuration.db"
 ca_path="/data/user/0/$pkg/files/ca.pem"
 "${adb_cmd[@]}" pull "$db_path" "$smoke_dir/configuration.db"
+"${adb_cmd[@]}" pull "${db_path}-wal" "$smoke_dir/configuration.db-wal" >/dev/null 2>&1 || true
+rm -f "$smoke_dir/configuration.db-shm"
 python3 - "$smoke_dir/configuration.db" <<'PYTHON'
 import sqlite3
 import sys
 
-with sqlite3.connect(sys.argv[1]) as db:
-    db.executemany(
-        "INSERT OR REPLACE INTO KeyValuePair (key, valueType, value) VALUES (?, 5, ?)",
-        [
-            ("connectionTestURL", b"https://neko-smoke.test:18443/check"),
-            # Keep the UI idle for Android's accessibility dump while the VPN is active.
-            ("speedInterval", b"0"),
-            ("speedTestMode", b"simple_download"),
-            ("simpleDownloadURL", b"https://neko-smoke.test:18443/download"),
-        ],
-    )
+db = sqlite3.connect(sys.argv[1])
+try:
+    with db:
+        db.execute("PRAGMA journal_mode=DELETE;")
+        db.executemany(
+            "INSERT OR REPLACE INTO KeyValuePair (key, valueType, value) VALUES (?, 5, ?)",
+            [
+                ("connectionTestURL", b"https://neko-smoke.test:18443/check"),
+                # Keep the UI idle for Android's accessibility dump while the VPN is active.
+                ("speedInterval", b"0"),
+                ("speedTestMode", b"simple_download"),
+                ("simpleDownloadURL", b"https://neko-smoke.test:18443/download"),
+            ],
+        )
+finally:
+    db.close()
 PYTHON
 openssl req -x509 -newkey rsa:2048 -noenc -days 1 -subj '/CN=neko-smoke.test' \
   -addext 'subjectAltName=DNS:neko-smoke.test' -keyout "$smoke_dir/key.pem" -out "$smoke_dir/cert.pem" 2>/dev/null
@@ -167,13 +174,19 @@ printf 'The upgraded app reached the named HTTPS fixture through SOCKS and recor
 
 profile_count() {
   local profile_db="$smoke_dir/profiles.db"
-  "${adb_cmd[@]}" exec-out cat "/data/user/0/$pkg/databases/sager_net.db" > "$profile_db"
+  local sager_db="/data/user/0/$pkg/databases/sager_net.db"
+  rm -f "$profile_db" "${profile_db}-wal" "${profile_db}-shm"
+  "${adb_cmd[@]}" pull "$sager_db" "$profile_db" >/dev/null
+  "${adb_cmd[@]}" pull "${sager_db}-wal" "${profile_db}-wal" >/dev/null 2>&1 || true
   python3 - "$profile_db" <<'PYTHON'
 import sqlite3
 import sys
 
-with sqlite3.connect(sys.argv[1]) as db:
+db = sqlite3.connect(sys.argv[1])
+try:
     print(db.execute("SELECT count(*) FROM proxy_entities").fetchone()[0])
+finally:
+    db.close()
 PYTHON
 }
 

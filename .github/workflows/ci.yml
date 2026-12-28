@@ -170,6 +170,9 @@ jobs:
           python3 .github/scripts/check-apk-dex-api.py "$ANDROID_HOME/build-tools/35.0.1/dexdump" "${apks[@]}"
           python3 .github/scripts/check-apk-16kb.py "${apks[@]}"
       - name: Scan packaged Go libraries for published advisories
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+          NDK: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
         run: bash .github/scripts/check-android-go-advisories.sh NekoBox/app/build/outputs/apk/oss/release unsigned
 
   android-build:
@@ -279,6 +282,9 @@ jobs:
           md5sum "${apks[@]}" > checksums/MD5SUMS.txt
           sha256sum "${apks[@]}" > checksums/SHA256SUMS.txt
       - name: Scan packaged Go libraries for published advisories
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+          NDK: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
         run: bash .github/scripts/check-android-go-advisories.sh NekoBox/app/build/outputs/apk/oss/release signed
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
