@@ -7,7 +7,6 @@ import (
 	"log"
 	"net"
 	"os"
-	"reflect"
 	"syscall"
 	"time"
 )
@@ -94,15 +93,6 @@ func getOneFd(conn *net.UnixConn) (int, error) {
 		return -1, fmt.Errorf("invalid fds count: %d", len(allFds))
 	}
 	return allFds[0], nil
-}
-
-// GetFdFromConn get net.Conn's file descriptor.
-func GetFdFromConn(l net.Conn) int {
-	v := reflect.ValueOf(l)
-	netFD := reflect.Indirect(reflect.Indirect(v).FieldByName("fd"))
-	pfd := reflect.Indirect(netFD.FieldByName("pfd"))
-	fd := int(pfd.FieldByName("Sysfd").Int())
-	return fd
 }
 
 func ServeProtect(path string, verbose bool, fwmark int, protectCtl func(fd int) error) (io.Closer, error) {

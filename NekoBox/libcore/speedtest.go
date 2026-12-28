@@ -574,11 +574,10 @@ func wrapSpeedTestDialer(dialer speedTestDialer, config speedTestConfig) speedTe
 			}
 			targets := make([]string, 0, len(addrs))
 			for _, addr := range addrs {
-				unmapped := addr.Unmap()
-				if isForbiddenRedirectAddr(unmapped) {
-					return nil, fmt.Errorf("%w: speed-test host %q resolved to non-public IP %s", errUnsafeRedirect, host, unmapped)
+				if isForbiddenRedirectAddr(addr) {
+					return nil, fmt.Errorf("%w: speed-test host %q resolved to non-public IP %s", errUnsafeRedirect, host, addr)
 				}
-				targets = append(targets, net.JoinHostPort(unmapped.String(), port))
+				targets = append(targets, net.JoinHostPort(addr.Unmap().String(), port))
 			}
 			var lastErr error
 			for _, target := range targets {
@@ -927,10 +926,10 @@ func isSameURLAuthority(candidateURL string, discoveryURL string) bool {
 	}
 	candParsed, err1 := url.Parse(strings.TrimSpace(candidateURL))
 	discParsed, err2 := url.Parse(strings.TrimSpace(discoveryURL))
-	if err1 != nil || err2 != nil || candParsed.Host == "" || discParsed.Host == "" {
+	if err1 != nil || err2 != nil {
 		return false
 	}
-	return strings.EqualFold(candParsed.Host, discParsed.Host)
+	return sameNormalizedOrigin(candParsed, discParsed)
 }
 
 func validateSpeedTestCandidateURL(candidateURL string, discoveryURL string) error {

@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"libcore/device"
 )
 
 const (
@@ -39,7 +41,11 @@ func UpdateGeoIP() (string, error) {
 	return UpdateGeoIPWithProxy(0)
 }
 
-func UpdateGeoIPWithProxy(socksPort int32) (string, error) {
+func UpdateGeoIPWithProxy(socksPort int32) (summary string, err error) {
+	defer device.DeferPanicToError("UpdateGeoIPWithProxy", func(panicErr error) {
+		summary = ""
+		err = panicErr
+	})
 	return downloadGeoAsset(geoipDat, GeoIPDownloadURL, socksPort, geoAssetMinSize, validateGeoIPFile, func() {
 		ResetGeoipCache()
 	})
@@ -51,7 +57,11 @@ func UpdateGeoSite() (string, error) {
 	return UpdateGeoSiteWithProxy(0)
 }
 
-func UpdateGeoSiteWithProxy(socksPort int32) (string, error) {
+func UpdateGeoSiteWithProxy(socksPort int32) (summary string, err error) {
+	defer device.DeferPanicToError("UpdateGeoSiteWithProxy", func(panicErr error) {
+		summary = ""
+		err = panicErr
+	})
 	return downloadGeoAsset(geositeDat, GeoSiteDownloadURL, socksPort, geoAssetMinSize, validateGeoSiteFile, func() {
 		ResetGeositeCache()
 	})

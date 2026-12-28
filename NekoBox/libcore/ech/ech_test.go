@@ -75,6 +75,7 @@ func TestECHClientConfigParsesHTTPSRecord(t *testing.T) {
 							Rrtype: mDNS.TypeHTTPS,
 							Class:  mDNS.ClassINET,
 						},
+						Priority: 1,
 						Value: []mDNS.SVCBKeyValue{
 							nil, // nil entry must be skipped safely
 							&mDNS.SVCBECHConfig{ECH: wantECH},
