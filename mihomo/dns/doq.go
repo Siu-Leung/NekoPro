@@ -78,6 +78,7 @@ type dnsOverQUIC struct {
 	// conn is the current active QUIC connection.  It can be closed and
 	// re-opened when needed.
 	conn   *quic.Conn
+	closed bool
 	connMu sync.RWMutex
 
 	addr           string
@@ -166,6 +167,7 @@ func (doq *dnsOverQUIC) Close() (err error) {
 	doq.connMu.Lock()
 	defer doq.connMu.Unlock()
 
+	doq.closed = true
 	runtime.SetFinalizer(doq, nil)
 
 	if doq.conn != nil {
@@ -289,8 +291,12 @@ func (doq *dnsOverQUIC) getConnection(ctx context.Context, useCached bool) (*qui
 func (doq *dnsOverQUIC) getOrReplaceConnection(ctx context.Context, useCached bool, failedConn *quic.Conn) (*quic.Conn, error) {
 	if useCached {
 		doq.connMu.RLock()
+		closed := doq.closed
 		conn := doq.conn
 		doq.connMu.RUnlock()
+		if closed {
+			return nil, net.ErrClosed
+		}
 		if isQUICConnOpen(conn) {
 			return conn, nil
 		}
@@ -298,6 +304,10 @@ func (doq *dnsOverQUIC) getOrReplaceConnection(ctx context.Context, useCached bo
 
 	doq.connMu.Lock()
 	defer doq.connMu.Unlock()
+
+	if doq.closed {
+		return nil, net.ErrClosed
+	}
 
 	if isQUICConnOpen(doq.conn) && (useCached || (failedConn != nil && doq.conn != failedConn)) {
 		return doq.conn, nil

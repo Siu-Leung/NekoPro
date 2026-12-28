@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -112,48 +114,165 @@ func detectFileType(data []byte) compressionType {
 	return typeUnknown
 }
 
+var (
+	externalUICGNAT           = netip.MustParsePrefix("100.64.0.0/10")
+	externalUIIETFProtocol4   = netip.MustParsePrefix("192.0.0.0/24")
+	externalUIBenchmarkFakeIP = netip.MustParsePrefix("198.18.0.0/15")
+	externalUINAT64WellKnown  = netip.MustParsePrefix("64:ff9b::/96")
+	externalUINAT64LocalUse   = netip.MustParsePrefix("64:ff9b:1::/48")
+	externalUISixToFour       = netip.MustParsePrefix("2002::/16")
+	externalUIIPv4Compatible  = netip.MustParsePrefix("::/96")
+	externalUIIPv4Translated  = netip.MustParsePrefix("::ffff:0:0:0/96")
+	externalUISiteLocal       = netip.MustParsePrefix("fec0::/10")
+	externalUIDiscardOnly     = netip.MustParsePrefix("100::/64")
+	externalUITeredo          = netip.MustParsePrefix("2001::/32")
+	externalUIBenchmarking6   = netip.MustParsePrefix("2001:2::/48")
+	externalUIOrchidV1        = netip.MustParsePrefix("2001:10::/28")
+	externalUIOrchidV2        = netip.MustParsePrefix("2001:20::/28")
+	externalUIDocumentation6  = netip.MustParsePrefix("2001:db8::/32")
+	externalUIDoc6New         = netip.MustParsePrefix("3fff::/20")
+)
+
+func isPublicExternalUIIP(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return false
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() || addr.IsInterfaceLocalMulticast() ||
+		addr.IsMulticast() || addr.IsUnspecified() || !addr.IsGlobalUnicast() {
+		return false
+	}
+	if addr.Is4() {
+		b := addr.As4()
+		if b[0] == 0 || b[0] >= 224 {
+			return false
+		}
+		return !externalUICGNAT.Contains(addr) &&
+			!externalUIIETFProtocol4.Contains(addr) &&
+			!externalUIBenchmarkFakeIP.Contains(addr)
+	}
+	if externalUIIPv4Compatible.Contains(addr) || externalUIIPv4Translated.Contains(addr) {
+		return false
+	}
+	if externalUINAT64WellKnown.Contains(addr) {
+		b := addr.As16()
+		return isPublicExternalUIIP(netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}))
+	}
+	if externalUISixToFour.Contains(addr) {
+		b := addr.As16()
+		return isPublicExternalUIIP(netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]}))
+	}
+	if externalUINAT64LocalUse.Contains(addr) || externalUISiteLocal.Contains(addr) ||
+		externalUIDiscardOnly.Contains(addr) || externalUITeredo.Contains(addr) ||
+		externalUIBenchmarking6.Contains(addr) || externalUIOrchidV1.Contains(addr) ||
+		externalUIOrchidV2.Contains(addr) || externalUIDocumentation6.Contains(addr) ||
+		externalUIDoc6New.Contains(addr) {
+		return false
+	}
+	return true
+}
+
+func validateExternalUIURL(rawURL string) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u == nil {
+		return fmt.Errorf("invalid external UI URL")
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return fmt.Errorf("external UI URL must use https")
+	}
+	if u.User != nil {
+		return fmt.Errorf("external UI URL must not contain user credentials")
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" || strings.Contains(host, "%") || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") {
+		return fmt.Errorf("external UI URL host is not allowed")
+	}
+	if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+		if !isPublicExternalUIIP(ip) {
+			return fmt.Errorf("external UI URL IP is not publicly routable")
+		}
+	}
+	return nil
+}
+
 func (u *UIUpdater) downloadUI() error {
+	if err := validateExternalUIURL(u.externalUIURL); err != nil {
+		return err
+	}
 	data, err := downloadForBytes(u.externalUIURL)
 	if err != nil {
 		return fmt.Errorf("can't download file: %w", err)
 	}
 
-	tmpDir := C.Path.Resolve("downloadUI.tmp")
+	parentDir := filepath.Dir(u.externalUIPath)
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
+		return fmt.Errorf("create UI parent directory failed: %w", err)
+	}
+	tmpDir, err := os.MkdirTemp(parentDir, ".downloadUI-tmp-*")
+	if err != nil {
+		return fmt.Errorf("create UI staging directory failed: %w", err)
+	}
 	defer os.RemoveAll(tmpDir)
 
-	os.RemoveAll(tmpDir) // cleanup tmp dir before extract
 	log.Debugln("extractedFolder: %s", tmpDir)
 	err = extract(data, tmpDir)
 	if err != nil {
 		return fmt.Errorf("can't extract compressed file: %w", err)
 	}
 
-	log.Debugln("cleanupFolder: %s", u.externalUIPath)
-	err = cleanup(u.externalUIPath) // cleanup files in dir don't remove dir itself
-	if err != nil {
-		if !os.IsNotExist(err) {
-			return fmt.Errorf("cleanup exist file error: %w", err)
+	// Standard UI archives (GitHub release/branch zips/tarballs) unpack into a single
+	// top-level folder; unwrap it before swapping so index.html lands at externalUIPath root.
+	srcDir := tmpDir
+	if entries, readErr := os.ReadDir(tmpDir); readErr == nil && len(entries) == 1 && entries[0].IsDir() {
+		srcDir = filepath.Join(tmpDir, entries[0].Name())
+	}
+
+	backupDir := ""
+	if _, lstatErr := os.Lstat(u.externalUIPath); lstatErr == nil {
+		// Create a unique sibling path on the same filesystem for atomic rollback.
+		probeDir, mkErr := os.MkdirTemp(parentDir, ".downloadUI-bak-*")
+		if mkErr != nil {
+			return fmt.Errorf("prepare UI backup path failed: %w", mkErr)
+		}
+		_ = os.Remove(probeDir)
+		if err = os.Rename(u.externalUIPath, probeDir); err != nil {
+			return fmt.Errorf("backup existing UI folder failed: %w", err)
+		}
+		backupDir = probeDir
+	}
+
+	restoreBackup := func() {
+		if backupDir != "" {
+			_ = os.RemoveAll(u.externalUIPath)
+			if restoreErr := os.Rename(backupDir, u.externalUIPath); restoreErr != nil {
+				_ = os.RemoveAll(backupDir)
+			}
 		}
 	}
 
-	err = u.prepareUIPath()
-	if err != nil {
-		return fmt.Errorf("prepare UI path failed: %w", err)
+	if err = os.Rename(srcDir, u.externalUIPath); err != nil {
+		if prepErr := u.prepareUIPath(); prepErr != nil {
+			restoreBackup()
+			return fmt.Errorf("prepare UI path failed: %w", prepErr)
+		}
+		if moveErr := moveDir(srcDir, u.externalUIPath); moveErr != nil {
+			restoreBackup()
+			return fmt.Errorf("move UI folder failed: %w", moveErr)
+		}
 	}
-
-	log.Debugln("moveFolder from %s to %s", tmpDir, u.externalUIPath)
-	err = moveDir(tmpDir, u.externalUIPath) // move files from tmp to target
-	if err != nil {
-		return fmt.Errorf("move UI folder failed: %w", err)
+	if backupDir != "" {
+		_ = os.RemoveAll(backupDir)
 	}
 	return nil
 }
 
 func (u *UIUpdater) prepareUIPath() error {
-	if _, err := os.Stat(u.externalUIPath); os.IsNotExist(err) {
+	if _, err := os.Lstat(u.externalUIPath); os.IsNotExist(err) {
 		log.Infoln("dir %s does not exist, creating", u.externalUIPath)
-		if err := os.MkdirAll(u.externalUIPath, os.ModePerm); err != nil {
-			log.Warnln("create dir %s error: %s", u.externalUIPath, err)
+		if mkErr := os.MkdirAll(u.externalUIPath, 0o755); mkErr != nil {
+			log.Warnln("create dir %s error: %s", u.externalUIPath, mkErr)
+			return mkErr
 		}
 	}
 	return nil
@@ -247,7 +366,7 @@ func untgz(data []byte, dest string) error {
 
 		switch header.Typeflag {
 		case tar.TypeDir:
-			if err = os.MkdirAll(fpath, os.FileMode(header.Mode)); err != nil {
+			if err = os.MkdirAll(fpath, os.FileMode(header.Mode).Perm()|0o700); err != nil {
 				return err
 			}
 		case tar.TypeReg:

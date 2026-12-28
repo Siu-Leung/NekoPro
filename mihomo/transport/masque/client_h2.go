@@ -105,12 +105,19 @@ func dialH2(ctx context.Context, rt http.RoundTripper, template *uritemplate.Tem
 
 	stop := contextutils.AfterFunc(ctx, cancel) // temporarily connect ctx with reqCtx when client.Do
 	rsp, err := rt.RoundTrip(req)
-	stop() // disconnect ctx with reqCtx after client.Do
+	stopped := stop() // disconnect ctx with reqCtx after client.Do
 	if err != nil {
 		cancel()
 		_ = pr.Close()
 		_ = pw.Close()
 		return nil, nil, fmt.Errorf("connect-ip: failed to send request: %w", err)
+	}
+	if !stopped && ctx.Err() != nil {
+		cancel()
+		_ = pr.Close()
+		_ = pw.Close()
+		_ = rsp.Body.Close()
+		return nil, nil, ctx.Err()
 	}
 	if rsp.StatusCode < 200 || rsp.StatusCode > 299 {
 		cancel()

@@ -303,9 +303,17 @@ func (v *Vless) streamConnContext(ctx context.Context, c net.Conn, metadata *C.M
 				DstPort: metadata.DstPort,
 			}
 		}
-		conn, err = v.client.StreamConn(c, parseVlessAddr(metadata, v.option.XUDP))
+		dstAddr, parseErr := parseVlessAddr(metadata, v.option.XUDP)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		conn, err = v.client.StreamConn(c, dstAddr)
 	} else {
-		conn, err = v.client.StreamConn(c, parseVlessAddr(metadata, false))
+		dstAddr, parseErr := parseVlessAddr(metadata, false)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		conn, err = v.client.StreamConn(c, dstAddr)
 	}
 	if err != nil {
 		conn = nil
@@ -443,7 +451,7 @@ func (v *Vless) Close() error {
 	return errors.Join(errs...)
 }
 
-func parseVlessAddr(metadata *C.Metadata, xudp bool) *vless.DstAddr {
+func parseVlessAddr(metadata *C.Metadata, xudp bool) (*vless.DstAddr, error) {
 	var addrType byte
 	var addr []byte
 	switch metadata.AddrType() {
@@ -456,6 +464,9 @@ func parseVlessAddr(metadata *C.Metadata, xudp bool) *vless.DstAddr {
 		addr = make([]byte, net.IPv6len)
 		copy(addr[:], metadata.DstIP.AsSlice())
 	case C.AtypDomainName:
+		if len(metadata.Host) > 255 {
+			return nil, fmt.Errorf("vless destination domain too long: %d bytes", len(metadata.Host))
+		}
 		addrType = vless.AtypDomainName
 		addr = make([]byte, len(metadata.Host)+1)
 		addr[0] = byte(len(metadata.Host))
@@ -468,7 +479,7 @@ func parseVlessAddr(metadata *C.Metadata, xudp bool) *vless.DstAddr {
 		Addr:     addr,
 		Port:     metadata.DstPort,
 		Mux:      metadata.NetWork == C.UDP && xudp,
-	}
+	}, nil
 }
 
 func NewVless(option VlessOption) (*Vless, error) {

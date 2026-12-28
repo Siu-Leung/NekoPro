@@ -66,6 +66,11 @@ func NewFingerprintVerifier(fingerprint string, time func() time.Time) (func(cer
 				if i > 0 {
 					// When the fingerprint matches a non-leaf certificate,
 					// the certificate chain validity is verified using the certificate as the trusted root certificate.
+					// Fail closed if serverName is empty because x509.VerifyOptions{DNSName: ""}
+					// silently disables all hostname and IP SAN checks.
+					if strings.TrimSpace(serverName) == "" {
+						return fmt.Errorf("tls: non-leaf fingerprint pinning requires an expected server name")
+					}
 					opts := x509.VerifyOptions{
 						Roots:         x509.NewCertPool(),
 						Intermediates: x509.NewCertPool(),

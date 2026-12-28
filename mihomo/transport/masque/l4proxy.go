@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"time"
 
 	"github.com/metacubex/mihomo/common/contextutils"
 
@@ -14,7 +15,9 @@ import (
 )
 
 const (
-	L4ConnectSNI = "consumer-masque-proxy.cloudflareclient.com"
+	L4ConnectSNI        = "consumer-masque-proxy.cloudflareclient.com"
+	maxDrainingL4Conns  = 8
+	maxL4DrainDuration  = 2 * time.Minute
 )
 
 type DialQuicFn func(ctx context.Context) (net.PacketConn, *quic.Conn, error)
@@ -32,6 +35,7 @@ type L4Client struct {
 type drainingL4Conn struct {
 	clientConn *http3.ClientConn
 	transport  *http3.Transport
+	drainedAt  time.Time
 }
 
 func NewL4Client(runCtx context.Context, dialFn DialQuicFn) *L4Client {
@@ -51,9 +55,7 @@ func (c *L4Client) Close() error {
 	c.draining = nil
 	c.runLock.Release(1)
 	err := closeL4Conn(conn, tr)
-	for _, d := range draining {
-		_ = closeL4Conn(d.clientConn, d.transport)
-	}
+	closeDrainingL4Conns(draining)
 	return err
 }
 
@@ -72,19 +74,43 @@ func (c *L4Client) detachDeadLocked() (*http3.ClientConn, *http3.Transport) {
 	return nil, nil
 }
 
-func (c *L4Client) pruneDrainingLocked() {
+// pruneDrainingLocked detaches finished, expired, or over-capacity draining
+// connections while runLock is held. Caller MUST close the returned entries
+// after releasing runLock.
+func (c *L4Client) pruneDrainingLocked(now time.Time) []drainingL4Conn {
 	if len(c.draining) == 0 {
-		return
+		return nil
 	}
+	var toClose []drainingL4Conn
 	kept := c.draining[:0]
 	for _, d := range c.draining {
-		if d.clientConn != nil && d.clientConn.Context().Err() == nil {
+		alive := d.clientConn != nil && d.clientConn.Context().Err() == nil
+		expired := !d.drainedAt.IsZero() && now.Sub(d.drainedAt) >= maxL4DrainDuration
+		if alive && !expired {
 			kept = append(kept, d)
+		} else {
+			toClose = append(toClose, d)
+		}
+	}
+	if len(kept) > maxDrainingL4Conns {
+		overflow := len(kept) - maxDrainingL4Conns
+		toClose = append(toClose, kept[:overflow]...)
+		copy(kept, kept[overflow:])
+		kept = kept[:maxDrainingL4Conns]
+	}
+	clear(c.draining[len(kept):])
+	c.draining = kept
+	return toClose
+}
+
+func closeDrainingL4Conns(entries []drainingL4Conn) {
+	for _, d := range entries {
+		if d.clientConn != nil && d.clientConn.Context().Err() == nil {
+			_ = closeL4Conn(d.clientConn, d.transport)
 		} else if d.transport != nil {
 			_ = d.transport.Close()
 		}
 	}
-	c.draining = kept
 }
 
 func closeL4Conn(clientConn *http3.ClientConn, tr *http3.Transport) error {
@@ -103,10 +129,11 @@ func (c *L4Client) dialConn(ctx context.Context) (*http3.ClientConn, *quic.Conn,
 	if err != nil {
 		return nil, nil, err
 	}
-	c.pruneDrainingLocked()
+	pruned := c.pruneDrainingLocked(time.Now())
 	stale, staleTransport := c.detachDeadLocked()
 	clientConn, cachedQUIC := c.clientConn, c.quicConn
 	c.runLock.Release(1)
+	closeDrainingL4Conns(pruned)
 	_ = closeL4Conn(stale, staleTransport)
 
 	if err = c.runCtx.Err(); err != nil {
@@ -173,16 +200,23 @@ func (c *L4Client) detachForDrainIfCurrent(expected *http3.ClientConn) bool {
 	if expected == nil {
 		return false
 	}
+	now := time.Now()
 	_ = c.runLock.Acquire(context.Background(), 1)
-	defer c.runLock.Release(1)
-	c.pruneDrainingLocked()
+	pruned := c.pruneDrainingLocked(now)
 	if c.clientConn != expected {
+		c.runLock.Release(1)
+		closeDrainingL4Conns(pruned)
 		return false
 	}
 	conn, tr := c.detachLocked()
 	if conn != nil {
-		c.draining = append(c.draining, drainingL4Conn{clientConn: conn, transport: tr})
+		c.draining = append(c.draining, drainingL4Conn{clientConn: conn, transport: tr, drainedAt: now})
+		if extra := c.pruneDrainingLocked(now); len(extra) > 0 {
+			pruned = append(pruned, extra...)
+		}
 	}
+	c.runLock.Release(1)
+	closeDrainingL4Conns(pruned)
 	return true
 }
 

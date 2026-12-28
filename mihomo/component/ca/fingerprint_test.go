@@ -76,7 +76,7 @@ func TestFingerprintVerifierIntermediate(t *testing.T) {
 	require.NoError(t, err)
 
 	err = verifier([]*x509.Certificate{leafCert, intermediateCert, rootCert}, "")
-	assert.NoError(t, err)
+	assert.Error(t, err)
 
 	err = verifier([]*x509.Certificate{leafCert, intermediateCert, rootCert}, leafServerName)
 	assert.NoError(t, err)
@@ -94,7 +94,7 @@ func TestFingerprintVerifierIntermediate(t *testing.T) {
 	assert.Error(t, err)
 
 	err = verifier([]*x509.Certificate{leafCert, intermediateCert, smimeRootCert}, "")
-	assert.NoError(t, err)
+	assert.Error(t, err)
 
 	err = verifier([]*x509.Certificate{leafCert, intermediateCert, smimeRootCert}, leafServerName)
 	assert.NoError(t, err)
@@ -136,7 +136,7 @@ func TestFingerprintVerifierRoot(t *testing.T) {
 	require.NoError(t, err)
 
 	err = verifier([]*x509.Certificate{leafCert, intermediateCert, rootCert}, "")
-	assert.NoError(t, err)
+	assert.Error(t, err)
 
 	err = verifier([]*x509.Certificate{leafCert, intermediateCert, rootCert}, leafServerName)
 	assert.NoError(t, err)

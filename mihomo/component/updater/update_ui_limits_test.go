@@ -67,3 +67,35 @@ func TestUnzipRejectsSpoofedZipBombBeyondLimit(t *testing.T) {
 		t.Fatal("untgz accepted tar entry with negative header.Size")
 	}
 }
+
+func TestValidateExternalUIURLBlocksSSRFAndUserinfo(t *testing.T) {
+	blocked := []string{
+		"http://example.com/ui.zip",
+		"https://user:pass@example.com/ui.zip",
+		"https://localhost/ui.zip",
+		"https://127.0.0.1/ui.zip",
+		"https://100.64.0.1/ui.zip",
+		"https://198.18.0.1/ui.zip",
+		"https://[::ffff:1.1.1.1%25eth0]/ui.zip",
+		"https://[::ffff:0:127.0.0.1]/ui.zip",
+		"https://[64:ff9b::127.0.0.1]/ui.zip",
+		"https://[2001::1]/ui.zip",
+		"https://[::1%25]:443/ui.zip",
+	}
+	for _, raw := range blocked {
+		if err := validateExternalUIURL(raw); err == nil {
+			t.Errorf("validateExternalUIURL(%q) = nil, want rejection", raw)
+		}
+	}
+	allowed := []string{
+		"https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip",
+		"https://1.1.1.1/ui.zip",
+		"https://[2606:4700:4700::1111]/ui.zip",
+	}
+	for _, raw := range allowed {
+		if err := validateExternalUIURL(raw); err != nil {
+			t.Errorf("validateExternalUIURL(%q) failed unexpectedly: %v", raw, err)
+		}
+	}
+}
+

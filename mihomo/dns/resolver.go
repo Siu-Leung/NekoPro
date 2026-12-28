@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"reflect"
 	"strings"
 	"time"
 
@@ -431,10 +432,44 @@ func (r *Resolver) ResetConnection() {
 	}
 }
 
+func unwrapDNSClient(c dnsClient) dnsClient {
+	for {
+		u, ok := c.(interface{ Unwrap() dnsClient })
+		if !ok {
+			return c
+		}
+		c = u.Unwrap()
+	}
+}
+
+func closeDNSClientSet(clients []dnsClient, visited map[any]struct{}) {
+	for _, c := range clients {
+		raw := unwrapDNSClient(c)
+		if raw == nil {
+			continue
+		}
+		closer, ok := raw.(interface{ Close() error })
+		if !ok {
+			continue
+		}
+		if t := reflect.TypeOf(raw); t != nil && t.Comparable() {
+			if _, seen := visited[raw]; seen {
+				continue
+			}
+			visited[raw] = struct{}{}
+		}
+		_ = closer.Close()
+	}
+}
+
 // Close releases all underlying DNS client resources (including clearing any
 // runtime.SetFinalizer hooks on DoH/DoT/DoQ clients so private resolvers bound
 // to a ProxyAdapter do not form uncollectable finalizer reference cycles).
 func (r *Resolver) Close() error {
+	return r.closeWithVisited(make(map[any]struct{}))
+}
+
+func (r *Resolver) closeWithVisited(visited map[any]struct{}) error {
 	if r == nil {
 		return nil
 	}
@@ -442,24 +477,17 @@ func (r *Resolver) Close() error {
 	if r.cache != nil {
 		r.cache.Clear()
 	}
-	closeClient := func(c dnsClient) {
-		if closer, ok := c.(interface{ Close() error }); ok {
-			_ = closer.Close()
-		}
-	}
-	for _, c := range r.main {
-		closeClient(c)
-	}
-	for _, c := range r.fallback {
-		closeClient(c)
-	}
+	closeDNSClientSet(r.main, visited)
+	closeDNSClientSet(r.fallback, visited)
 	for _, p := range r.policy {
-		if closer, ok := p.(interface{ Close() error }); ok {
+		if closer, ok := p.(interface{ CloseWithVisited(map[any]struct{}) error }); ok {
+			_ = closer.CloseWithVisited(visited)
+		} else if closer, ok := p.(interface{ Close() error }); ok {
 			_ = closer.Close()
 		}
 	}
 	if dr := r.defaultResolver; dr != nil {
-		_ = dr.Close()
+		_ = dr.closeWithVisited(visited)
 	}
 	return nil
 }
@@ -567,6 +595,14 @@ func (rs Resolvers) ResetConnection() {
 	rs.Resolver.ResetConnection()
 	rs.ProxyResolver.ResetConnection()
 	rs.DirectResolver.ResetConnection()
+}
+
+func (rs Resolvers) Close() error {
+	visited := make(map[any]struct{})
+	_ = rs.Resolver.closeWithVisited(visited)
+	_ = rs.ProxyResolver.closeWithVisited(visited)
+	_ = rs.DirectResolver.closeWithVisited(visited)
+	return nil
 }
 
 func NewResolverFromClient(client dnsClient) *Resolver {

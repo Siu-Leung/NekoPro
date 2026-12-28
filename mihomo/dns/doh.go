@@ -99,6 +99,7 @@ type dnsOverHTTPS struct {
 	// needed. Clients are safe for concurrent use by multiple goroutines.
 	client         *dohClientEntry
 	retiredClients map[*dohClientEntry]struct{}
+	closed         bool
 	clientMu       sync.Mutex
 
 	// quicConfig is the QUIC configuration that is used if HTTP/3 is enabled
@@ -239,6 +240,7 @@ func (doh *dnsOverHTTPS) closeEntry(entry *dohClientEntry) error {
 // Close implements the Upstream interface for *dnsOverHTTPS.
 func (doh *dnsOverHTTPS) Close() (err error) {
 	doh.clientMu.Lock()
+	doh.closed = true
 	runtime.SetFinalizer(doh, nil)
 	var toClose []*dohClientEntry
 	if doh.client != nil {
@@ -253,8 +255,17 @@ func (doh *dnsOverHTTPS) Close() (err error) {
 	doh.clientMu.Unlock()
 
 	for _, entry := range toClose {
-		if closeErr := doh.closeEntry(entry); closeErr != nil && err == nil {
-			err = closeErr
+		if entry == nil || entry.client == nil {
+			continue
+		}
+		entry.client.CloseIdleConnections()
+		if tr, ok := entry.client.Transport.(*http.Transport); ok {
+			tr.CloseHttp2Connections()
+		}
+		if entry.inFlight.Load() == 0 {
+			if closeErr := doh.closeEntry(entry); closeErr != nil && err == nil {
+				err = closeErr
+			}
 		}
 	}
 	return err
@@ -445,6 +456,9 @@ func (doh *dnsOverHTTPS) getClient(ctx context.Context) (entry *dohClientEntry, 
 
 	doh.clientMu.Lock()
 	defer doh.clientMu.Unlock()
+	if doh.closed {
+		return nil, false, net.ErrClosed
+	}
 	if doh.client != nil {
 		doh.client.inFlight.Add(1)
 		return doh.client, true, nil
