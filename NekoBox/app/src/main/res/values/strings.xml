@@ -507,6 +507,8 @@
     <string name="invalid_backup_file">Invalid backup file</string>
     <string name="backup_import">Import</string>
     <string name="backup_import_summary">Importing will overwrite the existing data.</string>
+    <string name="backup_allow_custom_json">Allow raw custom JSON &amp; plugin configs (trusted personal backups only)</string>
+    <string name="backup_custom_json_requires_opt_in">This backup contains full custom sing-box JSON or third-party plugin profiles. Only enable \"Allow raw custom JSON\" if you created and trust this backup.</string>
     <string name="backup_fixed_rule_requires_profiles">Some routing rules refer to specific profiles. Restore Groups and configurations and Routing rules together from the same backup to avoid selecting the wrong profile.</string>
     <string name="backup_rule_missing_profile">A routing rule refers to a profile missing from this backup. Check the original rules and create a new backup.</string>
     <string name="backup_service_busy">The service is still stopping. Wait for it to stop and try importing again.</string>

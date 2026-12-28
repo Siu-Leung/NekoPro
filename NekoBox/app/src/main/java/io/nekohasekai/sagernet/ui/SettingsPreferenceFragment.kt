@@ -35,8 +35,18 @@ internal const val MAX_LOG_BUF_SIZE_KB = 8192
 internal fun clampLogBufSizeKb(parsed: Int?): Int =
     if (parsed == null || parsed <= 0) MIN_LOG_BUF_SIZE_KB else parsed.coerceIn(MIN_LOG_BUF_SIZE_KB, MAX_LOG_BUF_SIZE_KB)
 
+private val GENERIC_SCHEME_URL_REGEX = Regex("""([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s'"`<>]+)""")
+
+private fun redactAnySchemeUrls(text: String): String =
+    GENERIC_SCHEME_URL_REGEX.replace(text) { match ->
+        val scheme = match.groupValues[1]
+        val rest = match.groupValues[2]
+        val hostPart = rest.substringBefore('/').substringBefore('?').substringBefore('#').substringAfterLast('@')
+        if (hostPart.isNotEmpty()) "$scheme$hostPart/<redacted>" else "$scheme<redacted>"
+    }
+
 internal fun validateDnsPreferenceEntries(raw: String, tag: String): String? {
-    val lines = raw.lines().map { it.trim() }.filter { it.isNotEmpty() }
+    val lines = raw.lines().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }
     if (lines.isEmpty()) {
         return "DNS server list cannot be empty"
     }
@@ -50,7 +60,9 @@ internal fun validateDnsPreferenceEntries(raw: String, tag: String): String? {
             )
         }.exceptionOrNull()
         if (err != null) {
-            return "Invalid DNS server '$entry': ${err.message ?: "unsupported format"}"
+            val safeEntry = redactAnySchemeUrls(moe.matsuri.nb4a.Protocols.sanitizeErrorMessage(entry))
+            val safeReason = redactAnySchemeUrls(moe.matsuri.nb4a.Protocols.sanitizeErrorMessage(err.message ?: "unsupported format"))
+            return "Invalid DNS server '$safeEntry': $safeReason"
         }
     }
     return null

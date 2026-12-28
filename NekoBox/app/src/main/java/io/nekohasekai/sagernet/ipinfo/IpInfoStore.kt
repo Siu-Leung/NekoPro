@@ -758,15 +758,25 @@ object IpInfoStore {
     /** Accept only a generated concrete single outbound. No selectors, endpoints or arbitrary routing. */
     internal fun exitProbeConfig(generated: String, port: Int, password: String): String? = runCatching {
         val source = JsonParser.parseString(generated).asJsonObject
+        if (io.nekohasekai.sagernet.group.RawUpdater.hasDuplicateFoldedJsonKeys(source)) return null
         if (source.getAsJsonArray("endpoints")?.size()?.let { it != 0 } == true ||
             source.getAsJsonArray("inbounds")?.size()?.let { it != 0 } == true
         ) return null
         val outbounds = source.getAsJsonArray("outbounds") ?: return null
-        val outbound = outbounds.map { it.asJsonObject }.singleOrNull { it.get("tag")?.asString == "proxy" } ?: return null
-        if (outbounds.size() != 3 || outbound.get("type")?.asString !in setOf(
+        val outbound = outbounds.map { it.asJsonObject }.singleOrNull { obj ->
+            io.nekohasekai.sagernet.group.RawUpdater.findCaseFoldedJsonPrimitiveString(obj, "tag") == "proxy"
+        } ?: return null
+        if (io.nekohasekai.sagernet.group.RawUpdater.hasDuplicateFoldedJsonKeys(outbound)) return null
+        val outType = io.nekohasekai.sagernet.group.RawUpdater.findCaseFoldedJsonPrimitiveString(outbound, "type")?.lowercase()
+        val hasNestedDetourOrRealm = io.nekohasekai.sagernet.group.RawUpdater.hasRecursiveCaseFoldedJsonKey(
+            outbound,
+            setOf("detour", "realm", "http_client"),
+        )
+        val server = io.nekohasekai.sagernet.group.RawUpdater.findCaseFoldedJsonPrimitiveString(outbound, "server")
+        if (outbounds.size() != 3 || outType !in setOf(
                 "socks", "http", "shadowsocks", "vmess", "vless", "vless_xhttp", "trojan", "hysteria", "hysteria2",
                 "ssh", "tuic", "anytls", "snell", "mieru", "juicity", "masque",
-            ) || outbound.has("detour") || outbound.get("server")?.asString.isNullOrBlank()
+            ) || hasNestedDetourOrRealm || server.isNullOrBlank()
         ) return null
         val dns = source.getAsJsonObject("dns") ?: return null
         JsonObject().apply {

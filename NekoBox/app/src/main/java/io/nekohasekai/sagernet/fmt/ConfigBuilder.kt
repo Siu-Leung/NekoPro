@@ -127,10 +127,11 @@ fun buildConfig(
         return runCatching {
             val map = gson.fromJson(configJson, Map::class.java) ?: return@runCatching emptyList()
             val hosts = ArrayList<String>()
-            (map["server"] as? String)?.trim()?.takeIf { it.isNotEmpty() }?.let { hosts.add(it) }
-            val peers = map["peers"] as? List<*>
+            (io.nekohasekai.sagernet.group.RawUpdater.findCaseFoldedMapEntry(map, "server") as? String)
+                ?.trim()?.takeIf { it.isNotEmpty() }?.let { hosts.add(it) }
+            val peers = io.nekohasekai.sagernet.group.RawUpdater.findCaseFoldedMapEntry(map, "peers") as? List<*>
             peers?.forEach { peer ->
-                val addr = (peer as? Map<*, *>)?.get("address") as? String
+                val addr = io.nekohasekai.sagernet.group.RawUpdater.findCaseFoldedMapEntry(peer as? Map<*, *>, "address") as? String
                 addr?.trim()?.takeIf { it.isNotEmpty() }?.let { hosts.add(it) }
             }
             hosts.distinct()
@@ -165,10 +166,12 @@ fun buildConfig(
     val bypassDNSBeans = hashSetOf<AbstractBean>()
     val isVPN = DataStore.serviceMode == Key.MODE_VPN
     val bind = if (!forTest && DataStore.allowAccess) "0.0.0.0" else LOCALHOST
-    val remoteDns = DataStore.remoteDns.split("\n")
+    val remoteDns = DataStore.remoteDns.lineSequence()
         .mapNotNull { dns -> dns.trim().takeIf { it.isNotBlank() && !it.startsWith("#") } }
-    val directDNS = DataStore.directDns.split("\n")
+        .toList()
+    val directDNS = DataStore.directDns.lineSequence()
         .mapNotNull { dns -> dns.trim().takeIf { it.isNotBlank() && !it.startsWith("#") } }
+        .toList()
     val enableDnsRouting = DataStore.enableDnsRouting
     val useFakeDns = DataStore.enableFakeDns && !forTest
     val needSniff = DataStore.trafficSniffing > 0
@@ -515,8 +518,10 @@ fun buildConfig(
                             else -> throw IllegalStateException("can't reach")
                         }
 
-                        val earlyCustomType = ((currentOutbound as? CustomSingBoxOption)
-                            ?.getBasicMap()?.get("type") as? String)?.lowercase()
+                        val earlyCustomType = (io.nekohasekai.sagernet.group.RawUpdater.findCaseFoldedMapEntry(
+                            (currentOutbound as? CustomSingBoxOption)?.getBasicMap(),
+                            "type",
+                        ) as? String)?.lowercase()
                         // internal mux (skip vless_xhttp since it delegates to Mihomo and ignores sing-box smux)
                         if (!muxApplied && shouldAttachMultiplex(currentOutbound, earlyCustomType)) {
                             val muxObj = proxyEntity.singMux()
@@ -528,10 +533,20 @@ fun buildConfig(
                     }
 
                     val customBasicMap = (currentOutbound as? CustomSingBoxOption)?.getBasicMap()
-                    val customType = (customBasicMap?.get("type") as? String)?.lowercase()
+                    if (customBasicMap != null && io.nekohasekai.sagernet.group.RawUpdater.hasDuplicateFoldedMapKeys(customBasicMap)) {
+                        throw IllegalArgumentException("Custom sing-box outbound contains colliding case-folded keys")
+                    }
+                    val customType = (io.nekohasekai.sagernet.group.RawUpdater.findCaseFoldedMapEntry(
+                        customBasicMap,
+                        "type",
+                    ) as? String)?.lowercase()
                     checkAndroidEndpointSupport(customType, forExport)
+                    if (!forExport && customType == "ssh" && !io.nekohasekai.sagernet.group.RawUpdater.hasNonEmptyCustomSshHostKey(customBasicMap)) {
+                        throw MissingSshHostKeyException()
+                    }
                     val isNonDialerCustom = customType != null && customType in nonDialerCustomTypes
-                    val hasExplicitCustomDomainResolver = customBasicMap?.containsKey("domain_resolver") == true
+                    val hasExplicitCustomDomainResolver =
+                        io.nekohasekai.sagernet.group.RawUpdater.findCaseFoldedMapEntry(customBasicMap, "domain_resolver") != null
 
                     // internal & external
                     currentOutbound.apply {
@@ -944,10 +959,16 @@ fun buildConfig(
         val hasProxyTarget = outbounds.any {
             (it as? Outbound)?.tag == TAG_PROXY ||
                 it._hack_config_map["tag"] == TAG_PROXY ||
-                (it as? CustomSingBoxOption)?.basicMap?.get("tag") == TAG_PROXY
+                io.nekohasekai.sagernet.group.RawUpdater.findCaseFoldedMapEntry(
+                    (it as? CustomSingBoxOption)?.basicMap,
+                    "tag",
+                ) == TAG_PROXY
         } || (endpoints?.any {
             it._hack_config_map["tag"] == TAG_PROXY ||
-                (it as? CustomSingBoxOption)?.basicMap?.get("tag") == TAG_PROXY
+                io.nekohasekai.sagernet.group.RawUpdater.findCaseFoldedMapEntry(
+                    (it as? CustomSingBoxOption)?.basicMap,
+                    "tag",
+                ) == TAG_PROXY
         } == true)
         val remoteDnsAddr = remoteDns.firstOrNull()
         if (!forTest && remoteDnsAddr == null) {
@@ -1195,14 +1216,15 @@ internal fun parseRulePortFilter(raw: String, strict: Boolean = false): ParsedPo
     )
 }
 
-// Keep portable endpoint JSON for import and export. Android's libcore registers
-// WireGuard only; reject Tailscale during staged construction, not after startup.
-private class UnsupportedAndroidEndpoint :
-    IllegalStateException("Tailscale endpoints are not supported by this Android core")
+// Keep portable endpoint/outbound JSON for export. Android's libcore does not
+// register Tailscale or Tor; reject both during staged construction, not after startup.
+private class UnsupportedAndroidEndpoint(message: String) : IllegalStateException(message)
 
 internal fun checkAndroidEndpointSupport(type: String?, forExport: Boolean) {
-    if (!forExport && type?.trim().equals("tailscale", ignoreCase = true)) {
-        throw UnsupportedAndroidEndpoint()
+    if (forExport) return
+    when (type?.trim()?.lowercase()) {
+        "tailscale" -> throw UnsupportedAndroidEndpoint("Tailscale endpoints are not supported by this Android core")
+        "tor" -> throw UnsupportedAndroidEndpoint("Tor outbounds are not supported by this Android core")
     }
 }
 

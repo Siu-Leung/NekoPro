@@ -314,6 +314,7 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
                     val importProfiles = parsed.profiles != null && import.backupConfigurations.isChecked
                     val importRules = parsed.rules != null && import.backupRules.isChecked
                     val importSettings = parsed.settings != null && import.backupSettings.isChecked
+                    val allowCustomJson = import.backupAllowCustomJson.isChecked
                     if (!importProfiles && !importRules && !importSettings) return@setPositiveButton
 
                     val binding = LayoutProgressBinding.inflate(layoutInflater)
@@ -325,7 +326,15 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
                     runOnDefaultDispatcher {
                         runCatching {
                             runBackupRestore(
-                                prepare = { prepareImport(parsed, importProfiles, importRules, importSettings) },
+                                prepare = {
+                                    prepareImport(
+                                        parsed = parsed,
+                                        profile = importProfiles,
+                                        rule = importRules,
+                                        setting = importSettings,
+                                        allowCustomJson = allowCustomJson,
+                                    )
+                                },
                                 stop = {
                                     check(io.nekohasekai.sagernet.bg.ServiceStateObserver.stopAndAwait()) {
                                         app.getString(R.string.backup_service_busy)
@@ -419,11 +428,16 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
      * @param profile Whether to restore profiles and groups.
      * @param rule Whether to restore routing rules.
      * @param setting Whether to restore app settings.
+     * @param allowCustomJson Whether the user explicitly opted in to restoring raw custom JSON / plugin profiles.
      * @throws IllegalArgumentException When any entry fails strict validation.
      * @throws com.esotericsoftware.kryo.KryoException When any Kryo payload is corrupted.
      */
     private fun prepareImport(
-        parsed: ParsedBackupJson, profile: Boolean, rule: Boolean, setting: Boolean
+        parsed: ParsedBackupJson,
+        profile: Boolean,
+        rule: Boolean,
+        setting: Boolean,
+        allowCustomJson: Boolean = false,
     ): PreparedImport {
         val formatVersion = parsed.version
         require(formatVersion == 1) { "Unsupported backup format version: $formatVersion" }
@@ -437,7 +451,11 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
                 "Backup with profiles is missing required groups section"
             }
             profiles = decodeParcelEntries(parsed.profiles) { parcel ->
-                decodeProxyEntityStrict(parcel)
+                sanitizeBackupProfile(
+                    entity = decodeProxyEntityStrict(parcel),
+                    allowCustomJson = allowCustomJson,
+                    optInRequiredMessage = { app.getString(R.string.backup_custom_json_requires_opt_in) },
+                )
             }
             groups = decodeParcelEntries(rawGroups) { parcel ->
                 decodeProxyGroupStrict(parcel)
@@ -445,7 +463,11 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
         }
         val rules = if (rule && parsed.rules != null) {
             decodeParcelEntries(parsed.rules) { parcel ->
-                ParcelizeBridge.createRule(parcel)
+                sanitizeBackupRule(
+                    entity = ParcelizeBridge.createRule(parcel),
+                    allowCustomJson = allowCustomJson,
+                    optInRequiredMessage = { app.getString(R.string.backup_custom_json_requires_opt_in) },
+                )
             }
         } else null
         val settings = if (setting && parsed.settings != null) {
@@ -462,7 +484,7 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
                     "Backup settings contains duplicate key '${pair.key}'"
                 }
                 if (pair.key == Key.SERVICE_MODE) requireBackupServiceMode(pair.string)
-                pair.takeUnless { isExcludedBackupSettingKey(it.key) }
+                pair.takeUnless { isExcludedBackupSettingKey(it.key, allowCustomJson) }
             }
         } else null
 
@@ -571,12 +593,58 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
         internal const val MAX_BACKUP_ENTRY_BYTES = 4 * 1024 * 1024
         internal const val MAX_BACKUP_IMPORT_TOTAL_BYTES = 256L * 1024L * 1024L
 
-        internal fun isExcludedBackupSettingKey(key: String): Boolean {
+        internal fun isExcludedBackupSettingKey(key: String, allowCustomJson: Boolean = false): Boolean {
+            if (!allowCustomJson && (
+                    key == io.nekohasekai.sagernet.Key.GLOBAL_CUSTOM_CONFIG ||
+                        key == "yacdURL"
+                    )
+            ) {
+                return true
+            }
             return key.startsWith(moe.matsuri.nb4a.plugin.Plugins.KEY_CERT_PIN_PREFIX) ||
                 key == io.nekohasekai.sagernet.Key.ALLOW_FAKETCP_ROOT ||
                 key == io.nekohasekai.sagernet.Key.GLOBAL_ALLOW_INSECURE ||
                 key == io.nekohasekai.sagernet.Key.ALLOW_INSECURE_ON_REQUEST ||
                 key == io.nekohasekai.sagernet.Key.ALLOW_ACCESS
+        }
+
+        internal fun sanitizeBackupRule(
+            entity: io.nekohasekai.sagernet.database.RuleEntity,
+            allowCustomJson: Boolean,
+            optInRequiredMessage: () -> String = { "Backup contains raw custom JSON or plugin profiles" },
+        ): io.nekohasekai.sagernet.database.RuleEntity {
+            if (!allowCustomJson && entity.config.isNotBlank()) {
+                throw IllegalArgumentException(optInRequiredMessage())
+            }
+            return entity
+        }
+
+        internal fun sanitizeBackupProfile(
+            entity: ProxyEntity,
+            allowCustomJson: Boolean,
+            optInRequiredMessage: () -> String = { "Backup contains raw custom JSON or plugin profiles" },
+        ): ProxyEntity {
+            if (allowCustomJson) return entity
+            val bean = entity.requireBean()
+            if (bean is moe.matsuri.nb4a.proxy.neko.NekoBean) {
+                throw IllegalArgumentException(optInRequiredMessage())
+            }
+            if (bean is moe.matsuri.nb4a.proxy.config.ConfigBean) {
+                if (bean.type != 1) {
+                    throw IllegalArgumentException(optInRequiredMessage())
+                }
+                val rawConfig = bean.config?.trim().orEmpty()
+                require(rawConfig.isNotEmpty()) { optInRequiredMessage() }
+                io.nekohasekai.sagernet.group.RawUpdater.validateJsonNestingDepth(rawConfig)
+                val parsed = com.google.gson.JsonParser.parseString(rawConfig)
+                require(parsed.isJsonObject) { optInRequiredMessage() }
+                val sanitized = io.nekohasekai.sagernet.group.RawUpdater.sanitizeUntrustedSingBoxOutbound(parsed.asJsonObject)
+                    ?: throw IllegalArgumentException(optInRequiredMessage())
+                bean.config = sanitized.toString()
+            }
+            bean.customConfigJson = ""
+            bean.customOutboundJson = ""
+            return entity
         }
     }
 

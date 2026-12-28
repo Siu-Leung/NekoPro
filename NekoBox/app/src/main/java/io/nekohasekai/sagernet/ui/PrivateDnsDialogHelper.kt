@@ -494,20 +494,74 @@ object PrivateDnsDialogHelper {
         onFinished: () -> Unit,
         onPicked: (String) -> Unit,
     ) {
-        val link = group.subscription?.link.orEmpty()
+        val link = group.subscription?.link.orEmpty().trim()
         val updateWhenConnectedOnly = group.subscription?.updateWhenConnectedOnly == true
         activity.lifecycleScope.launch {
             var delegated = false
             try {
-                val hasCache = withContext(Dispatchers.IO) { SubscriptionConfigStore.exists(group.id) }
+                // Inspect local cache first without ever touching the network.
+                val cachedProfile = withContext(Dispatchers.IO) {
+                    RawUpdater.inspectCachedSubscriptionDns(group.id)
+                }
                 if (activity.isFinishing || activity.isDestroyed) return@launch
-                if (link.isBlank() && !hasCache) {
-                    Toast.makeText(activity, R.string.group_dns_candidates_failed, Toast.LENGTH_SHORT).show()
+                if (cachedProfile != null) {
+                    showCandidatePickerDialog(
+                        context = activity,
+                        profile = cachedProfile,
+                        initialEndpoints = currentManual,
+                        onSelected = onPicked,
+                    )
                     return@launch
                 }
-                val needsNetworkFetch = !hasCache && link.isNotBlank() && !link.trim().startsWith("content://", ignoreCase = true)
-                val connected = io.nekohasekai.sagernet.bg.ServiceStateObserver.resolveCurrentState().connected
-                if (needsNetworkFetch && requiresSubscriptionFetchConfirmation(link, updateWhenConnectedOnly, connected)) {
+                if (link.isBlank()) {
+                    val hasAnyCache = withContext(Dispatchers.IO) { SubscriptionConfigStore.exists(group.id) }
+                    if (activity.isFinishing || activity.isDestroyed) return@launch
+                    if (!hasAnyCache) {
+                        if (!isAutoTrigger) {
+                            Toast.makeText(activity, R.string.group_dns_candidates_failed, Toast.LENGTH_SHORT).show()
+                        }
+                        return@launch
+                    }
+                    val fallbackProfile = withContext(Dispatchers.IO) {
+                        val cached = SubscriptionConfigStore.read(group.id)?.content.orEmpty()
+                        ClashDnsCandidates.parseOrScanInteractive(cached)
+                    }
+                    if (activity.isFinishing || activity.isDestroyed) return@launch
+                    if (!fallbackProfile.hasDns || fallbackProfile.rows.none { it.selectable != null }) {
+                        if (!isAutoTrigger) {
+                            Toast.makeText(activity, R.string.group_dns_candidates_empty, Toast.LENGTH_SHORT).show()
+                        }
+                        return@launch
+                    }
+                    showCandidatePickerDialog(
+                        context = activity,
+                        profile = fallbackProfile,
+                        initialEndpoints = currentManual,
+                        onSelected = onPicked,
+                    )
+                    return@launch
+                }
+                val plan = try {
+                    io.nekohasekai.sagernet.group.SubscriptionFetchPlan.forEditor(
+                        link = link,
+                        connectedOnly = updateWhenConnectedOnly,
+                        awaitReady = io.nekohasekai.sagernet.bg.ServiceStateObserver::awaitReadyForRequest,
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Logs.w(e)
+                    if (!isAutoTrigger && !activity.isFinishing && !activity.isDestroyed) {
+                        Toast.makeText(activity, R.string.group_dns_candidates_failed, Toast.LENGTH_SHORT).show()
+                    }
+                    return@launch
+                }
+                if (activity.isFinishing || activity.isDestroyed) return@launch
+                if (isAutoTrigger && !plan.startedWithProxy && !link.startsWith("content://", ignoreCase = true)) {
+                    // Never silently initiate direct (non-VPN) network requests when opening DoH Manager.
+                    return@launch
+                }
+                if (requiresSubscriptionFetchConfirmation(link, updateWhenConnectedOnly, plan.startedWithProxy)) {
                     if (isAutoTrigger) {
                         // Never auto-fetch offline when updateWhenConnectedOnly is enabled or over plaintext http://.
                         return@launch
@@ -521,9 +575,9 @@ object PrivateDnsDialogHelper {
                             executeSubscriptionDnsInspection(
                                 activity = activity,
                                 group = group,
-                                link = link,
+                                fetchPlan = plan,
                                 currentManual = currentManual,
-                                forceProxy = connected || DataStore.serviceState.connected,
+                                isAutoTrigger = false,
                                 onFinished = onFinished,
                                 onPicked = onPicked,
                             )
@@ -539,9 +593,9 @@ object PrivateDnsDialogHelper {
                 executeSubscriptionDnsInspection(
                     activity = activity,
                     group = group,
-                    link = link,
+                    fetchPlan = plan,
                     currentManual = currentManual,
-                    forceProxy = connected,
+                    isAutoTrigger = isAutoTrigger,
                     onFinished = onFinished,
                     onPicked = onPicked,
                 )
@@ -556,9 +610,9 @@ object PrivateDnsDialogHelper {
     private fun executeSubscriptionDnsInspection(
         activity: AppCompatActivity,
         group: ProxyGroup,
-        link: String,
+        fetchPlan: io.nekohasekai.sagernet.group.SubscriptionFetchPlan,
         currentManual: String,
-        forceProxy: Boolean,
+        isAutoTrigger: Boolean = false,
         onFinished: () -> Unit,
         onPicked: (String) -> Unit,
     ) {
@@ -566,25 +620,21 @@ object PrivateDnsDialogHelper {
             onFinished()
             return
         }
-        Toast.makeText(activity, R.string.group_dns_candidates_loading, Toast.LENGTH_SHORT).show()
+        if (!isAutoTrigger) {
+            Toast.makeText(activity, R.string.group_dns_candidates_loading, Toast.LENGTH_SHORT).show()
+        }
         val customUa = group.subscription?.customUserAgent?.trim()?.takeIf { it.isNotEmpty() }
         activity.lifecycleScope.launch {
             try {
                 val profile = try {
                     withContext(Dispatchers.IO) {
-                        if (link.isNotBlank()) {
-                            RawUpdater.inspectSubscriptionDns(
-                                link = link,
-                                userAgents = RawUpdater.DNS_CANDIDATE_USER_AGENTS,
-                                forceProxy = forceProxy,
-                                customUserAgent = customUa,
-                                groupId = group.id,
-                                preferCached = true,
-                            )
-                        } else {
-                            val cached = SubscriptionConfigStore.read(group.id)?.content.orEmpty()
-                            ClashDnsCandidates.parseOrScanInteractive(cached)
-                        }
+                        RawUpdater.inspectSubscriptionDns(
+                            fetchPlan = fetchPlan,
+                            userAgents = RawUpdater.DNS_CANDIDATE_USER_AGENTS,
+                            customUserAgent = customUa,
+                            groupId = group.id,
+                            preferCached = true,
+                        )
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -593,9 +643,12 @@ object PrivateDnsDialogHelper {
                 }
                 if (activity.isFinishing || activity.isDestroyed) return@launch
                 when {
-                    profile == null -> Toast.makeText(activity, R.string.group_dns_candidates_failed, Toast.LENGTH_SHORT).show()
-                    !profile.hasDns || profile.rows.isEmpty() ->
+                    profile == null -> if (!isAutoTrigger) {
+                        Toast.makeText(activity, R.string.group_dns_candidates_failed, Toast.LENGTH_SHORT).show()
+                    }
+                    !profile.hasDns || profile.rows.isEmpty() -> if (!isAutoTrigger) {
                         Toast.makeText(activity, R.string.group_dns_candidates_no_dns_meta, Toast.LENGTH_LONG).show()
+                    }
                     else -> showCandidatePickerDialog(activity, profile, currentManual, onPicked)
                 }
             } finally {

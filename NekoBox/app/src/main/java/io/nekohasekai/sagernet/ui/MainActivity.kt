@@ -232,10 +232,17 @@ class MainActivity : ThemedActivity(),
         } else {
             val data = uri.encodedQuery.takeIf { !it.isNullOrBlank() } ?: return
             try {
-                group = KryoConverters.deserialize(
+                group = KryoConverters.deserializeStrict(
                     ProxyGroup().apply { export = true }, Util.zlibDecompress(Util.b64Decode(data))
                 ).apply {
                     export = false
+                    require(type == GroupType.SUBSCRIPTION) {
+                        "Invalid subscription group type: $type"
+                    }
+                    id = 0L
+                    ungrouped = false
+                    frontProxy = -1L
+                    landingProxy = -1L
                 }
             } catch (e: Exception) {
                 onMainDispatcher {
@@ -254,6 +261,9 @@ class MainActivity : ThemedActivity(),
                 if (!isFinishing && !isDestroyed) alert(getString(R.string.action_import_err)).show()
             }
             return
+        }
+        group.subscription?.let { sub ->
+            sub.link = sub.link?.trim()
         }
 
         group.name = group.name.takeIf { !it.isNullOrBlank() }
