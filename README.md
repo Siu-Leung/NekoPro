@@ -38,6 +38,15 @@ NekoPro 是一个独立维护、面向 Android 的个人代理客户端开源派
 - 主力推荐：选择 `arm64-v8a` APK。
 - 历史版本完整记录：[`CHANGELOG.md`](CHANGELOG.md)
 
+### v1.5.11-rc2 候选版
+
+> 基于 `v1.5.11-rc1` 的三代理全量复审与两轮红队收敛修复；`VERSION_CODE=106`（APK `versionCode=530`），保留包名 `moe.nb4a.siu` 与正式签名校验，支持从旧版直接覆盖升级，不替换 `Latest` 正式版。
+
+- **核心安全与边界加固（`libcore` / `libneko` / `sing-box` / `mihomo`）**：封堵自定义配置 `tor`（外部进程拉起）与不受信任 Hysteria2 嵌套 `realm` / `http_client` 注入；加固跨源重定向代理钉死、DoH ECH CNAME 链解析与 AliasMode 校验、SSH 出站主机密钥默认严格校验及连接复用释放、DNS 复用器空 Question `NXDOMAIN` 防投毒与 `mDNS` 规范域名匹配、Clash API 严格 Origin / WebSocket Token 校验，以及 Mihomo UI 更新器 DNS/解压边界、自签 CA 公钥绑定与 DNS/XHTTP/MASQUE/ZeroTier 资源回收。
+- **Android 端一致性与隐私收口**：外部/订阅配置采用严格类型白名单与大小写/Unicode 折叠重复键拦截；备份默认仅导出安全配置并清洗残留敏感项；订阅拉取复用单调 `SubscriptionFetchPlan`；补齐 Activity/Service 生命周期并发护栏与 FFI 边界 `panic` 兜底。
+- **运行时日志降噪与交互优化**：识别 gVisor `CloseWrite()` 在对端已先关闭连接时返回的 `close ...: endpoint not connected` 为正常半关闭，不再误报 `ERROR`；非订阅分组自动隐藏右上角「更新当前组订阅」菜单项并降级兜底日志级别。
+- **CI 与防回归门禁**：新增 `.github/scripts/check-invariants.sh` 结构化防回归不变量检查、NDK `CGO_ENABLED=1` Android Go 漏洞扫描修正及模拟器升级测试 SQLite WAL 完整性拉取校验。
+
 ### v1.5.11-rc1 候选版
 
 候选版修正自定义路由校验、订阅刷新及编辑器下载的代理策略、外部进程清理、备份恢复前置校验，以及部分无效节点切换。候选 APK 的版本码为 525；不替代正式版。见[回归与验证范围](docs/rc-1.5.11-regression.md)。
