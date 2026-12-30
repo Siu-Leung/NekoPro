@@ -98,6 +98,16 @@ class GroupSettingsActivity(
 
         frontProxy = if (DataStore.frontProxyTmp == 3) DataStore.frontProxy else -1
         landingProxy = if (DataStore.landingProxyTmp == 3) DataStore.landingProxy else -1
+        if (frontProxy > 0L) {
+            io.nekohasekai.sagernet.database.ProfileManager.getProfile(frontProxy)?.let {
+                io.nekohasekai.sagernet.database.ChainProxySnapshotStore.remember(frontProxy, it.displayName())
+            }
+        }
+        if (landingProxy > 0L) {
+            io.nekohasekai.sagernet.database.ProfileManager.getProfile(landingProxy)?.let {
+                io.nekohasekai.sagernet.database.ChainProxySnapshotStore.remember(landingProxy, it.displayName())
+            }
+        }
 
         val isSubscription = type == GroupType.SUBSCRIPTION
         if (isSubscription) {
@@ -854,6 +864,7 @@ class GroupSettingsActivity(
         if (it.resultCode == Activity.RESULT_OK) runOnDefaultDispatcher {
             val profileId = it.data?.getLongExtra(ProfileSelectActivity.EXTRA_PROFILE_ID, 0L) ?: 0L
             val profile = ProfileManager.getProfile(profileId) ?: return@runOnDefaultDispatcher
+            io.nekohasekai.sagernet.database.ChainProxySnapshotStore.remember(profile.id, profile.displayName())
             DataStore.frontProxy = profile.id
             onMainDispatcher {
                 if (!isFinishing && !isDestroyed && ::frontProxyPreference.isInitialized) {
@@ -869,6 +880,7 @@ class GroupSettingsActivity(
         if (it.resultCode == Activity.RESULT_OK) runOnDefaultDispatcher {
             val profileId = it.data?.getLongExtra(ProfileSelectActivity.EXTRA_PROFILE_ID, 0L) ?: 0L
             val profile = ProfileManager.getProfile(profileId) ?: return@runOnDefaultDispatcher
+            io.nekohasekai.sagernet.database.ChainProxySnapshotStore.remember(profile.id, profile.displayName())
             DataStore.landingProxy = profile.id
             onMainDispatcher {
                 if (!isFinishing && !isDestroyed && ::landingProxyPreference.isInitialized) {

@@ -1048,11 +1048,17 @@ object RawUpdater : GroupUpdater() {
             }
             if (toUpdate.isNotEmpty()) {
                 SagerDatabase.proxyDao.updateProxy(toUpdate)
+                for (updatedEnt in toUpdate) {
+                    if (io.nekohasekai.sagernet.database.ChainProxySnapshotStore.lookupName(updatedEnt.id, hideAddress = false) != null) {
+                        io.nekohasekai.sagernet.database.ChainProxySnapshotStore.remember(updatedEnt.id, updatedEnt.displayName())
+                    }
+                }
             }
             for ((proxyId, newOrder) in toReorderOnly) {
                 SagerDatabase.proxyDao.updateUserOrder(proxyId, newOrder)
             }
             if (toDelete.isNotEmpty()) {
+                io.nekohasekai.sagernet.database.ChainProxySnapshotStore.captureReferencedBeforeDelete(toDelete)
                 SagerDatabase.proxyDao.deleteProxy(toDelete)
             }
 
@@ -2686,34 +2692,89 @@ internal fun reconcileSubscriptionProxies(
     // Secondary match by unique subscription endpoint fingerprint (ignoring local custom JSON
     // overrides) so simple provider renames preserve profile IDs, custom JSON, and references.
     val unmatchedNewNames = nameMap.keys.filter { it !in toReplace }
+    val slotMatchedNames = HashSet<String>()
     val toDelete = ArrayList<ProxyEntity>()
     if (unmatchedOld.isNotEmpty() && unmatchedNewNames.isNotEmpty()) {
-        val oldByFp = HashMap<String, MutableList<ProxyEntity>>()
-        for (oldEnt in unmatchedOld) {
-            val fp = oldEnt.subscriptionEndpointFingerprint()
-            if (fp.isNotEmpty()) {
-                oldByFp.getOrPut(fp) { ArrayList() }.add(oldEnt)
-            }
-        }
-        val newByFp = HashMap<String, MutableList<String>>()
-        for (newName in unmatchedNewNames) {
-            val bean = nameMap[newName] ?: continue
-            val probe = ProxyEntity(groupId = groupId).apply { putBean(bean) }
-            val fp = probe.subscriptionEndpointFingerprint()
-            if (fp.isNotEmpty()) {
-                newByFp.getOrPut(fp) { ArrayList() }.add(newName)
-            }
-        }
         val matchedOldIds = HashSet<Long>()
-        for ((fp, oldList) in oldByFp) {
-            val newList = newByFp[fp]
-            if (oldList.size == 1 && newList != null && newList.size == 1) {
-                val oldEnt = oldList[0]
-                val newName = newList[0]
-                toReplace[newName] = oldEnt
-                matchedOldIds.add(oldEnt.id)
+        val matchedNewNames = HashSet<String>()
+
+        fun matchUniqueByKey(
+            oldCandidates: List<ProxyEntity>,
+            newCandidates: List<String>,
+            keyOfOld: (ProxyEntity) -> String?,
+            keyOfNew: (String, AbstractBean) -> String?,
+            isSlotMatch: Boolean,
+        ) {
+            val oldByKey = HashMap<String, MutableList<ProxyEntity>>()
+            for (oldEnt in oldCandidates) {
+                val key = keyOfOld(oldEnt) ?: continue
+                if (key.isNotEmpty()) {
+                    oldByKey.getOrPut(key) { ArrayList() }.add(oldEnt)
+                }
+            }
+            val newByKey = HashMap<String, MutableList<String>>()
+            for (newName in newCandidates) {
+                val bean = nameMap[newName] ?: continue
+                val key = keyOfNew(newName, bean) ?: continue
+                if (key.isNotEmpty()) {
+                    newByKey.getOrPut(key) { ArrayList() }.add(newName)
+                }
+            }
+            for ((key, oldList) in oldByKey) {
+                val newList = newByKey[key]
+                if (oldList.size == 1 && newList != null && newList.size == 1) {
+                    val oldEnt = oldList[0]
+                    val newName = newList[0]
+                    toReplace[newName] = oldEnt
+                    matchedOldIds.add(oldEnt.id)
+                    matchedNewNames.add(newName)
+                    if (isSlotMatch) {
+                        slotMatchedNames.add(newName)
+                    }
+                }
             }
         }
+
+        // Pass 2: unique subscription endpoint fingerprint.
+        matchUniqueByKey(
+            oldCandidates = unmatchedOld,
+            newCandidates = unmatchedNewNames,
+            keyOfOld = { it.subscriptionEndpointFingerprint().takeIf(String::isNotEmpty) },
+            keyOfNew = { _, bean ->
+                ProxyEntity(groupId = groupId).apply { putBean(bean) }
+                    .subscriptionEndpointFingerprint()
+                    .takeIf(String::isNotEmpty)
+            },
+            isSlotMatch = false,
+        )
+
+        // Pass 3A: unique normalized stem (strips flags and multiplier labels) when a provider
+        // both rotates entry address and tweaks decorative suffixes.
+        val remOld3A = unmatchedOld.filter { it.id !in matchedOldIds }
+        val remNew3A = unmatchedNewNames.filter { it !in matchedNewNames }
+        if (remOld3A.isNotEmpty() && remNew3A.isNotEmpty()) {
+            matchUniqueByKey(
+                oldCandidates = remOld3A,
+                newCandidates = remNew3A,
+                keyOfOld = { normalizeSubscriptionStemKey(it.displayName()) },
+                keyOfNew = { newName, _ -> normalizeSubscriptionStemKey(newName) },
+                isSlotMatch = true,
+            )
+        }
+
+        // Pass 3B: unique canonical leading region + numeric slot (e.g. HK03-S1 -> HK03-GTM).
+        val remOld3B = unmatchedOld.filter { it.id !in matchedOldIds }
+        val remNew3B = unmatchedNewNames.filter { it !in matchedNewNames }
+        if (remOld3B.isNotEmpty() && remNew3B.isNotEmpty()) {
+            matchUniqueByKey(
+                oldCandidates = remOld3B,
+                newCandidates = remNew3B,
+                keyOfOld = { extractCanonicalRegionSlotKey(it.displayName()) },
+                keyOfNew = { newName, _ -> extractCanonicalRegionSlotKey(newName) },
+                isSlotMatch = true,
+            )
+        }
+
         for (oldEnt in unmatchedOld) {
             if (oldEnt.id !in matchedOldIds) {
                 toDelete.add(oldEnt)
@@ -2740,8 +2801,11 @@ internal fun reconcileSubscriptionProxies(
             val entity = toReplace[name]!!
             val existsBean = entity.requireBean()
             val previousName = entity.displayName()
-            bean.customOutboundJson = existsBean.customOutboundJson
-            bean.customConfigJson = existsBean.customConfigJson
+            val preserveCustomJson = name !in slotMatchedNames || existsBean.javaClass == bean.javaClass
+            if (preserveCustomJson) {
+                bean.customOutboundJson = existsBean.customOutboundJson
+                bean.customConfigJson = existsBean.customConfigJson
+            }
             when {
                 existsBean != bean || previousName != name || existsBean.name != bean.name -> {
                     changed++
@@ -2785,4 +2849,101 @@ internal fun reconcileSubscriptionProxies(
         deletedIds = deletedIds,
         changed = changed,
     )
+}
+
+private val SUBSCRIPTION_BANNER_KEYWORDS = listOf(
+    "剩余流量",
+    "距离下次",
+    "套餐到期",
+    "过期时间",
+    "到期",
+    "重置",
+    "官网",
+    "网址",
+    "群组",
+    "公告",
+    "traffic",
+    "expire",
+    "reset",
+)
+
+private fun stripRegionalFlagsAndJoiners(input: String): String {
+    val sb = StringBuilder(input.length)
+    var i = 0
+    while (i < input.length) {
+        val cp = Character.codePointAt(input, i)
+        if (cp in 0x1F1E6..0x1F1FF || cp == 0xFE0F || cp == 0x200D || cp == 0x20E3) {
+            sb.append(' ')
+        } else {
+            sb.appendCodePoint(cp)
+        }
+        i += Character.charCount(cp)
+    }
+    return sb.toString()
+}
+
+private val RATE_MULTIPLIER_REGEX = Regex(
+    """(?i)(?:(?<=^)|(?<=[\s|\[\]()\-_×*]))(?:\d+(?:\.\d+)?\s*[xX×]|[xX×]\s*\d+(?:\.\d+)?|倍率\s*\d+(?:\.\d+)?)(?=$|[\s|\[\]()\-_])"""
+)
+private val STEM_SEPARATOR_REGEX = Regex("""[\s|\[\]()【】]+""")
+private val LEADING_SLOT_NOISE_REGEX = Regex("""^[\s|\[\]()【】\-_•·.:：/]+""")
+private val IPV6_MARKER_REGEX = Regex("""(?i)(?:^|[^a-z0-9])(ipv6|v6)(?=$|[^a-z0-9])""")
+
+private val REGION_SLOT_TOKENS: List<Pair<Regex, String>> = listOf(
+    Regex("""^(?i)(hong\s*kong|香港|hk|港)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "hk",
+    Regex("""^(?i)(taiwan|台湾|臺灣|tw|台)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "tw",
+    Regex("""^(?i)(singapore|新加坡|狮城|sg|新)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "sg",
+    Regex("""^(?i)(japan|日本|东京|大阪|jp|日)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "jp",
+    Regex("""^(?i)(united\s*states|america|usa|美国|美國|us|美)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "us",
+    Regex("""^(?i)(britain|england|london|英国|英國|uk|gb|英)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "uk",
+    Regex("""^(?i)(korea|seoul|韩国|韓國|kr|韩)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "kr",
+    Regex("""^(?i)(germany|frankfurt|德国|德國|de|德)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "de",
+    Regex("""^(?i)(france|paris|法国|法國|fr|法)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "fr",
+    Regex("""^(?i)(netherlands|amsterdam|荷兰|荷蘭|nl|荷)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "nl",
+    Regex("""^(?i)(canada|toronto|vancouver|加拿大|ca|加)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "ca",
+    Regex("""^(?i)(australia|sydney|澳大利亚|澳洲|au|澳)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "au",
+    Regex("""^(?i)(india|mumbai|印度|in)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "in",
+    Regex("""^(?i)(russia|moscow|俄罗斯|俄羅斯|ru|俄)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "ru",
+    Regex("""^(?i)(turkiye|turkey|istanbul|土耳其|tr)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "tr",
+    Regex("""^(?i)(malaysia|kuala\s*lumpur|马来西亚|馬來西亞|my)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "my",
+    Regex("""^(?i)(thailand|bangkok|泰国|泰國|th)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "th",
+    Regex("""^(?i)(vietnam|越南|vn)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "vn",
+    Regex("""^(?i)(philippines|菲律宾|菲律賓|ph)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "ph",
+    Regex("""^(?i)(indonesia|印度尼西亚|印尼|id)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "id",
+    Regex("""^(?i)(brazil|巴西|br)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "br",
+    Regex("""^(?i)(argentina|阿根廷|ar)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "ar",
+    Regex("""^(?i)(switzerland|zurich|瑞士|ch)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "ch",
+    Regex("""^(?i)(sweden|stockholm|瑞典|se)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "se",
+    Regex("""^(?i)(italy|milan|意大利|義大利|it)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "it",
+    Regex("""^(?i)(spain|madrid|西班牙|es)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "es",
+)
+
+internal fun isSubscriptionBannerTitle(name: String): Boolean {
+    val lower = name.lowercase()
+    return SUBSCRIPTION_BANNER_KEYWORDS.any { keyword -> lower.contains(keyword) }
+}
+
+internal fun normalizeSubscriptionStemKey(name: String): String? {
+    if (isSubscriptionBannerTitle(name)) return null
+    val cleaned = stripRegionalFlagsAndJoiners(name)
+        .let { RATE_MULTIPLIER_REGEX.replace(it, " ") }
+        .let { STEM_SEPARATOR_REGEX.replace(it, "-") }
+        .trim('-', '_')
+        .lowercase()
+    return cleaned.takeIf { it.length >= 3 }
+}
+
+internal fun extractCanonicalRegionSlotKey(name: String): String? {
+    if (isSubscriptionBannerTitle(name)) return null
+    val stripped = stripRegionalFlagsAndJoiners(name)
+        .let { LEADING_SLOT_NOISE_REGEX.replace(it, "") }
+    val ipv6Suffix = if (IPV6_MARKER_REGEX.containsMatchIn(stripped)) ":v6" else ""
+    for ((pattern, region) in REGION_SLOT_TOKENS) {
+        val match = pattern.find(stripped) ?: continue
+        val slotNum = match.groupValues.getOrNull(2)?.toIntOrNull() ?: continue
+        if (slotNum > 0) {
+            return "$region#$slotNum$ipv6Suffix"
+        }
+    }
+    return null
 }

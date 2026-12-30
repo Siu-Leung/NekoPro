@@ -149,6 +149,17 @@ fun buildConfig(
             lookupEntities = { ids -> SagerDatabase.proxyDao.getEntities(ids).associateBy { it.id } },
             frontProxyId = thisGroup?.frontProxy ?: -1L,
             landingProxyId = thisGroup?.landingProxy ?: -1L,
+            ownerGroupName = thisGroup?.displayName().orEmpty(),
+            onResolvedGroupProxy = if (!forTest) {
+                { resolved ->
+                    io.nekohasekai.sagernet.database.ChainProxySnapshotStore.remember(
+                        resolved.id,
+                        resolved.displayName(),
+                    )
+                }
+            } else {
+                {}
+            },
         )
     }
 
@@ -721,6 +732,7 @@ fun buildConfig(
             val list = group!!.id.let { SagerDatabase.proxyDao.getByGroup(it) }
             // WHY: Build standalone members before ChainBeans so any member referenced as a chain hop
             // registers its human-readable selector display tag in `globalOutbounds` instead of `g-<id>`.
+            val loggedGroupChainFailures = HashSet<String>()
             buildSelectorMembersSafely(
                 orderedMembers = list.sortedBy { it.type == ProxyEntity.TYPE_CHAIN },
                 selectedProxyId = proxy.id,
@@ -734,7 +746,17 @@ fun buildConfig(
                     profileConfigDigests[member.id] = computeProfileConfigDigest(member, resolvedChainHops[member.id].orEmpty())
                 },
                 onNonSelectedFailure = { member, err ->
-                    Logs.w("Skipping broken non-selected profile '${member.displayName()}' (#${member.id}) in selector group: ${err.message}")
+                    if (err is MissingChainProxyException &&
+                        (err.kind == MissingChainProxyException.Kind.GROUP_FRONT ||
+                            err.kind == MissingChainProxyException.Kind.GROUP_LANDING)
+                    ) {
+                        val key = "${err.kind}:${err.ownerGroupId}:${err.missingProxyId}"
+                        if (loggedGroupChainFailures.add(key)) {
+                            Logs.w("Skipping non-selected profiles in group '${err.ownerDisplayName}': ${err.message}")
+                        }
+                    } else {
+                        Logs.w("Skipping broken non-selected profile '${member.displayName()}' (#${member.id}) in selector group: ${err.message}")
+                    }
                 },
             )
             val selectorOutbounds = list.mapNotNull { tagMap[it.id] }
@@ -1461,6 +1483,16 @@ internal fun computeGroupMetaDigest(group: ProxyGroup?): String {
     }
 }
 
+internal class MissingChainProxyException(
+    val kind: Kind,
+    val missingProxyId: Long,
+    val ownerGroupId: Long,
+    val ownerDisplayName: String,
+    rawMessage: String,
+) : IllegalStateException(rawMessage) {
+    enum class Kind { GROUP_FRONT, GROUP_LANDING, CHAIN_HOP }
+}
+
 internal fun resolveChainHops(
     root: ProxyEntity,
     lookupEntities: (List<Long>) -> Map<Long, ProxyEntity>,
@@ -1468,6 +1500,8 @@ internal fun resolveChainHops(
     landingProxy: ProxyEntity? = null,
     frontProxyId: Long = -1L,
     landingProxyId: Long = -1L,
+    ownerGroupName: String = "",
+    onResolvedGroupProxy: (ProxyEntity) -> Unit = {},
     onWarning: (String) -> Unit = Logs::w,
 ): MutableList<ProxyEntity> {
     fun resolveForward(entity: ProxyEntity, ancestors: Set<Long>): List<ProxyEntity> {
@@ -1494,8 +1528,12 @@ internal fun resolveChainHops(
             val forwardList = ArrayList<ProxyEntity>()
             for (proxyId in proxyIds) {
                 val item = beansMap[proxyId]
-                    ?: throw IllegalStateException(
-                        "Chain '${entity.displayName()}' is missing hop #$proxyId; please reconfigure it"
+                    ?: throw MissingChainProxyException(
+                        kind = MissingChainProxyException.Kind.CHAIN_HOP,
+                        missingProxyId = proxyId,
+                        ownerGroupId = entity.groupId,
+                        ownerDisplayName = entity.displayName(),
+                        rawMessage = "Chain '${entity.displayName()}' is missing hop #$proxyId; please reconfigure it",
                     )
                 val resolvedHop = resolveForward(item, nextAncestors)
                 if (resolvedHop.isEmpty()) {
@@ -1510,26 +1548,42 @@ internal fun resolveChainHops(
         return listOf(entity)
     }
 
+    val effectiveGroupLabel = ownerGroupName.ifBlank { "#${root.groupId}" }
+
     val effectiveFront: ProxyEntity? = when {
         frontProxy != null -> frontProxy.takeIf { it.id != root.id }
         frontProxyId > 0L && frontProxyId != root.id -> {
             lookupEntities(listOf(frontProxyId))[frontProxyId]
-                ?: throw IllegalStateException(
-                    "Group frontProxy #$frontProxyId for '${root.displayName()}' is missing; please reconfigure group settings"
+                ?: throw MissingChainProxyException(
+                    kind = MissingChainProxyException.Kind.GROUP_FRONT,
+                    missingProxyId = frontProxyId,
+                    ownerGroupId = root.groupId,
+                    ownerDisplayName = effectiveGroupLabel,
+                    rawMessage = "Group frontProxy #$frontProxyId for '${root.displayName()}' is missing; please reconfigure group settings",
                 )
         }
         else -> null
+    }
+    if (effectiveFront != null) {
+        onResolvedGroupProxy(effectiveFront)
     }
 
     val effectiveLanding: ProxyEntity? = when {
         landingProxy != null -> landingProxy.takeIf { it.id != root.id }
         landingProxyId > 0L && landingProxyId != root.id -> {
             lookupEntities(listOf(landingProxyId))[landingProxyId]
-                ?: throw IllegalStateException(
-                    "Group landingProxy #$landingProxyId for '${root.displayName()}' is missing; please reconfigure group settings"
+                ?: throw MissingChainProxyException(
+                    kind = MissingChainProxyException.Kind.GROUP_LANDING,
+                    missingProxyId = landingProxyId,
+                    ownerGroupId = root.groupId,
+                    ownerDisplayName = effectiveGroupLabel,
+                    rawMessage = "Group landingProxy #$landingProxyId for '${root.displayName()}' is missing; please reconfigure group settings",
                 )
         }
         else -> null
+    }
+    if (effectiveLanding != null) {
+        onResolvedGroupProxy(effectiveLanding)
     }
 
     val forwardHops = ArrayList<ProxyEntity>()

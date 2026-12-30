@@ -131,4 +131,12 @@
     <string name="group_missing_chain_proxy">⚠ 前置/落地代理已失效，請重新設定分組</string>
     <string name="dangling_chain_proxy_warning">提示：已刪除的節點仍被以下分組引用為前置/落地代理：%1$s</string>
     <string name="selector_target_not_ready">無法切換：請檢查目標節點及其代理鏈。目前節點保持連線。</string>
+    <string name="profile_missing_named_summary">%1$s（#%2$d，已失效）</string>
+    <string name="missing_group_front_proxy_detail">分組「%1$s」的前置代理「%2$s」已失效，請在分組設定中重新指定。</string>
+    <string name="missing_group_landing_proxy_detail">分組「%1$s」的落地代理「%2$s」已失效，請在分組設定中重新指定。</string>
+    <string name="missing_chain_hop_detail">鏈式代理「%1$s」引用的節點「%2$s」已失效，請重新設定。</string>
+    <string name="selector_switch_blocked_prefix">無法切換：%1$s</string>
+    <string name="port_in_use_mixed">混合代理連接埠 %1$s 已被本機其他程式佔用，請先關閉佔用程式或在設定中修改混合連接埠。</string>
+    <string name="port_in_use_clash_api">Clash API 連接埠 %1$s 已被本機其他程式佔用，請先關閉佔用程式或在設定中修改連接埠。</string>
+    <string name="port_in_use_generic">本機連接埠 %1$s 已被本機其他程式佔用，請先關閉佔用程式或修改連接埠設定。</string>
 </resources>

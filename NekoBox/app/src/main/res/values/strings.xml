@@ -764,4 +764,12 @@
     <string name="group_missing_chain_proxy">⚠ Missing Front/Landing Proxy — reconfigure group</string>
     <string name="dangling_chain_proxy_warning">Warning: deleted profile(s) were referenced as front/landing proxy by group(s): %1$s</string>
     <string name="selector_target_not_ready">Cannot switch: check the target profile and its proxy chain. The current profile stays connected.</string>
+    <string name="profile_missing_named_summary">%1$s (#%2$d, Missing)</string>
+    <string name="missing_group_front_proxy_detail">Front proxy \"%2$s\" of group \"%1$s\" is missing after update or deletion. Reconfigure it in group settings.</string>
+    <string name="missing_group_landing_proxy_detail">Landing proxy \"%2$s\" of group \"%1$s\" is missing after update or deletion. Reconfigure it in group settings.</string>
+    <string name="missing_chain_hop_detail">Hop \"%2$s\" referenced by chain \"%1$s\" is missing. Please reconfigure the chain.</string>
+    <string name="selector_switch_blocked_prefix">Cannot switch: %1$s</string>
+    <string name="port_in_use_mixed">Mixed proxy port %1$s is already in use by another app or core. Close the conflicting program or change Mixed Port in Settings.</string>
+    <string name="port_in_use_clash_api">Clash API port %1$s is already in use by another app. Close the conflicting program or change the Clash API port in Settings.</string>
+    <string name="port_in_use_generic">Local port %1$s is already in use by another app. Close the conflicting program or change the port setting.</string>
 </resources>

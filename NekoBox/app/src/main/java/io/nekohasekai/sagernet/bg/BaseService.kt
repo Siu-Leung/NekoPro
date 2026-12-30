@@ -442,6 +442,7 @@ class BaseService {
         private suspend fun preflightSelectorRestart(active: ProxyInstance, requested: Long, seq: Long): Boolean {
             val generation = data.generation
             val activeId = active.activeProfileId
+            var missingChainErr: io.nekohasekai.sagernet.fmt.MissingChainProxyException? = null
             fun current() = data.generation == generation && data.state == State.Connected &&
                 data.proxy === active && active.activeProfileId == activeId &&
                 data.uiSwitchSeq.get() == seq && !data.stoppingForShutdown
@@ -454,13 +455,19 @@ class BaseService {
                                 check(!bean.config.isNullOrBlank())
                             } else {
                                 val group = SagerDatabase.groupDao.getById(target.groupId)
-                                resolveChainHops(
-                                    root = target,
-                                    lookupEntities = { ids -> SagerDatabase.proxyDao.getEntities(ids).associateBy { it.id } },
-                                    frontProxyId = group?.frontProxy ?: -1L,
-                                    landingProxyId = group?.landingProxy ?: -1L,
-                                    onWarning = {}, // only report the category, not user-defined node names
-                                )
+                                try {
+                                    resolveChainHops(
+                                        root = target,
+                                        lookupEntities = { ids -> SagerDatabase.proxyDao.getEntities(ids).associateBy { it.id } },
+                                        frontProxyId = group?.frontProxy ?: -1L,
+                                        landingProxyId = group?.landingProxy ?: -1L,
+                                        ownerGroupName = group?.displayName().orEmpty(),
+                                        onWarning = {}, // only report the category, not user-defined node names
+                                    )
+                                } catch (e: io.nekohasekai.sagernet.fmt.MissingChainProxyException) {
+                                    missingChainErr = e
+                                    throw e
+                                }
                             }
                         }
                     }
@@ -484,10 +491,21 @@ class BaseService {
                 if (current() && repaired) {
                     data.binder.broadcast { it.cbSelectorUpdate(activeId) }
                     if (current()) {
-                        Logs.w("Rejected SelectorOnly before restart: profile=$requested check=$problem")
-                        val message = if (problem == SelectorTargetCheck.MISSING) R.string.profile_empty
-                            else R.string.selector_target_not_ready
-                        Toast.makeText(this@Interface as Context, message, Toast.LENGTH_SHORT).show()
+                        val ctx = this@Interface as Context
+                        val capturedMissing = missingChainErr
+                        Logs.w("Rejected SelectorOnly before restart: profile=$requested check=$problem missing=${capturedMissing?.kind}:${capturedMissing?.missingProxyId}")
+                        if (capturedMissing != null) {
+                            val detail = formatMissingChainProxyDetail(ctx, capturedMissing)
+                            Toast.makeText(
+                                ctx,
+                                ctx.getString(R.string.selector_switch_blocked_prefix, detail),
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        } else {
+                            val message = if (problem == SelectorTargetCheck.MISSING) R.string.profile_empty
+                                else R.string.selector_target_not_ready
+                            Toast.makeText(ctx, message, Toast.LENGTH_SHORT).show()
+                        }
                     }
                 }
             })
@@ -949,15 +967,24 @@ class BaseService {
                 } catch (exc: Throwable) {
                     if (!ownsStartup()) return@launch
                     val sanitized = Protocols.sanitizeErrorMessage(exc.readableMessage)
+                    val missingChain = findMissingChainProxyCause(exc)
+                    val portInUse = if (missingChain == null) {
+                        parsePortInUseDiagnostic(sanitized, DataStore.mixedPort)
+                    } else {
+                        null
+                    }
                     if (exc.javaClass.name.endsWith("proxyerror")) {
                         // error from golang
                         Logs.w(sanitized)
                     } else {
                         Logs.w(exc)
                     }
-                    stopRunner(
-                        false, "${getString(R.string.service_failed)}: $sanitized"
-                    )
+                    val userMessage = when {
+                        missingChain != null -> formatMissingChainProxyDetail(this@Interface, missingChain)
+                        portInUse != null -> formatPortInUseDiagnostic(this@Interface, portInUse)
+                        else -> "${getString(R.string.service_failed)}: $sanitized"
+                    }
+                    stopRunner(false, userMessage)
                 } finally {
                     if (data.connectingJob === coroutineContext[Job]) data.connectingJob = null
                 }
@@ -1031,6 +1058,84 @@ class BaseService {
         }
     }
 
+}
+
+internal data class PortInUseDiagnostic(
+    val kind: Kind,
+    val port: String,
+) {
+    enum class Kind { MIXED, CLASH_API, GENERIC }
+}
+
+private val PORT_IN_USE_EXTRACT_REGEX = Regex("""(?::|\bport\s+)(\d{1,5})\b""")
+
+internal fun parsePortInUseDiagnostic(
+    rawMessage: String,
+    defaultMixedPort: Int,
+): PortInUseDiagnostic? {
+    val lower = rawMessage.lowercase()
+    if (!lower.contains("address already in use") && !lower.contains("eaddrinuse")) {
+        return null
+    }
+    val port = PORT_IN_USE_EXTRACT_REGEX.findAll(rawMessage)
+        .mapNotNull { it.groupValues.getOrNull(1) }
+        .firstOrNull { candidate -> candidate.toIntOrNull()?.let { it in 1..65535 } == true }
+        ?: defaultMixedPort.takeIf { it in 1..65535 }?.toString()
+        ?: ""
+    val kind = when {
+        lower.contains("inbound/mixed") || lower.contains("[mixed-in]") -> PortInUseDiagnostic.Kind.MIXED
+        lower.contains("clash") || lower.contains("external_controller") -> PortInUseDiagnostic.Kind.CLASH_API
+        else -> PortInUseDiagnostic.Kind.GENERIC
+    }
+    return PortInUseDiagnostic(kind = kind, port = port)
+}
+
+internal fun findMissingChainProxyCause(error: Throwable): io.nekohasekai.sagernet.fmt.MissingChainProxyException? {
+    var cursor: Throwable? = error
+    val seen = HashSet<Throwable>()
+    while (cursor != null && seen.add(cursor)) {
+        if (cursor is io.nekohasekai.sagernet.fmt.MissingChainProxyException) {
+            return cursor
+        }
+        cursor = cursor.cause
+    }
+    return null
+}
+
+internal fun formatMissingChainProxyDetail(
+    context: Context,
+    err: io.nekohasekai.sagernet.fmt.MissingChainProxyException,
+    hideAddress: Boolean = DataStore.hideNodeAddress,
+): String {
+    val ownerName = if (hideAddress) {
+        io.nekohasekai.sagernet.ipinfo.AddressRedactor.scrub(err.ownerDisplayName)
+    } else {
+        err.ownerDisplayName
+    }
+    val missingRef = io.nekohasekai.sagernet.database.ChainProxySnapshotStore.formatReference(
+        err.missingProxyId,
+        hideAddress,
+    )
+    return when (err.kind) {
+        io.nekohasekai.sagernet.fmt.MissingChainProxyException.Kind.GROUP_FRONT ->
+            context.getString(R.string.missing_group_front_proxy_detail, ownerName, missingRef)
+        io.nekohasekai.sagernet.fmt.MissingChainProxyException.Kind.GROUP_LANDING ->
+            context.getString(R.string.missing_group_landing_proxy_detail, ownerName, missingRef)
+        io.nekohasekai.sagernet.fmt.MissingChainProxyException.Kind.CHAIN_HOP ->
+            context.getString(R.string.missing_chain_hop_detail, ownerName, missingRef)
+    }
+}
+
+internal fun formatPortInUseDiagnostic(
+    context: Context,
+    diag: PortInUseDiagnostic,
+): String {
+    val res = when (diag.kind) {
+        PortInUseDiagnostic.Kind.MIXED -> R.string.port_in_use_mixed
+        PortInUseDiagnostic.Kind.CLASH_API -> R.string.port_in_use_clash_api
+        PortInUseDiagnostic.Kind.GENERIC -> R.string.port_in_use_generic
+    }
+    return context.getString(res, diag.port)
 }
 
 internal fun shouldIgnoreReload(

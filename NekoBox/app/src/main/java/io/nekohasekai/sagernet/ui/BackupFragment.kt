@@ -602,6 +602,7 @@ class BackupFragment : NamedFragment(R.layout.layout_backup) {
                 return true
             }
             return key.startsWith(moe.matsuri.nb4a.plugin.Plugins.KEY_CERT_PIN_PREFIX) ||
+                key.startsWith(io.nekohasekai.sagernet.database.ChainProxySnapshotStore.KEY_PREFIX) ||
                 key == io.nekohasekai.sagernet.Key.ALLOW_FAKETCP_ROOT ||
                 key == io.nekohasekai.sagernet.Key.GLOBAL_ALLOW_INSECURE ||
                 key == io.nekohasekai.sagernet.Key.ALLOW_INSECURE_ON_REQUEST ||
