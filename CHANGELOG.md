@@ -2,6 +2,14 @@
 
 本文件归档 **NekoPro** 历次版本的完整改动日志。当前最新正式版说明亦可参见 [`README.md`](README.md)。
 
+### v1.5.11-rc3 预览版改动日志
+
+> 基于 `v1.5.11-rc2` 真机运行日志分析与智能化改进；`VERSION_CODE=107`（APK `versionCode=535`），保留包名 `moe.nb4a.siu` 与正式签名校验，支持直接覆盖升级，不替换 `Latest` 正式版。
+
+- **前置/落地代理智能续接与清晰报错（保持 Fail-Closed）**：订阅刷新新增严格 1:1 归一化词干与地区编号槽位续接（`HK03-S1` → `HK03-GTM`，排除流量/到期横幅与歧义槽位，跨协议族切换不继承旧自定义 JSON）；新增无数据库迁移的名称快照，在热切 Toast、冷启动 Snackbar 与分组设置页精确提示失效的分组与「原节点名 (`#ID`)」，并去重 Selector 同组重复告警。
+- **本地端口冲突友好诊断**：保持 Fail-Closed 阻止启动（绝不跳过 `mixed-in` 误连外部 `7890`），识别 `7890` / Clash API 端口占用（`EADDRINUSE`）并提示对应中文排查说明；Snackbar 文本上限提升至 5 行防截断。
+- **内核日志降噪与精简**：将本地客户端提前取消/RST 触发的 `report handshake success: connection refused / reset by peer / aborted` 降为 `Trace`；简化 `geosite` / `geoip` 缺失报错并按进程去重告警（首条 `WARN`，后续 `DEBUG`）。
+
 ### v1.5.11-rc2 预览版改动日志
 
 > 基于 `v1.5.11-rc1` 的三代理全量复审与两轮红队收敛修复；`VERSION_CODE=106`（APK `versionCode=530`），保留包名 `moe.nb4a.siu` 与正式签名校验，支持从旧版直接覆盖升级，不替换 `Latest` 正式版。

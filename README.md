@@ -38,6 +38,16 @@ NekoPro 是一个独立维护、面向 Android 的个人代理客户端开源派
 - 主力推荐：选择 `arm64-v8a` APK。
 - 历史版本完整记录：[`CHANGELOG.md`](CHANGELOG.md)
 
+### v1.5.11-rc3 候选版
+
+> 基于 `v1.5.11-rc2` 真机运行日志分析与智能化改进；`VERSION_CODE=107`（APK `versionCode=535`），保留包名 `moe.nb4a.siu` 与正式签名校验，支持直接覆盖升级，不替换 `Latest` 正式版。
+
+- **前置/落地代理智能续接与清晰报错（保持 Fail-Closed）**：
+  - 订阅刷新新增第三阶段严格 1:1 匹配（Pass 3A 归一化去旗帜/倍率词干，Pass 3B 规范地区 + 编号槽位如 `HK03-S1` → `HK03-GTM`，区分 IPv4/IPv6 并自动排除流量/到期提示节点与歧义重复槽位），在机场同时改名与换入口时保留原节点 ID，跨协议族切换自动丢弃不兼容的自定义 JSON，同时清理旧测速/IP 缓存。
+  - 新增 [`ChainProxySnapshotStore`](NekoBox/app/src/main/java/io/nekohasekai/sagernet/database/ChainProxySnapshotStore.kt) 记录前置/落地/链式引用节点的最后已知名称（不改 Room 表结构、不进入备份配置）；一旦节点确实被删除或失效，热切 Toast、冷启动 Snackbar 与分组设置页均直接显示具体分组与「原节点名 (`#ID`)」原因，并在 Selector 构建时将同组重复告警去重为 1 条。
+- **本地端口冲突友好诊断**：保持 Fail-Closed（绝不跳过 `mixed-in` 避免内部流量误连外部程序），在 `7890` / Clash API 端口被本机其他程序占用（`EADDRINUSE`）时弹出明确的中文排查提示。
+- **内核日志降噪与精简**：将客户端提前中断/RST 引起的 `report handshake success: connection refused / reset by peer / aborted` 从 `ERROR` 降级至 `Trace`；精简 `geosite` / `geoip` 缺失代码的四层套娃报错文案，同一缺失分类每进程仅首条输出 `WARN`，后续重载降为 `DEBUG`。
+
 ### v1.5.11-rc2 候选版
 
 > 基于 `v1.5.11-rc1` 的三代理全量复审与两轮红队收敛修复；`VERSION_CODE=106`（APK `versionCode=530`），保留包名 `moe.nb4a.siu` 与正式签名校验，支持从旧版直接覆盖升级，不替换 `Latest` 正式版。
