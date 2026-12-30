@@ -2,6 +2,7 @@ package route
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"strings"
@@ -154,4 +155,82 @@ func TestConnectionCopyOnCloseInvokedExactlyOnceAcrossPanics(t *testing.T) {
 			}
 		})
 	}
+}
+
+type recordingLogger struct {
+	logger.ContextLogger
+	errorCount atomic.Int32
+	traceCount atomic.Int32
+}
+
+func (l *recordingLogger) ErrorContext(ctx context.Context, args ...any) {
+	l.errorCount.Add(1)
+}
+
+func (l *recordingLogger) TraceContext(ctx context.Context, args ...any) {
+	l.traceCount.Add(1)
+}
+
+type closeWriteErrConn struct {
+	*panicBehaviorConn
+	closeWriteErr error
+}
+
+func (c *closeWriteErrConn) CloseWrite() error {
+	return c.closeWriteErr
+}
+
+func TestFinishConnectionCopyTreatsGVisorCloseWriteNotConnectedAsClosed(t *testing.T) {
+	gvisorErr := &net.OpError{
+		Op:  "close",
+		Net: "tcp",
+		Err: errors.New("endpoint not connected"),
+	}
+	if !isClosedCopyError(gvisorErr) {
+		t.Fatalf("isClosedCopyError(%v) = false, want true", gvisorErr)
+	}
+
+	t.Run("gVisor close endpoint not connected logs at trace", func(t *testing.T) {
+		rec := &recordingLogger{ContextLogger: logger.NOP()}
+		mgr := &ConnectionManager{logger: rec}
+		src := &panicBehaviorConn{}
+		dst := &closeWriteErrConn{
+			panicBehaviorConn: &panicBehaviorConn{},
+			closeWriteErr:     gvisorErr,
+		}
+		var state tcpCopyState
+		mgr.finishConnectionCopy(context.Background(), src, dst, nil, false, &state, nil)
+		mgr.finishConnectionCopy(context.Background(), src, dst, nil, true, &state, nil)
+
+		if got := rec.errorCount.Load(); got != 0 {
+			t.Fatalf("errorCount = %d, want 0", got)
+		}
+		if got := rec.traceCount.Load(); got != 2 {
+			t.Fatalf("traceCount = %d, want 2", got)
+		}
+	})
+
+	t.Run("non-close op or real IO error still logs at error", func(t *testing.T) {
+		realErrs := []error{
+			&net.OpError{Op: "read", Net: "tcp", Err: errors.New("endpoint not connected")},
+			&net.OpError{Op: "close", Net: "tcp", Err: errors.New("unexpected transport fault")},
+		}
+		for _, realErr := range realErrs {
+			if isClosedCopyError(realErr) {
+				t.Fatalf("isClosedCopyError(%v) = true, want false", realErr)
+			}
+			rec := &recordingLogger{ContextLogger: logger.NOP()}
+			mgr := &ConnectionManager{logger: rec}
+			src := &panicBehaviorConn{}
+			dst := &closeWriteErrConn{
+				panicBehaviorConn: &panicBehaviorConn{},
+				closeWriteErr:     realErr,
+			}
+			var state tcpCopyState
+			mgr.finishConnectionCopy(context.Background(), src, dst, nil, true, &state, nil)
+			if got := rec.errorCount.Load(); got == 0 {
+				t.Fatalf("errorCount = 0 for %v, want > 0", realErr)
+			}
+		}
+	})
 }
