@@ -120,7 +120,7 @@ func getGeoSiteRules(code string) ([]option.HeadlessRule, error) {
 		}
 	}
 	if readErr != nil {
-		return nil, fmt.Errorf("%w: geosite code %q not found: %w", nekoutils.ErrGeoCodeNotFound, code, readErr)
+		return nil, fmt.Errorf("%w: %s", nekoutils.ErrGeoCodeNotFound, code)
 	}
 
 	var headlessRule option.DefaultHeadlessRule

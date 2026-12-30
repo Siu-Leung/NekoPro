@@ -2,8 +2,10 @@ package dns
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
+	"syscall"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -35,6 +37,12 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	}, nil
 }
 
+func isAbortedDNSHandshakeError(err error) bool {
+	return E.IsClosedOrCanceled(err) ||
+		errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ECONNABORTED)
+}
+
 func (d *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	return nil, os.ErrInvalid
 }
@@ -48,7 +56,11 @@ func (d *Outbound) NewConnection(ctx context.Context, conn net.Conn, metadata ad
 	if err != nil {
 		err = E.Cause(err, "report handshake success")
 		N.CloseOnHandshakeFailure(conn, onClose, err)
-		d.logger.ErrorContext(ctx, err)
+		if isAbortedDNSHandshakeError(err) {
+			d.logger.TraceContext(ctx, err)
+		} else {
+			d.logger.ErrorContext(ctx, err)
+		}
 		return
 	}
 	err = NewDNSConnection(ctx, d.router, conn, metadata)
@@ -63,7 +75,11 @@ func (d *Outbound) NewPacketConnection(ctx context.Context, conn N.PacketConn, m
 	if err != nil {
 		err = E.Cause(err, "report handshake success")
 		N.CloseOnHandshakeFailure(conn, onClose, err)
-		d.logger.ErrorContext(ctx, err)
+		if isAbortedDNSHandshakeError(err) {
+			d.logger.TraceContext(ctx, err)
+		} else {
+			d.logger.ErrorContext(ctx, err)
+		}
 		return
 	}
 	err = NewDNSPacketConnection(ctx, d.router, conn, nil, metadata)

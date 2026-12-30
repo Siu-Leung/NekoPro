@@ -25,6 +25,36 @@ import (
 
 var _ adapter.RuleSet = (*LocalRuleSet)(nil)
 
+const maxWarnedMissingGeoPaths = 256
+
+var (
+	warnedMissingGeoMu    sync.Mutex
+	warnedMissingGeoPaths = make(map[string]struct{})
+)
+
+func logMissingGeoRuleSet(log logger.Logger, path string, tag string) {
+	if log == nil {
+		return
+	}
+	var args []any
+	if tag == "" || tag == path {
+		args = []any{"ignore missing ", path, " (category not in installed database)"}
+	} else {
+		args = []any{"ignore missing ", path, " in rule-set[", tag, "] (category not in installed database)"}
+	}
+	warnedMissingGeoMu.Lock()
+	_, seen := warnedMissingGeoPaths[path]
+	if !seen && len(warnedMissingGeoPaths) < maxWarnedMissingGeoPaths {
+		warnedMissingGeoPaths[path] = struct{}{}
+	}
+	warnedMissingGeoMu.Unlock()
+	if seen {
+		log.Debug(args...)
+	} else {
+		log.Warn(args...)
+	}
+}
+
 type LocalRuleSet struct {
 	ctx        context.Context
 	logger     logger.Logger
@@ -61,9 +91,7 @@ func NewLocalRuleSet(ctx context.Context, logger logger.Logger, tag string, opti
 			rules, err := provider(strings.TrimPrefix(options.LocalOptions.Path, "geoip:"))
 			if err != nil {
 				if errors.Is(err, nekoutils.ErrGeoCodeNotFound) {
-					if logger != nil {
-						logger.Warn("ignore missing ", options.LocalOptions.Path, " in rule-set[", tag, "]: ", err)
-					}
+					logMissingGeoRuleSet(logger, options.LocalOptions.Path, tag)
 					ruleSet.content.Store(&ruleSetContent{})
 					return ruleSet, nil
 				}
@@ -83,9 +111,7 @@ func NewLocalRuleSet(ctx context.Context, logger logger.Logger, tag string, opti
 			rules, err := provider(strings.TrimPrefix(options.LocalOptions.Path, "geosite:"))
 			if err != nil {
 				if errors.Is(err, nekoutils.ErrGeoCodeNotFound) {
-					if logger != nil {
-						logger.Warn("ignore missing ", options.LocalOptions.Path, " in rule-set[", tag, "]: ", err)
-					}
+					logMissingGeoRuleSet(logger, options.LocalOptions.Path, tag)
 					ruleSet.content.Store(&ruleSetContent{})
 					return ruleSet, nil
 				}

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -143,7 +144,11 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 		err = E.Cause(err, "report handshake success")
 		remoteConn.Close()
 		N.CloseOnHandshakeFailure(conn, onClose, err)
-		m.logger.ErrorContext(ctx, err)
+		if isAbortedInboundHandshakeError(err) {
+			m.logger.TraceContext(ctx, err)
+		} else {
+			m.logger.ErrorContext(ctx, err)
+		}
 		return
 	}
 	if metadata.TLSFragment || metadata.TLSRecordFragment {
@@ -256,7 +261,11 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 		err = E.Cause(err, "report handshake success")
 		remotePacketConn.Close()
 		N.CloseOnHandshakeFailure(conn, onClose, err)
-		m.logger.ErrorContext(ctx, err)
+		if isAbortedInboundHandshakeError(err) {
+			m.logger.TraceContext(ctx, err)
+		} else {
+			m.logger.ErrorContext(ctx, err)
+		}
 		return
 	}
 	if destinationAddress.IsValid() {
@@ -421,6 +430,16 @@ func isClosedCopyError(err error) bool {
 		return true
 	}
 	return false
+}
+
+// isAbortedInboundHandshakeError reports whether an inbound handshake callback
+// failed because the local client already closed, reset, or refused (RST during
+// gVisor SYN-RCVD CreateEndpoint) its half-open connection before the outbound
+// dial finished.
+func isAbortedInboundHandshakeError(err error) bool {
+	return isClosedCopyError(err) ||
+		errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ECONNABORTED)
 }
 
 func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.Conn, destination net.Conn, waitPayload bool, direction bool, state *tcpCopyState, onClose N.CloseHandlerFunc) (bool, bool) {

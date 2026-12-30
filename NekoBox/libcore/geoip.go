@@ -69,7 +69,7 @@ func loadGeoIPRules(reader *maxminddb.Reader, key, countryCode string) ([]option
 	}
 
 	if len(ipNets) == 0 {
-		return nil, fmt.Errorf("%w: no networks found for country code: %s", nekoutils.ErrGeoCodeNotFound, countryCode)
+		return nil, fmt.Errorf("%w: %s", nekoutils.ErrGeoCodeNotFound, countryCode)
 	}
 
 	var headlessRule option.DefaultHeadlessRule
