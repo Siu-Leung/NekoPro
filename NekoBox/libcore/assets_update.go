@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+
+	"libcore/device"
 )
 
 const (
@@ -38,7 +41,11 @@ func UpdateGeoIP() (string, error) {
 	return UpdateGeoIPWithProxy(0)
 }
 
-func UpdateGeoIPWithProxy(socksPort int32) (string, error) {
+func UpdateGeoIPWithProxy(socksPort int32) (summary string, err error) {
+	defer device.DeferPanicToError("UpdateGeoIPWithProxy", func(panicErr error) {
+		summary = ""
+		err = panicErr
+	})
 	return downloadGeoAsset(geoipDat, GeoIPDownloadURL, socksPort, geoAssetMinSize, validateGeoIPFile, func() {
 		ResetGeoipCache()
 	})
@@ -50,7 +57,11 @@ func UpdateGeoSite() (string, error) {
 	return UpdateGeoSiteWithProxy(0)
 }
 
-func UpdateGeoSiteWithProxy(socksPort int32) (string, error) {
+func UpdateGeoSiteWithProxy(socksPort int32) (summary string, err error) {
+	defer device.DeferPanicToError("UpdateGeoSiteWithProxy", func(panicErr error) {
+		summary = ""
+		err = panicErr
+	})
 	return downloadGeoAsset(geositeDat, GeoSiteDownloadURL, socksPort, geoAssetMinSize, validateGeoSiteFile, func() {
 		ResetGeositeCache()
 	})
@@ -153,7 +164,8 @@ func fetchOptionalGeoSHA256(client HTTPClient, assetURL string) ([]byte, bool, e
 	}
 	resp, err := req.Execute()
 	if err != nil {
-		if strings.Contains(err.Error(), "HTTP 404") {
+		var statusErr *httpStatusError
+		if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusNotFound {
 			// Checksum sidecar explicitly absent on mirror; fall back to structural DB verification.
 			return nil, false, nil
 		}

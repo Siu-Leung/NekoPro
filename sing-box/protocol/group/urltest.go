@@ -462,6 +462,10 @@ func (g *URLTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint
 
 // urlTestWithOverride keeps the configured link for scheduled tests and propagates manual overrides.
 func (g *URLTestGroup) urlTestWithOverride(ctx context.Context, force bool, override string) (map[string]uint16, error) {
+	return g.urlTestWithOverrideWithManager(ctx, g.outbound, force, override)
+}
+
+func (g *URLTestGroup) urlTestWithOverrideWithManager(ctx context.Context, outboundManager adapter.OutboundManager, force bool, override string) (map[string]uint16, error) {
 	if g.checking.Swap(true) {
 		return make(map[string]uint16), nil
 	}
@@ -470,7 +474,10 @@ func (g *URLTestGroup) urlTestWithOverride(ctx context.Context, force bool, over
 	if override != "" {
 		link = override
 	}
-	result := urlTestOutbounds(ctx, g.outbound, g.history, g.logger, g.outbounds, link, g.interval, force, override)
+	if outboundManager == nil {
+		outboundManager = g.outbound
+	}
+	result := urlTestOutbounds(ctx, outboundManager, g.history, g.logger, g.outbounds, link, g.interval, force, override)
 	g.performUpdateCheck()
 	g.history.NotifyUpdated()
 	return result, nil
@@ -536,7 +543,7 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 			b.checked[tag] = true
 			b.groups = append(b.groups, nested)
 			b.batch.Go(tag, func() (any, error) {
-				nestedResult, _ := nested.group.urlTestWithOverride(b.ctx, force, override)
+				nestedResult, _ := nested.group.urlTestWithOverrideWithManager(b.ctx, b.outbound, force, override)
 				b.access.Lock()
 				maps.Copy(b.result, nestedResult)
 				b.access.Unlock()
@@ -550,17 +557,23 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 				return member
 			})), link, interval, force, override)
 		default:
+			if b.outbound != nil {
+				if overridden, ok := b.outbound.Outbound(tag); ok && overridden != nil {
+					detour = overridden
+				}
+			}
 			history := b.history.LoadURLTestHistory(tag)
 			if !force && history != nil && time.Since(history.Time) < interval {
 				continue
 			}
 			b.checked[tag] = true
+			leaf := detour
 			b.batch.Go(tag, func() (any, error) {
 				testCtx, cancel := context.WithTimeout(b.ctx, C.TCPTimeout)
 				defer cancel()
 				testChan := make(chan urlTestResult, 1)
 				go func() {
-					delay, testErr := urltest.URLTest(testCtx, link, detour)
+					delay, testErr := urltest.URLTest(testCtx, link, leaf)
 					testChan <- urlTestResult{delay, testErr}
 				}()
 				var testResult urlTestResult

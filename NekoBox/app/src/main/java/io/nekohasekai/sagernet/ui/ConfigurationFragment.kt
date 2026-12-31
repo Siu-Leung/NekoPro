@@ -344,6 +344,10 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
         }
 
         override fun onPageSelected(position: Int) {
+            if (adapter.groupList.size > position) {
+                DataStore.selectedGroup = adapter.groupList[position].id
+            }
+            updateSubscriptionMenuItem(position)
             filterCurrentTabOnPageSelected.onPageSelected(position)
         }
     }
@@ -598,6 +602,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                     val targetIndex = adapter.groupList.indexOfFirst { it.id == targetId }
                     if (targetIndex >= 0) {
                         groupPager.setCurrentItem(targetIndex, false)
+                        updateSubscriptionMenuItem(targetIndex)
                     } else {
                         adapter.reload()
                     }
@@ -608,8 +613,9 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
 
     override fun onDestroyView() {
         DataStore.profileCacheStore.unregisterChangeListener(this)
-        if (::groupPager.isInitialized && !select) {
+        if (::groupPager.isInitialized) {
             groupPager.unregisterOnPageChangeCallback(updateSelectedCallback)
+            groupPager.unregisterOnPageChangeCallback(filterCurrentTabOnPageSelected)
         }
         if (::adapter.isInitialized) {
             GroupManager.removeListener(adapter)
@@ -661,6 +667,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
             }
         }
         updatePrivacyMaskMenuItem()
+        updateSubscriptionMenuItem()
         refreshSurgeStatusHeader()
         activeTestHandle?.restoreIfHidden()
     }
@@ -694,6 +701,21 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
             if (isHidden) R.string.privacy_mask_restore_addresses
             else R.string.hide_node_address
         )
+    }
+
+    /**
+     * Hides [R.id.action_update_subscription] when the visible group tab is not [GroupType.SUBSCRIPTION].
+     */
+    private fun updateSubscriptionMenuItem(position: Int? = null) {
+        if (select || !isAdded) return
+        val item = toolbar.menu?.findItem(R.id.action_update_subscription) ?: return
+        val visibleGroup = if (::groupPager.isInitialized && ::adapter.isInitialized) {
+            val idx = position ?: groupPager.currentItem
+            adapter.groupList.getOrNull(idx)
+        } else {
+            null
+        } ?: return
+        item.isVisible = visibleGroup.type == GroupType.SUBSCRIPTION
     }
 
     private fun toggleScreenshotPrivacyMask() {
@@ -812,7 +834,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                                         val bytes = readBoundedBytes(zip, remaining)
                                         totalBytes += bytes.size
                                         val fileText = String(bytes, Charsets.UTF_8)
-                                        RawUpdater.parseRaw(fileText, entry.name)
+                                        RawUpdater.parseExternalImport(fileText, entry.name)
                                             ?.let { pl -> proxies.addAll(pl) }
                                     } finally {
                                         zip.closeEntry()
@@ -825,7 +847,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                             val fileText = inputStream.use {
                                 String(readBoundedBytes(it, 16 * 1024 * 1024), Charsets.UTF_8)
                             }
-                            RawUpdater.parseRaw(fileText, fileName ?: "")
+                            RawUpdater.parseExternalImport(fileText, fileName ?: "")
                                 ?.let { pl -> proxies.addAll(pl) }
                         }
                         if (proxies.isEmpty()) onMainDispatcher {
@@ -885,7 +907,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                     snackbar(getString(R.string.clipboard_empty)).show()
                 } else runOnDefaultDispatcher {
                     try {
-                        val proxies = RawUpdater.parseRaw(text)
+                        val proxies = RawUpdater.parseExternalImport(text)
                         if (proxies.isNullOrEmpty()) onMainDispatcher {
                             if (!isAdded) return@onMainDispatcher
                             snackbar(getString(R.string.no_proxies_found_in_clipboard)).show()
@@ -994,7 +1016,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                 val group = DataStore.currentGroup()
                 if (group.type != GroupType.SUBSCRIPTION) {
                     snackbar(R.string.group_not_subscription).show()
-                    Logs.e("onMenuItemClick: Group(${group.displayName()}) is not subscription")
+                    Logs.d("onMenuItemClick: Group(${group.displayName()}) is not subscription")
                 } else {
                     runOnLifecycleDispatcher {
                         GroupUpdater.startUpdate(group, true)
@@ -2850,7 +2872,10 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                             groupPager.setCurrentItem(selectedGroupIndex, false)
                         }
                         updateGroupTabVisibility()
+                        updateSubscriptionMenuItem()
                         toolbar.elevation = 0F
+                        groupPager.unregisterOnPageChangeCallback(updateSelectedCallback)
+                        groupPager.unregisterOnPageChangeCallback(filterCurrentTabOnPageSelected)
                         if (!select) {
                             groupPager.registerOnPageChangeCallback(updateSelectedCallback)
                         } else {
@@ -2898,6 +2923,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                 notifyItemInserted(groupList.size - 1)
                 updateGroupTabVisibility()
                 tabLayout.getTabAt(groupList.size - 1)?.select()
+                updateSubscriptionMenuItem()
             }
         }
 
@@ -2911,6 +2937,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                 groupFragments.remove(groupId)
                 notifyItemRemoved(index)
                 updateGroupTabVisibility()
+                updateSubscriptionMenuItem()
             }
         }
 
@@ -2922,6 +2949,7 @@ class ConfigurationFragment() : ToolbarFragment(R.layout.layout_group_list),
                 groupList[index] = group
                 groupListSnapshot = groupList.toList()
                 tabLayout.getTabAt(index)?.text = group.displayName()
+                updateSubscriptionMenuItem()
             }
         }
 

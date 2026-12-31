@@ -5,7 +5,6 @@ import android.os.SystemClock
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
-import androidx.annotation.MainThread
 import io.nekohasekai.sagernet.SagerNet
 import io.nekohasekai.sagernet.ktx.Logs
 import io.nekohasekai.sagernet.utils.Commandline
@@ -16,6 +15,28 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import kotlin.concurrent.thread
+
+/**
+ * Register the supervisor with the pool *before* synchronous process creation. UNDISPATCHED
+ * entry makes spawn errors visible to the caller and installs the supervisor's cleanup before
+ * its first suspension. Once spawn succeeds, supervise must enter its try/finally even if close
+ * cancelled this job during spawn. Never put a cancellation check between the two callbacks.
+ */
+internal fun <T> CoroutineScope.startOwnedProcess(spawn: () -> T, supervise: suspend (T) -> Unit) {
+    var spawnFailure: Throwable? = null
+    launch(start = CoroutineStart.UNDISPATCHED) {
+        if (!isActive) return@launch
+        val owned = try {
+            spawn()
+        } catch (e: Throwable) {
+            spawnFailure = e
+            return@launch
+        }
+        supervise(owned)
+    }
+    // The undispatched prefix, including spawn(), has already run on this thread.
+    spawnFailure?.let { throw it }
+}
 
 class GuardedProcessPool(private val onFatal: suspend (IOException) -> Unit) : CoroutineScope {
     companion object {
@@ -42,17 +63,6 @@ class GuardedProcessPool(private val onFatal: suspend (IOException) -> Unit) : C
             }.start()
         }
 
-        /** Terminates an already-started process immediately if the pool closed mid-start. */
-        fun destroyImmediately() {
-            if (!::process.isInitialized) return
-            runCatching {
-                process.destroy()
-                if (Build.VERSION.SDK_INT >= 26) {
-                    process.destroyForcibly()
-                }
-            }.onFailure { Logs.w(it) }
-        }
-
         @DelicateCoroutinesApi
         suspend fun looper(onRestartCallback: (suspend () -> Unit)?) {
             var running = true
@@ -69,11 +79,15 @@ class GuardedProcessPool(private val onFatal: suspend (IOException) -> Unit) : C
                 }
             }
             try {
+                var startTime = SystemClock.elapsedRealtime()
                 spawnReaders(process)
+                // Reader setup and this finally are installed in the undispatched prefix, but
+                // supervision/restarts should use the pool dispatcher, not the calling thread.
+                yield()
                 while (true) {
-                    val startTime = SystemClock.elapsedRealtime()
                     val exitCode = exitChannel.receive()
                     running = false
+                    currentCoroutineContext().ensureActive()
                     when {
                         SystemClock.elapsedRealtime() - startTime < 1000 -> throw IOException(
                             "$cmdName exits too fast (exit code: $exitCode)"
@@ -85,6 +99,7 @@ class GuardedProcessPool(private val onFatal: suspend (IOException) -> Unit) : C
                     Logs.i("restart process: ${Commandline.toString(cmd)} (last exit code: $exitCode)")
                     start()
                     running = true
+                    startTime = SystemClock.elapsedRealtime()
                     spawnReaders(process)
                     onRestartCallback?.invoke()
                 }
@@ -135,20 +150,11 @@ class GuardedProcessPool(private val onFatal: suspend (IOException) -> Unit) : C
         }
         Logs.i("start process: ${Commandline.toString(cmd)}")
         val guard = Guard(cmd, env)
-        guard.start() // if start fails, IOException will be thrown directly
-        val launched = synchronized(stateLock) {
-            if (isClosed || !isActive) {
-                false
-            } else {
-                launch { guard.looper(onRestartCallback) }
-                processCount += 1
-                true
-            }
-        }
-        if (!launched) {
-            // Pool closed concurrently with ProcessBuilder.start(): kill immediately to avoid orphans.
-            guard.destroyImmediately()
-        }
+        startOwnedProcess(spawn = {
+            guard.start() // synchronous IOException contract
+            synchronized(stateLock) { if (!isClosed && isActive) processCount += 1 }
+            guard
+        }) { owned -> owned.looper(onRestartCallback) }
     }
 
     /** Marks the pool closed, cancels all supervisor coroutines, and joins cleanup on [scope]. */
@@ -160,7 +166,7 @@ class GuardedProcessPool(private val onFatal: suspend (IOException) -> Unit) : C
         coroutineContext[Job]!!.also { job -> scope.launch(Dispatchers.IO) { job.cancelAndJoin() } }
     }
 
-    /** Synchronously cancels and awaits external process termination before protect server teardown. */
+    /** Waits up to [timeoutMs] for supervisor cleanup before protect server teardown. */
     suspend fun closeAndJoin(timeoutMs: Long = 3000L) {
         val job = synchronized(stateLock) {
             isClosed = true
@@ -168,9 +174,8 @@ class GuardedProcessPool(private val onFatal: suspend (IOException) -> Unit) : C
             coroutineContext[Job]
         }
         if (job != null) {
-            withTimeoutOrNull(timeoutMs) {
-                job.cancelAndJoin()
-            }
+            val joined = withTimeoutOrNull(timeoutMs) { job.join(); true } ?: false
+            if (!joined) Logs.w("Timed out waiting for external process cleanup after ${timeoutMs}ms")
         }
     }
 }

@@ -14,9 +14,11 @@ import (
 	"io"
 	"libcore/device"
 	"libcore/ech"
+	"libcore/netsafe"
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"net/url"
 	"os"
@@ -42,6 +44,15 @@ var (
 	errUnsafeRedirect    = errors.New("http redirect blocked by security policy")
 	errBodyReadTimeout   = errors.New("http response body read timed out")
 )
+
+type httpStatusError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *httpStatusError) Error() string {
+	return e.Message
+}
 
 const (
 	// DefaultHTTPResponseMaxSize is the hard cap used by the legacy gomobile
@@ -104,20 +115,89 @@ func validateRedirectPolicy(req *http.Request, via []*http.Request) error {
 		}
 	}
 	targetHost := strings.ToLower(strings.TrimSuffix(req.URL.Hostname(), "."))
-	sameInitialAuthority := len(via) > 0 && via[0].URL != nil &&
-		strings.EqualFold(via[0].URL.Host, req.URL.Host)
+	// Keep the cross-origin guard active for every hop once any prior hop left
+	// the initial origin (scheme + normalized host + effective port), so
+	// http://127.0.0.1 -> https://127.0.0.1 is treated as cross-origin while
+	// https://192.168.1.10:443 -> https://192.168.1.10 remains same-origin.
+	stayedOnInitialAuthority := len(via) > 0 && sameNormalizedOrigin(via[0].URL, req.URL)
+	if stayedOnInitialAuthority {
+		for _, prev := range via[1:] {
+			if !sameNormalizedOrigin(via[0].URL, prev.URL) {
+				stayedOnInitialAuthority = false
+				break
+			}
+		}
+	}
 	if isForbiddenRedirectHost(targetHost) {
-		if !sameInitialAuthority {
+		if !stayedOnInitialAuthority {
 			return fmt.Errorf("%w: private or local redirect target", errUnsafeRedirect)
 		}
 	}
-	if !sameInitialAuthority {
+	if !stayedOnInitialAuthority {
+		if (req.Body != nil && req.Body != http.NoBody) || req.ContentLength > 0 {
+			return fmt.Errorf("%w: refusing to replay request body across origins", errUnsafeRedirect)
+		}
+		stripCrossOriginRedirectHeaders(req.Header)
 		*req = *req.WithContext(withCrossOriginRedirectGuard(req.Context()))
 	}
 	return nil
 }
 
+func normalizedOrigin(u *url.URL) (scheme, host, port string, ok bool) {
+	if u == nil || u.Host == "" {
+		return "", "", "", false
+	}
+	scheme = strings.ToLower(strings.TrimSpace(u.Scheme))
+	host = strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if scheme == "" || host == "" {
+		return "", "", "", false
+	}
+	port = u.Port()
+	if port == "" {
+		switch scheme {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		}
+	}
+	return scheme, host, port, true
+}
+
+func sameNormalizedOrigin(a, b *url.URL) bool {
+	s1, h1, p1, ok1 := normalizedOrigin(a)
+	s2, h2, p2, ok2 := normalizedOrigin(b)
+	return ok1 && ok2 && s1 == s2 && h1 == h2 && p1 == p2
+}
+
+var safeCrossOriginRedirectHeaders = map[string]struct{}{
+	"Accept":            {},
+	"Accept-Encoding":   {},
+	"Accept-Language":   {},
+	"Cache-Control":     {},
+	"If-Modified-Since": {},
+	"If-None-Match":     {},
+	"Pragma":            {},
+	"Range":             {},
+	"User-Agent":        {},
+}
+
+// stripCrossOriginRedirectHeaders removes Referer (which carries full path/query
+// tokens on same-scheme cross-origin redirects), Authorization, Cookie, and any
+// custom credential headers whenever a redirect leaves the initial authority.
+func stripCrossOriginRedirectHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	for k := range h {
+		if _, allowed := safeCrossOriginRedirectHeaders[http.CanonicalHeaderKey(k)]; !allowed {
+			delete(h, k)
+		}
+	}
+}
+
 type crossOriginRedirectGuardKey struct{}
+type socks5SessionUsedKey struct{}
 
 func withCrossOriginRedirectGuard(ctx context.Context) context.Context {
 	if ctx == nil {
@@ -134,15 +214,31 @@ func requiresPublicDialAddr(ctx context.Context) bool {
 	return v
 }
 
+func withSocks5SessionTracker(ctx context.Context) (context.Context, *atomic.Bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	used := &atomic.Bool{}
+	return context.WithValue(ctx, socks5SessionUsedKey{}, used), used
+}
+
+func socks5SessionTracker(ctx context.Context) *atomic.Bool {
+	if ctx == nil {
+		return nil
+	}
+	used, _ := ctx.Value(socks5SessionUsedKey{}).(*atomic.Bool)
+	return used
+}
+
 var lookupIPAddrFunc = func(ctx context.Context, host string) ([]net.IPAddr, error) {
 	return net.DefaultResolver.LookupIPAddr(ctx, host)
 }
 
 // isForbiddenRedirectHost checks whether a redirect target host is a local
 // hostname or non-public IP literal (loopback, RFC1918, link-local, CGNAT,
-// FakeIP 198.18.0.0/15, IPv6 ULA, unspecified, multicast, or reserved).
+// FakeIP 198.18.0.0/15, IPv6 ULA/NAT64-private/6to4-private, unspecified, multicast, or reserved).
 func isForbiddenRedirectHost(host string) bool {
-	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") {
+	if host == "" || strings.Contains(host, "%") || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") {
 		return true
 	}
 	addr, err := netip.ParseAddr(host)
@@ -153,28 +249,7 @@ func isForbiddenRedirectHost(host string) bool {
 }
 
 func isForbiddenRedirectAddr(addr netip.Addr) bool {
-	if !addr.IsValid() {
-		return true
-	}
-	addr = addr.Unmap()
-	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
-		addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
-		return true
-	}
-	if addr.Is4() {
-		b := addr.As4()
-		// Block 0.0.0.0/8, CGNAT 100.64.0.0/10, FakeIP/benchmark 198.18.0.0/15, and reserved >= 224/3.
-		if b[0] == 0 || b[0] >= 224 {
-			return true
-		}
-		if b[0] == 100 && (b[1]&0xC0) == 0x40 {
-			return true
-		}
-		if b[0] == 198 && (b[1] == 18 || b[1] == 19) {
-			return true
-		}
-	}
-	return false
+	return !netsafe.IsPublicUnicast(addr)
 }
 
 func resolvePublicDialAddresses(ctx context.Context, addr string) ([]string, error) {
@@ -410,12 +485,19 @@ func dialSocks5Target(ctx context.Context, dialer *net.Dialer, socksAddr string,
 
 	// Phase 1: verify the local 127.0.0.1 SOCKS5 listener itself is alive and completes
 	// the no-auth SOCKS5 greeting before sending any remote target address.
+	isTimeoutErr := func(e error) bool {
+		var ne net.Error
+		return errors.Is(e, os.ErrDeadlineExceeded) || (errors.As(e, &ne) && ne.Timeout())
+	}
 	if err = socks5.WriteAuthRequest(socksConn, socks5.AuthRequest{
 		Methods: []byte{socks5.AuthTypeNotRequired},
 	}); err != nil {
 		_ = socksConn.Close()
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
+		}
+		if isTimeoutErr(err) {
+			return nil, err
 		}
 		return nil, fmt.Errorf("%w: %w", errFailConnectSocks5, err)
 	}
@@ -424,6 +506,9 @@ func dialSocks5Target(ctx context.Context, dialer *net.Dialer, socksAddr string,
 		_ = socksConn.Close()
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
+		}
+		if isTimeoutErr(err) {
+			return nil, err
 		}
 		return nil, fmt.Errorf("%w: %w", errFailConnectSocks5, err)
 	}
@@ -451,7 +536,36 @@ func dialSocks5Target(ctx context.Context, dialer *net.Dialer, socksAddr string,
 		_ = socksConn.Close()
 		return nil, fmt.Errorf("socks5: request rejected, code=%d", resp.ReplyCode)
 	}
-	return socksConn, nil
+	return &socks5TrackedConn{Conn: socksConn}, nil
+}
+
+// socks5TrackedConn marks a net.Conn dialed through the local SOCKS5 proxy so
+// httptrace.ClientTrace.GotConn can recognize pooled KeepAlive connections
+// reused on subsequent requests without invoking DialContext.
+type socks5TrackedConn struct {
+	net.Conn
+}
+
+func (c *socks5TrackedConn) NetConn() net.Conn {
+	return c.Conn
+}
+
+func isSocks5TrackedConn(conn net.Conn) bool {
+	for i := 0; i < 8 && conn != nil; i++ {
+		if _, ok := conn.(*socks5TrackedConn); ok {
+			return true
+		}
+		if wrapper, ok := conn.(interface{ NetConn() net.Conn }); ok {
+			conn = wrapper.NetConn()
+			continue
+		}
+		if wrapper, ok := conn.(interface{ Unwrap() net.Conn }); ok {
+			conn = wrapper.Unwrap()
+			continue
+		}
+		return false
+	}
+	return false
 }
 
 func validateSocks5RedirectTarget(addr string) error {
@@ -598,11 +712,10 @@ func validateResolvedRedirectIPs(host string, port string, addrs []netip.Addr) (
 	}
 	targets := make([]string, 0, len(addrs))
 	for _, ip := range addrs {
-		unmapped := ip.Unmap()
-		if isForbiddenRedirectAddr(unmapped) {
-			return nil, fmt.Errorf("%w: redirected host %q resolved to non-public IP %s", errUnsafeRedirect, host, unmapped)
+		if isForbiddenRedirectAddr(ip) {
+			return nil, fmt.Errorf("%w: redirected host %q resolved to non-public IP %s", errUnsafeRedirect, host, ip)
 		}
-		targets = append(targets, net.JoinHostPort(unmapped.String(), port))
+		targets = append(targets, net.JoinHostPort(ip.Unmap().String(), port))
 	}
 	return targets, nil
 }
@@ -690,11 +803,18 @@ func (c *httpClient) TrySocks5(port int32) {
 		tryH3 := c.tryH3Direct
 		c.mu.Unlock()
 		guarded := requiresPublicDialAddr(ctx)
+		tracker := socks5SessionTracker(ctx)
+		pinnedToProxy := tracker != nil && tracker.Load()
 		targets := []string{addr}
 		socksUnavailable := false
 		if guarded {
 			resolvedTargets, err := resolveSocks5RedirectTarget(ctx, dialer, socksAddr, addr)
 			if err != nil {
+				// Never downgrade to direct once an earlier hop of this request already
+				// traversed SOCKS5 (the redirect target itself was proxy-discovered).
+				if pinnedToProxy {
+					return nil, err
+				}
 				// Only allow the legacy direct fallback when the local SOCKS5 listener is
 				// genuinely unreachable (not when our lookup timeout expired or the exit
 				// node failed remote DNS), so a live proxy is never bypassed on remote failure.
@@ -712,20 +832,21 @@ func (c *httpClient) TrySocks5(port int32) {
 		}
 		if !socksUnavailable {
 			if socksConn, err := dialSocks5Targets(ctx, dialer, socksAddr, targets); err == nil {
+				if tracker != nil {
+					tracker.Store(true)
+				}
 				return socksConn, nil
 			} else {
-				if tryH3 && !guarded {
-					return nil, errFailConnectSocks5
-				}
-				if guarded {
-					// Redirect target was validated via the proxy, but connecting through
-					// it failed: fail closed instead of leaking via OS DNS + direct dial.
+				if pinnedToProxy || guarded || !errors.Is(err, errFailConnectSocks5) || ctx.Err() != nil {
 					return nil, err
+				}
+				if tryH3 {
+					return nil, errFailConnectSocks5
 				}
 			}
 		}
-		// Direct fallback is only permitted for non-redirect initial requests and
-		// still enforces OS DNS resolution + public IP validation.
+		// Direct fallback is only permitted when no prior hop of this request used SOCKS5,
+		// and still enforces OS DNS resolution + public IP validation on cross-origin redirects.
 		return dialDirectGuarded(ctx, dialer, network, addr)
 	}
 	if c.h1h2Used {
@@ -1009,8 +1130,16 @@ func (r *httpRequest) Execute() (resp HTTPResponse, err error) {
 	}
 
 	client, transportCloser := r.prepareH1H2Client()
+	baseCtx, usedSocks5 := withSocks5SessionTracker(r.request.Context())
+	baseCtx = httptrace.WithClientTrace(baseCtx, &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			if isSocks5TrackedConn(info.Conn) {
+				usedSocks5.Store(true)
+			}
+		},
+	})
 	response, closer, cancel, err := doWithHeaderTimeout(
-		r.request.Context(),
+		baseCtx,
 		r.timeout,
 		func(ctx context.Context) (*http.Response, io.Closer, error) {
 			request, cloneErr := r.cloneRequest(ctx)
@@ -1022,8 +1151,8 @@ func (r *httpRequest) Execute() (resp HTTPResponse, err error) {
 		},
 	)
 	if err != nil {
-		// trySocks5 && tryH3Direct (never bypass when forceSocks5 is set)
-		if !forceSocks5 && tryH3Direct && errors.Is(err, errFailConnectSocks5) {
+		// trySocks5 && tryH3Direct (never bypass when forceSocks5 is set or an earlier hop already used SOCKS5)
+		if !forceSocks5 && tryH3Direct && !usedSocks5.Load() && errors.Is(err, errFailConnectSocks5) {
 			return r.doH3Direct()
 		}
 		return nil, err
@@ -1036,7 +1165,7 @@ func (r *httpRequest) Execute() (resp HTTPResponse, err error) {
 	if response.StatusCode != http.StatusOK {
 		errMsg := httpResp.errorString()
 		httpResp.closeResources()
-		return nil, errors.New(errMsg)
+		return nil, &httpStatusError{StatusCode: response.StatusCode, Message: errMsg}
 	}
 	return httpResp, nil
 }
@@ -1238,7 +1367,8 @@ func (r *httpRequest) raceDirectRequests(funcs []requestFunc) (HTTPResponse, err
 
 			if rsp.StatusCode != http.StatusOK {
 				hr := &httpResponse{Response: rsp, transportCloser: transport, cancelFunc: combinedCancel}
-				err = fmt.Errorf("%s: %s", t, hr.errorString())
+				statusErr := &httpStatusError{StatusCode: rsp.StatusCode, Message: hr.errorString()}
+				err = fmt.Errorf("%s: %w", t, statusErr)
 				hr.closeResources()
 				mu.Lock()
 				finalErr = errors.Join(finalErr, err)

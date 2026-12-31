@@ -69,6 +69,7 @@ class SubscriptionBean : Serializable() {
 
     override fun deserializeFromBuffer(input: ByteBufferInput) {
         val version = input.readInt()
+        require(version in 0..2) { "Unsupported SubscriptionBean version: $version" }
         type = input.readInt()
         link = input.readString()
         forceResolve = input.readBoolean()
@@ -92,6 +93,7 @@ class SubscriptionBean : Serializable() {
 
     fun deserializeFromShare(input: ByteBufferInput) {
         val version = input.readInt()
+        require(version == 0) { "Unsupported shared SubscriptionBean version: $version" }
         type = input.readInt()
         link = input.readString()
         forceResolve = input.readBoolean()

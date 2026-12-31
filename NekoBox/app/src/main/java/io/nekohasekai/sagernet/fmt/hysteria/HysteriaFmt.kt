@@ -6,6 +6,7 @@ import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.fmt.LOCALHOST
 import io.nekohasekai.sagernet.fmt.parseCertSha256PinList
 import io.nekohasekai.sagernet.fmt.parseCertSha256PinListStrict
+import io.nekohasekai.sagernet.fmt.resolveEffectiveTlsInsecure
 import io.nekohasekai.sagernet.fmt.v2ray.stripPortFromHostAuthority
 import io.nekohasekai.sagernet.ktx.*
 import moe.matsuri.nb4a.SingBoxOptions
@@ -310,7 +311,16 @@ internal fun HysteriaBean.resolveHysteria1ServerEndpoint(): String {
     }
 }
 
-fun HysteriaBean.buildHysteria1Config(port: Int, cacheFile: (() -> File)?): String {
+fun HysteriaBean.buildHysteria1Config(
+    port: Int,
+    cacheFile: (() -> File)?,
+): String = buildHysteria1Config(port, cacheFile, globalAllowInsecure = null)
+
+fun HysteriaBean.buildHysteria1Config(
+    port: Int,
+    cacheFile: (() -> File)?,
+    globalAllowInsecure: Boolean?,
+): String {
     if (protocolVersion != 1) {
         throw Exception("error version: $protocolVersion")
     }
@@ -353,13 +363,22 @@ fun HysteriaBean.buildHysteria1Config(port: Int, cacheFile: (() -> File)?): Stri
             put("server_name", effectiveSni)
         }
         if (alpn!!.isNotBlank()) put("alpn", alpn)
-        if (caText!!.isNotBlank() && cacheFile != null) {
+        val hasCustomCa = !caText.isNullOrBlank()
+        if (hasCustomCa && cacheFile != null) {
             val caFile = cacheFile()
             caFile.writeText(caText!!)
             put("ca", caFile.absolutePath)
         }
 
-        if (allowInsecure == true) put("insecure", true)
+        if (resolveEffectiveTlsInsecure(
+                allowInsecure = allowInsecure == true,
+                globalAllowInsecure = globalAllowInsecure ?: DataStore.globalAllowInsecure,
+                hasCertPin = false,
+                hasCustomCa = hasCustomCa,
+            )
+        ) {
+            put("insecure", true)
+        }
         if (streamReceiveWindow!! > 0) put("recv_window_conn", streamReceiveWindow)
         if (connectionReceiveWindow!! > 0) put("recv_window", connectionReceiveWindow)
         if (disableMtuDiscovery == true) put("disable_mtu_discovery", true)
@@ -445,7 +464,12 @@ fun buildSingBoxOutboundHysteriaBean(
                 } else if (pins.isNotEmpty()) {
                     certificate_sha256 = pins
                 }
-                insecure = (pins.isEmpty() && bean.allowInsecure == true) || globalAllowInsecure
+                insecure = resolveEffectiveTlsInsecure(
+                    allowInsecure = bean.allowInsecure,
+                    globalAllowInsecure = globalAllowInsecure,
+                    hasCertPin = pins.isNotEmpty(),
+                    hasCustomCa = !bean.caText.isNullOrBlank(),
+                )
                 enabled = true
             }
         }
@@ -481,7 +505,12 @@ fun buildSingBoxOutboundHysteriaBean(
                 } else if (pins.isNotEmpty()) {
                     certificate_sha256 = pins
                 }
-                insecure = (pins.isEmpty() && bean.allowInsecure == true) || globalAllowInsecure
+                insecure = resolveEffectiveTlsInsecure(
+                    allowInsecure = bean.allowInsecure,
+                    globalAllowInsecure = globalAllowInsecure,
+                    hasCertPin = pins.isNotEmpty(),
+                    hasCustomCa = !bean.caText.isNullOrBlank(),
+                )
                 enabled = true
             }
         }

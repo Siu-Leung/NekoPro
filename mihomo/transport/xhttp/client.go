@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/url"
 	"strconv"
 	"sync"
 	"time"
@@ -132,12 +131,10 @@ func (c *PacketUpWriter) flushBuffered(closing bool) error {
 	return err
 }
 
+const maxXHTTPDrainBytes = 64 << 10
+
 func (c *PacketUpWriter) writeSeq(b []byte, seq uint64) (int, error) {
-	u := url.URL{
-		Scheme: "https",
-		Host:   c.cfg.Host,
-		Path:   c.cfg.NormalizedPath(),
-	}
+	u := c.cfg.BuildURL()
 
 	req, err := http.NewRequestWithContext(c.ctx, c.cfg.GetNormalizedUplinkHTTPMethod(), u.String(), nil)
 	if err != nil {
@@ -156,10 +153,11 @@ func (c *PacketUpWriter) writeSeq(b []byte, seq uint64) (int, error) {
 		return 0, err
 	}
 	defer resp.Body.Close()
-	_, readErr := io.Copy(io.Discard, resp.Body)
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxXHTTPDrainBytes))
 		return 0, fmt.Errorf("xhttp packet-up bad status: %s", resp.Status)
 	}
+	_, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, maxXHTTPDrainBytes))
 	if readErr != nil {
 		return 0, readErr
 	}
@@ -393,11 +391,7 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
 		return nil, err
 	}
 
-	requestURL := url.URL{
-		Scheme: "https",
-		Host:   c.cfg.Host,
-		Path:   c.cfg.NormalizedPath(),
-	}
+	requestURL := c.cfg.BuildURL()
 	pr, pw := io.Pipe()
 
 	conn := &Conn{writer: pw}
@@ -450,12 +444,17 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
 		resp, err := transport.RoundTrip(req)
 		if err != nil {
 			wrc.CloseWithError(err)
+			_ = pr.CloseWithError(err)
+			reqCancel()
 			signalGotConn(false)
 			return
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			_ = resp.Body.Close()
-			wrc.CloseWithError(fmt.Errorf("xhttp stream-one bad status: %s", resp.Status))
+			statusErr := fmt.Errorf("xhttp stream-one bad status: %s", resp.Status)
+			wrc.CloseWithError(statusErr)
+			_ = pr.CloseWithError(statusErr)
+			reqCancel()
 			signalGotConn(false)
 			return
 		}
@@ -484,6 +483,14 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
 		_, err = wrc.Read(buf[:])
 		return nil, err
 	}
+	if !stop() && ctx.Err() != nil {
+		_ = wrc.Close()
+		_ = pr.Close()
+		_ = pw.Close()
+		httputils.CloseTransport(transport)
+		reqCancel()
+		return nil, ctx.Err()
+	}
 
 	conn.reader = wrc
 	conn.onClose = func() {
@@ -506,17 +513,8 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
 		downloadCfg = ds
 	}
 
-	streamURL := url.URL{
-		Scheme: "https",
-		Host:   c.cfg.Host,
-		Path:   c.cfg.NormalizedPath(),
-	}
-
-	downloadURL := url.URL{
-		Scheme: "https",
-		Host:   downloadCfg.Host,
-		Path:   downloadCfg.NormalizedPath(),
-	}
+	streamURL := c.cfg.BuildURL()
+	downloadURL := downloadCfg.BuildURL()
 	pr, pw := io.Pipe()
 
 	conn := &Conn{writer: pw}
@@ -556,7 +554,7 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
 		return nil, err
 	}
 
-	if err := downloadCfg.FillDownloadRequest(downloadReq, sessionID); err != nil {
+	if err = downloadCfg.FillDownloadRequest(downloadReq, sessionID); err != nil {
 		httputils.CloseTransport(uploadTransport)
 		httputils.CloseTransport(downloadTransport)
 		reqCancel()
@@ -591,12 +589,18 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
 		resp, err := downloadTransport.RoundTrip(downloadReq)
 		if err != nil {
 			wrc.CloseWithError(err)
+			_ = pr.CloseWithError(err)
+			reqCancel()
 			signalGotConn(false)
 			return
 		}
 		if resp.StatusCode != http.StatusOK {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxXHTTPDrainBytes))
 			_ = resp.Body.Close()
-			wrc.CloseWithError(fmt.Errorf("xhttp stream-up download bad status: %s", resp.Status))
+			statusErr := fmt.Errorf("xhttp stream-up download bad status: %s", resp.Status)
+			wrc.CloseWithError(statusErr)
+			_ = pr.CloseWithError(statusErr)
+			reqCancel()
 			signalGotConn(false)
 			return
 		}
@@ -626,6 +630,15 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
 		_, err = wrc.Read(buf[:])
 		return nil, err
 	}
+	if !stop() && ctx.Err() != nil {
+		_ = wrc.Close()
+		_ = pr.Close()
+		_ = pw.Close()
+		httputils.CloseTransport(uploadTransport)
+		httputils.CloseTransport(downloadTransport)
+		reqCancel()
+		return nil, ctx.Err()
+	}
 
 	// Start upload after download TCP is connected, so the server has likely
 	// already processed the GET and created the session. This preserves the
@@ -633,15 +646,16 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
 	go func() {
 		resp, err := uploadTransport.RoundTrip(uploadReq)
 		if err != nil {
-			_ = pw.CloseWithError(err)
+			_ = pr.CloseWithError(err)
 			return
 		}
 		defer resp.Body.Close()
-		_, _ = io.Copy(io.Discard, resp.Body)
-
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			_ = pw.CloseWithError(fmt.Errorf("xhttp stream-up upload bad status: %s", resp.Status))
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxXHTTPDrainBytes))
+			_ = pr.CloseWithError(fmt.Errorf("xhttp stream-up upload bad status: %s", resp.Status))
+			return
 		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxXHTTPDrainBytes))
 	}()
 
 	conn.reader = wrc
@@ -667,11 +681,7 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
 	}
 	sessionID := c.generateSessionID()
 
-	downloadURL := url.URL{
-		Scheme: "https",
-		Host:   downloadCfg.Host,
-		Path:   downloadCfg.NormalizedPath(),
-	}
+	downloadURL := downloadCfg.BuildURL()
 
 	writerCtx, writerCancel := context.WithCancel(c.ctx)
 	writer := &PacketUpWriter{
@@ -735,12 +745,16 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
 		resp, err := downloadTransport.RoundTrip(downloadReq)
 		if err != nil {
 			wrc.CloseWithError(err)
+			writerCancel()
+			reqCancel()
 			signalGotConn(false)
 			return
 		}
 		if resp.StatusCode != http.StatusOK {
 			_ = resp.Body.Close()
 			wrc.CloseWithError(fmt.Errorf("xhttp packet-up download bad status: %s", resp.Status))
+			writerCancel()
+			reqCancel()
 			signalGotConn(false)
 			return
 		}
@@ -767,6 +781,14 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
 		var buf [0]byte
 		_, err = wrc.Read(buf[:])
 		return nil, err
+	}
+	if !stop() && ctx.Err() != nil {
+		_ = wrc.Close()
+		httputils.CloseTransport(uploadTransport)
+		httputils.CloseTransport(downloadTransport)
+		reqCancel()
+		writerCancel()
+		return nil, ctx.Err()
 	}
 
 	conn.reader = wrc

@@ -22,11 +22,20 @@ import io.nekohasekai.sagernet.ktx.broadcastReceiver
 
 class VpnRequestActivity : AppCompatActivity() {
     private var receiver: BroadcastReceiver? = null
+    private var promptLaunched = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (getSystemService<KeyguardManager>()!!.isKeyguardLocked) {
-            receiver = broadcastReceiver { _, _ -> connect.launch(null) }
+        promptLaunched = savedInstanceState?.getBoolean(KEY_PROMPT_LAUNCHED, false) == true
+        if (shouldSkipLaunchOnCreate(promptLaunched)) return
+        val keyguardManager = getSystemService<KeyguardManager>()!!
+        if (keyguardManager.isKeyguardLocked) {
+            receiver = broadcastReceiver { _, _ ->
+                if (!promptLaunched) {
+                    promptLaunched = true
+                    connect.launch(null)
+                }
+            }
             if (SDK_INT >= 33) {
                 registerReceiver(
                     receiver,
@@ -36,7 +45,22 @@ class VpnRequestActivity : AppCompatActivity() {
             } else {
                 registerReceiver(receiver, IntentFilter(Intent.ACTION_USER_PRESENT))
             }
-        } else connect.launch(null)
+            // Close the TOCTOU window if the device unlocked while registerReceiver was running.
+            if (!keyguardManager.isKeyguardLocked && !promptLaunched) {
+                promptLaunched = true
+                receiver?.let { unregisterReceiver(it) }
+                receiver = null
+                connect.launch(null)
+            }
+        } else {
+            promptLaunched = true
+            connect.launch(null)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(KEY_PROMPT_LAUNCHED, promptLaunched)
     }
 
     private val connect = registerForActivityResult(StartService()) {
@@ -46,7 +70,16 @@ class VpnRequestActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        if (receiver != null) unregisterReceiver(receiver)
+        receiver?.let {
+            unregisterReceiver(it)
+            receiver = null
+        }
+    }
+
+    companion object {
+        internal const val KEY_PROMPT_LAUNCHED = "vpn_request_prompt_launched"
+
+        internal fun shouldSkipLaunchOnCreate(promptAlreadyLaunched: Boolean): Boolean = promptAlreadyLaunched
     }
 
     class StartService : ActivityResultContract<Void?, Boolean>() {

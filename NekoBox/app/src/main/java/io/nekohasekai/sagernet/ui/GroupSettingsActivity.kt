@@ -98,6 +98,16 @@ class GroupSettingsActivity(
 
         frontProxy = if (DataStore.frontProxyTmp == 3) DataStore.frontProxy else -1
         landingProxy = if (DataStore.landingProxyTmp == 3) DataStore.landingProxy else -1
+        if (frontProxy > 0L) {
+            io.nekohasekai.sagernet.database.ProfileManager.getProfile(frontProxy)?.let {
+                io.nekohasekai.sagernet.database.ChainProxySnapshotStore.remember(frontProxy, it.displayName())
+            }
+        }
+        if (landingProxy > 0L) {
+            io.nekohasekai.sagernet.database.ProfileManager.getProfile(landingProxy)?.let {
+                io.nekohasekai.sagernet.database.ChainProxySnapshotStore.remember(landingProxy, it.displayName())
+            }
+        }
 
         val isSubscription = type == GroupType.SUBSCRIPTION
         if (isSubscription) {
@@ -264,29 +274,54 @@ class GroupSettingsActivity(
 
     private fun loadDnsCandidates(fragment: PreferenceFragmentCompat) {
         if (loadingDnsCandidates) return
-        val link = DataStore.subscriptionLink
+        val rawLink = DataStore.subscriptionLink
+        val link = rawLink.trim()
         if (link.isBlank()) return
+        val connectedOnly = DataStore.subscriptionUpdateWhenConnectedOnly
         lifecycleScope.launch {
-            val isConnected = io.nekohasekai.sagernet.bg.ServiceStateObserver.resolveCurrentState().connected
-            if (loadingDnsCandidates || link != DataStore.subscriptionLink || isDestroyed) return@launch
-            val confirm = !isConnected &&
-                (link.startsWith("http://", ignoreCase = true) || DataStore.subscriptionUpdateWhenConnectedOnly)
-            if (confirm) {
+            val currentGroupId = DataStore.editingId
+            val inspectGroupId = resolveInspectionCacheGroupId(
+                editingGroupId = currentGroupId,
+                currentLink = rawLink,
+                savedLink = savedSubscriptionLink,
+            )
+            if (dnsCandidateUserAgents == null && inspectGroupId > 0L) {
+                val cachedProfile = withContext(Dispatchers.IO) {
+                    RawUpdater.inspectCachedSubscriptionDns(inspectGroupId)
+                }
+                if (cachedProfile != null) {
+                    if (loadingDnsCandidates || rawLink != DataStore.subscriptionLink || isFinishing || isDestroyed) return@launch
+                    dnsCandidateFragment = fragment
+                    showDnsCandidatesPicker(fragment, rawLink, cachedProfile)
+                    return@launch
+                }
+            }
+            val plan = try {
+                io.nekohasekai.sagernet.group.SubscriptionFetchPlan.forEditor(
+                    link = link,
+                    connectedOnly = connectedOnly,
+                    awaitReady = io.nekohasekai.sagernet.bg.ServiceStateObserver::awaitReadyForRequest,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Logs.w(e)
+                if (!isFinishing && !isDestroyed) {
+                    Toast.makeText(this@GroupSettingsActivity, R.string.group_dns_candidates_failed, Toast.LENGTH_SHORT).show()
+                }
+                return@launch
+            }
+            if (loadingDnsCandidates || rawLink != DataStore.subscriptionLink || isFinishing || isDestroyed) return@launch
+            if (requiresSubscriptionFetchConfirmation(link, connectedOnly, plan.startedWithProxy)) {
                 dnsCandidatesDialog = AlertDialog.Builder(this@GroupSettingsActivity).setMessage(R.string.update_subscription_warning)
                     .setNegativeButton(android.R.string.cancel, null)
                     .setPositiveButton(R.string.group_dns_candidates_load) { _, _ ->
-                        if (link == DataStore.subscriptionLink) {
-                            lifecycleScope.launch {
-                                val state = io.nekohasekai.sagernet.bg.ServiceStateObserver.resolveCurrentState()
-                                if (link == DataStore.subscriptionLink && !loadingDnsCandidates) {
-                                    fetchDnsCandidates(fragment, link, forceProxy = state.connected)
-                                }
-                            }
+                        if (rawLink == DataStore.subscriptionLink && !loadingDnsCandidates) {
+                            fetchDnsCandidates(fragment, rawLink, plan)
                         }
                     }.show()
             } else {
-                // Lock forceProxy when connected so a mid-loop VPN drop fails closed instead of leaking direct.
-                fetchDnsCandidates(fragment, link, forceProxy = isConnected)
+                fetchDnsCandidates(fragment, rawLink, plan)
             }
         }
     }
@@ -299,8 +334,8 @@ class GroupSettingsActivity(
 
     private fun fetchDnsCandidates(
         fragment: PreferenceFragmentCompat,
-        link: String,
-        forceProxy: Boolean,
+        rawLink: String,
+        fetchPlan: io.nekohasekai.sagernet.group.SubscriptionFetchPlan,
     ) {
         dnsCandidateFragment = fragment
         loadingDnsCandidates = true
@@ -310,16 +345,15 @@ class GroupSettingsActivity(
         val currentGroupId = DataStore.editingId
         val inspectGroupId = resolveInspectionCacheGroupId(
             editingGroupId = currentGroupId,
-            currentLink = link,
+            currentLink = rawLink,
             savedLink = savedSubscriptionLink,
         )
         lifecycleScope.launch {
             val profile = try {
                 withContext(Dispatchers.IO) {
                     RawUpdater.inspectSubscriptionDns(
-                        link = link,
+                        fetchPlan = fetchPlan,
                         userAgents = userAgents,
-                        forceProxy = forceProxy,
                         customUserAgent = if (dnsCandidateUserAgents == null) customUserAgent else null,
                         groupId = inspectGroupId,
                         preferCached = dnsCandidateUserAgents == null && inspectGroupId > 0L,
@@ -333,9 +367,9 @@ class GroupSettingsActivity(
                 loadingDnsCandidates = false
                 if (!isFinishing && !isDestroyed) updateNodeDnsStatus(fragment)
             }
-            if (isFinishing || isDestroyed || link != DataStore.subscriptionLink ||
+            if (isFinishing || isDestroyed || rawLink != DataStore.subscriptionLink ||
                 DataStore.groupType != GroupType.SUBSCRIPTION) return@launch
-            val isRemoteSubscription = !link.startsWith("content://")
+            val isRemoteSubscription = !rawLink.trim().startsWith("content://", ignoreCase = true)
             when {
                 profile == null -> showDnsCandidatesMessage(
                     R.string.group_dns_candidates_failed,
@@ -348,7 +382,7 @@ class GroupSettingsActivity(
                     allowClientSwitch = isRemoteSubscription,
                 )
                 profile.rows.isEmpty() -> showDnsCandidatesMessage(R.string.group_dns_candidates_empty)
-                else -> showDnsCandidatesPicker(fragment, link, profile)
+                else -> showDnsCandidatesPicker(fragment, rawLink, profile)
             }
         }
     }
@@ -830,6 +864,7 @@ class GroupSettingsActivity(
         if (it.resultCode == Activity.RESULT_OK) runOnDefaultDispatcher {
             val profileId = it.data?.getLongExtra(ProfileSelectActivity.EXTRA_PROFILE_ID, 0L) ?: 0L
             val profile = ProfileManager.getProfile(profileId) ?: return@runOnDefaultDispatcher
+            io.nekohasekai.sagernet.database.ChainProxySnapshotStore.remember(profile.id, profile.displayName())
             DataStore.frontProxy = profile.id
             onMainDispatcher {
                 if (!isFinishing && !isDestroyed && ::frontProxyPreference.isInitialized) {
@@ -845,6 +880,7 @@ class GroupSettingsActivity(
         if (it.resultCode == Activity.RESULT_OK) runOnDefaultDispatcher {
             val profileId = it.data?.getLongExtra(ProfileSelectActivity.EXTRA_PROFILE_ID, 0L) ?: 0L
             val profile = ProfileManager.getProfile(profileId) ?: return@runOnDefaultDispatcher
+            io.nekohasekai.sagernet.database.ChainProxySnapshotStore.remember(profile.id, profile.displayName())
             DataStore.landingProxy = profile.id
             onMainDispatcher {
                 if (!isFinishing && !isDestroyed && ::landingProxyPreference.isInitialized) {

@@ -192,7 +192,7 @@ class MainActivity : ThemedActivity(),
             return
         }
         val profiles = try {
-            RawUpdater.parseRaw(sharedText).orEmpty()
+            RawUpdater.parseExternalImport(sharedText).orEmpty()
         } catch (e: SubscriptionFoundException) {
             importSubscription(e.link.toUri())
             return
@@ -232,10 +232,17 @@ class MainActivity : ThemedActivity(),
         } else {
             val data = uri.encodedQuery.takeIf { !it.isNullOrBlank() } ?: return
             try {
-                group = KryoConverters.deserialize(
+                group = KryoConverters.deserializeStrict(
                     ProxyGroup().apply { export = true }, Util.zlibDecompress(Util.b64Decode(data))
                 ).apply {
                     export = false
+                    require(type == GroupType.SUBSCRIPTION) {
+                        "Invalid subscription group type: $type"
+                    }
+                    id = 0L
+                    ungrouped = false
+                    frontProxy = -1L
+                    landingProxy = -1L
                 }
             } catch (e: Exception) {
                 onMainDispatcher {
@@ -254,6 +261,9 @@ class MainActivity : ThemedActivity(),
                 if (!isFinishing && !isDestroyed) alert(getString(R.string.action_import_err)).show()
             }
             return
+        }
+        group.subscription?.let { sub ->
+            sub.link = sub.link?.trim()
         }
 
         group.name = group.name.takeIf { !it.isNullOrBlank() }
@@ -285,7 +295,7 @@ class MainActivity : ThemedActivity(),
 
     suspend fun importProfile(uri: Uri) {
         val profiles = try {
-            parseProxies(uri.toString()).takeIf { it.isNotEmpty() }
+            RawUpdater.parseExternalProxies(uri.toString()).takeIf { it.isNotEmpty() }
                 ?: error(getString(R.string.no_proxies_found))
         } catch (e: Exception) {
             onMainDispatcher {
@@ -542,6 +552,7 @@ class MainActivity : ThemedActivity(),
 
     override fun snackbarInternal(text: CharSequence): Snackbar {
         return Snackbar.make(binding.coordinator, text, Snackbar.LENGTH_LONG).apply {
+            setTextMaxLines(5)
             if (binding.fab.isShown) {
                 anchorView = binding.fab
             }

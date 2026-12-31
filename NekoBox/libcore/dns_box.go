@@ -111,6 +111,38 @@ func (p *platformLocalDNSTransport) Exchange(ctx context.Context, message *mDNS.
 			return nil, err
 		}
 		return responseMessage, nil
+	} else if p.raw {
+		messageBytes, err := message.Pack()
+		if err != nil {
+			return nil, err
+		}
+		done := make(chan struct{})
+		response := &ExchangeContext{
+			context: ctx,
+			doneCh:  done,
+			done: func() {
+				close(done)
+			},
+		}
+		defer response.finish(nil)
+
+		var group task.Group
+		group.Append0(func(ctx context.Context) error {
+			if err := p.iif.Exchange(response, messageBytes); err != nil {
+				return err
+			}
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return context.Canceled
+			}
+			return response.error
+		})
+		if err := group.Run(ctx); err != nil {
+			return nil, err
+		}
+		responseCopy := response.message
+		return &responseCopy, nil
 	} else {
 		// Lookup - Android 10 以下
 		if len(message.Question) == 0 {

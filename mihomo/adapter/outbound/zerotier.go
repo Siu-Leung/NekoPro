@@ -372,11 +372,12 @@ func zeroTierTransportInterfaces() ([]ZTTransport.Interface, error) {
 	return result, nil
 }
 
-func (z *ZeroTier) detachStackLocked() ipStack {
+func (z *ZeroTier) detachStackLocked() (ipStack, resolver.Resolver) {
 	device := z.tunDevice
+	remoteResolver := z.resolver
 	z.tunDevice = nil
 	z.resolver = nil
-	return device
+	return device, remoteResolver
 }
 
 func (z *ZeroTier) resetNetworkStateLocked(networkErr error) {
@@ -409,9 +410,9 @@ func (z *ZeroTier) clearLoggedNetworkFailure(source *zeroTierRuntime) bool {
 	return true
 }
 
-func (z *ZeroTier) detachRuntimeLocked() (runtime *zeroTierRuntime, device ipStack) {
+func (z *ZeroTier) detachRuntimeLocked() (runtime *zeroTierRuntime, device ipStack, remoteResolver resolver.Resolver) {
 	runtime = z.runtime
-	device = z.detachStackLocked()
+	device, remoteResolver = z.detachStackLocked()
 	z.runtime = nil
 	return
 }
@@ -789,7 +790,7 @@ func (z *ZeroTier) recoverIdentityCollision(source *zeroTierRuntime, address ZT.
 		z.stateMu.Unlock()
 		return
 	}
-	runtime, device := z.detachRuntimeLocked()
+	runtime, device, detachedResolver := z.detachRuntimeLocked()
 	var collisionErr error
 	if !z.configuredIdentity.Address().IsZero() {
 		collisionErr = fmt.Errorf("configured ZeroTier identity %s: %w", address, ZT.ErrIdentityCollision)
@@ -798,6 +799,9 @@ func (z *ZeroTier) recoverIdentityCollision(source *zeroTierRuntime, address ZT.
 	z.resetNetworkStateLocked(collisionErr)
 	z.stateMu.Unlock()
 
+	if detachedResolver != nil {
+		go closePrivateResolver(detachedResolver)
+	}
 	_ = runtime.close(device)
 	if collisionErr != nil {
 		log.Warnln("[ZeroTier](%s) %v; the next use can retry in %s", z.Name(), collisionErr, zeroTierIdentityCollisionRetryInterval)
@@ -896,7 +900,7 @@ func (z *ZeroTier) invalidateNetwork(source *zeroTierRuntime, err error, authURL
 		z.stateMu.Unlock()
 		return false
 	}
-	device := z.detachStackLocked()
+	device, detachedResolver := z.detachStackLocked()
 	if !retryConfig {
 		z.latestConfig = ZT.NetworkConfigData{}
 		z.haveLatestConfig = false
@@ -912,6 +916,9 @@ func (z *ZeroTier) invalidateNetwork(source *zeroTierRuntime, err error, authURL
 	z.configGeneration++
 	z.setNetworkFailureLocked(err, authURL, retryConfig)
 	z.stateMu.Unlock()
+	if detachedResolver != nil {
+		go closePrivateResolver(detachedResolver)
+	}
 	if device != nil {
 		go func() { _ = device.Close() }()
 	}
@@ -924,9 +931,12 @@ func (z *ZeroTier) invalidateDevice(device ipStack, err error) bool {
 		z.stateMu.Unlock()
 		return false
 	}
-	z.detachStackLocked()
+	_, detachedResolver := z.detachStackLocked()
 	z.setNetworkFailureLocked(err, z.authURL, true)
 	z.stateMu.Unlock()
+	if detachedResolver != nil {
+		go closePrivateResolver(detachedResolver)
+	}
 	go func() { _ = device.Close() }()
 	return true
 }
@@ -957,6 +967,12 @@ func (z *ZeroTier) applyNetworkConfig(config ZT.NetworkConfigData, generation ui
 	if err != nil {
 		return err
 	}
+	committedResolver := false
+	defer func() {
+		if !committedResolver && remoteResolver != nil {
+			go closePrivateResolver(remoteResolver)
+		}
+	}()
 	mtu := z.effectiveMTU(config)
 	replaceDevice := oldDevice == nil || !oldConfig.ManagedAddressesEqual(config) || z.effectiveMTU(oldConfig) != mtu
 	device := oldDevice
@@ -1009,15 +1025,20 @@ func (z *ZeroTier) applyNetworkConfig(config ZT.NetworkConfigData, generation ui
 		return errZeroTierStaleConfig
 	}
 	replacedDevice := z.tunDevice
+	replacedResolver := z.resolver
 	z.config = config
 	z.tunDevice = device
 	z.resolver = remoteResolver
+	committedResolver = true
 	z.networkErr = nil
 	z.authURL = ""
 	z.retryLatestConfig = false
 	z.configGeneration++
 	z.notifyStateLocked()
 	z.stateMu.Unlock()
+	if replacedResolver != nil && replacedResolver != remoteResolver {
+		go closePrivateResolver(replacedResolver)
+	}
 	if !replaceDevice {
 		return nil
 	}
@@ -1355,15 +1376,18 @@ func (z *ZeroTier) Close() error {
 	}
 	z.closed = true
 	z.stateMu.Lock()
-	runtime, device := z.detachRuntimeLocked()
+	runtime, device, detachedResolver := z.detachRuntimeLocked()
 	z.resetNetworkStateLocked(errZeroTierClosed)
 	z.stateMu.Unlock()
 	z.operationMu.Unlock()
+	var closeErr error
 	if runtime != nil {
-		return runtime.close(device)
+		closeErr = runtime.close(device)
+	} else if device != nil {
+		closeErr = device.Close()
 	}
-	if device != nil {
-		return device.Close()
+	if detachedResolver != nil {
+		closePrivateResolver(detachedResolver)
 	}
-	return nil
+	return closeErr
 }

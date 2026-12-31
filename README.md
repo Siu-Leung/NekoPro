@@ -38,6 +38,40 @@ NekoPro 是一个独立维护、面向 Android 的个人代理客户端开源派
 - 主力推荐：选择 `arm64-v8a` APK。
 - 历史版本完整记录：[`CHANGELOG.md`](CHANGELOG.md)
 
+### v1.5.11 正式版改动日志 (2026-12-31)
+
+> 基于 `v1.5.11-rc1`～`rc3` 多轮全量安全审计、红队收敛与真机回归验证。`VERSION_CODE=108`（APK `versionCode=540`），保持相同包名 `moe.nb4a.siu` 与正式发布签名，支持从 `v1.5.10` 及各候选版直接原地覆盖升级。
+
+- **核心网络栈与边界安全加固（`libcore` / `libneko` / `sing-box` / `mihomo`）**：封堵自定义配置 `tor` 外部进程拉起与不受信任 Hysteria2 嵌套 `realm` / `http_client` 注入；加固跨源重定向代理钉死、DoH ECH CNAME 链解析与 AliasMode 校验、SSH 出站主机密钥默认严格校验及连接复用释放、DNS 复用器空 Question `NXDOMAIN` 防投毒与 `mDNS` 规范域名匹配、Clash API 严格 Origin / WebSocket Token 校验，以及 Mihomo UI 更新器 DNS/解压边界、自签 CA 公钥绑定与 DNS/XHTTP/MASQUE/ZeroTier 资源回收。
+- **前置/落地代理防丢续接与交互诊断（保持 Fail-Closed）**：
+  - 订阅刷新新增严格 1:1 归一化词干与地区编号槽位匹配（如 `HK03-S1` → `HK03-GTM`，区分 IPv4/IPv6、排除流量/到期提示节点与歧义槽位、跨协议族切换自动清理旧自定义 JSON），在机场同时改名与换入口时保留被引用节点 ID 并自动重置过期测速/IP 缓存。
+  - 新增跨进程节点名称快照（零数据库表迁移、自动排除备份导出）：当前置/落地/链式跳点确实失效时，在线热切 Toast、冷启动 Snackbar 与分组设置页均直接提示具体分组与「原节点名 (`#ID`)」；识别 `7890` / Clash API 本地端口占用（`EADDRINUSE`）并给出清晰中文排查提示。
+- **配置一致性、隐私与运行时降噪**：外部/订阅配置采用严格类型白名单与大小写/Unicode 折叠重复键拦截；自定义路由合并后校验有效匹配条件；订阅刷新与编辑器下载锁定单调 `SubscriptionFetchPlan` 防掉线直连泄露；备份恢复前置校验且默认仅导出安全项；修复 gVisor `CloseWrite()` `endpoint not connected` 与本地客户端提前中断握手的 `ERROR` 误报，精简并按进程去重缺失 `geosite` / `geoip` 告警，非订阅分组自动隐藏「更新当前组订阅」菜单项。
+- **发布与防回归门禁**：新增 `.github/scripts/check-invariants.sh` 结构化不变量门禁、NDK `CGO_ENABLED=1` Android Go 漏洞扫描及模拟器原地覆盖升级（含 `v1.5.10` 与 `v1.5.11-rc3` SQLite WAL 完整性）验证。
+
+### v1.5.11-rc3 候选版
+
+> 基于 `v1.5.11-rc2` 真机运行日志分析与智能化改进；`VERSION_CODE=107`（APK `versionCode=535`），保留包名 `moe.nb4a.siu` 与正式签名校验，支持直接覆盖升级，不替换 `Latest` 正式版。
+
+- **前置/落地代理智能续接与清晰报错（保持 Fail-Closed）**：
+  - 订阅刷新新增第三阶段严格 1:1 匹配（Pass 3A 归一化去旗帜/倍率词干，Pass 3B 规范地区 + 编号槽位如 `HK03-S1` → `HK03-GTM`，区分 IPv4/IPv6 并自动排除流量/到期提示节点与歧义重复槽位），在机场同时改名与换入口时保留原节点 ID，跨协议族切换自动丢弃不兼容的自定义 JSON，同时清理旧测速/IP 缓存。
+  - 新增 [`ChainProxySnapshotStore`](NekoBox/app/src/main/java/io/nekohasekai/sagernet/database/ChainProxySnapshotStore.kt) 记录前置/落地/链式引用节点的最后已知名称（不改 Room 表结构、不进入备份配置）；一旦节点确实被删除或失效，热切 Toast、冷启动 Snackbar 与分组设置页均直接显示具体分组与「原节点名 (`#ID`)」原因，并在 Selector 构建时将同组重复告警去重为 1 条。
+- **本地端口冲突友好诊断**：保持 Fail-Closed（绝不跳过 `mixed-in` 避免内部流量误连外部程序），在 `7890` / Clash API 端口被本机其他程序占用（`EADDRINUSE`）时弹出明确的中文排查提示。
+- **内核日志降噪与精简**：将客户端提前中断/RST 引起的 `report handshake success: connection refused / reset by peer / aborted` 从 `ERROR` 降级至 `Trace`；精简 `geosite` / `geoip` 缺失代码的四层套娃报错文案，同一缺失分类每进程仅首条输出 `WARN`，后续重载降为 `DEBUG`。
+
+### v1.5.11-rc2 候选版
+
+> 基于 `v1.5.11-rc1` 的三代理全量复审与两轮红队收敛修复；`VERSION_CODE=106`（APK `versionCode=530`），保留包名 `moe.nb4a.siu` 与正式签名校验，支持从旧版直接覆盖升级，不替换 `Latest` 正式版。
+
+- **核心安全与边界加固（`libcore` / `libneko` / `sing-box` / `mihomo`）**：封堵自定义配置 `tor`（外部进程拉起）与不受信任 Hysteria2 嵌套 `realm` / `http_client` 注入；加固跨源重定向代理钉死、DoH ECH CNAME 链解析与 AliasMode 校验、SSH 出站主机密钥默认严格校验及连接复用释放、DNS 复用器空 Question `NXDOMAIN` 防投毒与 `mDNS` 规范域名匹配、Clash API 严格 Origin / WebSocket Token 校验，以及 Mihomo UI 更新器 DNS/解压边界、自签 CA 公钥绑定与 DNS/XHTTP/MASQUE/ZeroTier 资源回收。
+- **Android 端一致性与隐私收口**：外部/订阅配置采用严格类型白名单与大小写/Unicode 折叠重复键拦截；备份默认仅导出安全配置并清洗残留敏感项；订阅拉取复用单调 `SubscriptionFetchPlan`；补齐 Activity/Service 生命周期并发护栏与 FFI 边界 `panic` 兜底。
+- **运行时日志降噪与交互优化**：识别 gVisor `CloseWrite()` 在对端已先关闭连接时返回的 `close ...: endpoint not connected` 为正常半关闭，不再误报 `ERROR`；非订阅分组自动隐藏右上角「更新当前组订阅」菜单项并降级兜底日志级别。
+- **CI 与防回归门禁**：新增 `.github/scripts/check-invariants.sh` 结构化防回归不变量检查、NDK `CGO_ENABLED=1` Android Go 漏洞扫描修正及模拟器升级测试 SQLite WAL 完整性拉取校验。
+
+### v1.5.11-rc1 候选版
+
+候选版修正自定义路由校验、订阅刷新及编辑器下载的代理策略、外部进程清理、备份恢复前置校验，以及部分无效节点切换。候选 APK 的版本码为 525；不替代正式版。见[回归与验证范围](docs/rc-1.5.11-regression.md)。
+
 ### v1.5.10 正式版改动日志 (2026-12-24)
 
 > 基于 v1.5.10 候选版回归结果。`VERSION_CODE=104`（APK `versionCode=520`）。与旧版保持相同包名及签名，支持原地升级。

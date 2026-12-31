@@ -704,8 +704,10 @@ class TrafficLooper(
                 continue
             }
 
+            val hasForegroundListener = data.state == BaseService.State.Connected &&
+                data.binder.callbackIdMap.containsValue(SagerConnection.CONNECTION_ID_MAIN_ACTIVITY_FOREGROUND)
             val sample = synchronized(stateLock) {
-                tracker.sampleTick(includeProfileSnapshots = profileTrafficStatistics)
+                tracker.sampleTick(includeProfileSnapshots = profileTrafficStatistics && hasForegroundListener)
             }
             if (!sc.isActive || data.proxy !== proxy) return
 
@@ -718,9 +720,7 @@ class TrafficLooper(
                 sample.mainRx,
             )
 
-            if (data.state == BaseService.State.Connected &&
-                data.binder.callbackIdMap.containsValue(SagerConnection.CONNECTION_ID_MAIN_ACTIVITY_FOREGROUND)
-            ) {
+            if (hasForegroundListener) {
                 data.binder.broadcast { b ->
                     if (data.binder.callbackIdMap[b.asBinder()] == SagerConnection.CONNECTION_ID_MAIN_ACTIVITY_FOREGROUND) {
                         b.cbSpeedUpdate(speed)

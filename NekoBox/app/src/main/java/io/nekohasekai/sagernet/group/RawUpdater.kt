@@ -65,20 +65,48 @@ object RawUpdater : GroupUpdater() {
     private const val MAX_YAML_ALIASES = 8
     private const val MAX_YAML_NESTING_DEPTH = 20
     private const val MAX_JSON_NESTING_DEPTH = 32
-    private val EXCLUDED_SINGBOX_OUTBOUND_TYPES = setOf("dns", "block", "direct", "selector", "urltest")
+    private val EXCLUDED_SINGBOX_OUTBOUND_TYPES = setOf("dns", "block", "direct", "selector", "urltest", "tor", "tailscale")
+    // Explicit allowlist of sing-box outbound/endpoint types permitted from untrusted
+    // external/subscription imports. Excludes tor, tailscale, direct, block, dns, selector, urltest.
+    private val ALLOWED_UNTRUSTED_SINGBOX_OUTBOUND_TYPES = setOf(
+        "socks",
+        "http",
+        "shadowsocks",
+        "vmess",
+        "trojan",
+        "ssh",
+        "shadowtls",
+        "vless",
+        "vless_xhttp",
+        "anytls",
+        "snell",
+        "masque",
+        "mieru",
+        "hysteria",
+        "tuic",
+        "hysteria2",
+        "juicity",
+        "wireguard",
+        // Portable export-only endpoint: compiled out via no_tailscale and blocked at runtime
+        // by checkAndroidEndpointSupport(..., forExport = false), while state_directory /
+        // taildrop_directory are stripped below.
+        "tailscale",
+    )
     private val SUBSCRIPTION_STRIPPED_OUTBOUND_FIELDS = setOf(
         "detour",
         "domain_resolver",
-        "tag",
         "bind_interface",
         "routing_mark",
         "inet4_bind_address",
         "inet6_bind_address",
+        "netns",
+        "stun_domain_resolver",
+        "realm",
+        "http_client",
     )
-    // Local filesystem path/directory options must NEVER be accepted from an untrusted
-    // subscription: sing-box filemanager allows absolute paths and CWD is no_backup/
-    // (where clash_api.secret lives). Match EXACT key names so URL paths like
-    // "path", "xhttp_path", "ws_path" remain untouched.
+    // Local filesystem path/directory/exec options must NEVER be accepted from an untrusted
+    // import: sing-box filemanager allows absolute paths and CWD is no_backup/
+    // (where clash_api.secret lives). Matched after Go contextjson Unicode case-folding.
     private val SUBSCRIPTION_STRIPPED_FILE_PATH_FIELDS = setOf(
         "certificate_path",
         "certificate_directory_path",
@@ -98,37 +126,215 @@ object RawUpdater : GroupUpdater() {
         "cache_path",
         "cache_file",
         "executable_path",
+        "extra_args",
+        "torrc",
+        "netns",
+        "stun_domain_resolver",
+        "mca_certificate_path",
+        "mca_key_path",
+        "initial_path",
         "mesh_psk_file",
         "protect_path",
         "pid_file",
         "wrapper_path",
     )
+    private val SUBSCRIPTION_STRIPPED_KEY_SUFFIXES = listOf(
+        "_directory",
+        "_dir",
+        "_file",
+        "_file_path",
+        "_key_path",
+        "_cert_path",
+        "_certificate_path",
+        "_ca_path",
+        "_exec_path",
+        "_executable_path",
+        "_config_path",
+        "_cache_path",
+    )
 
-    private fun stripSubscriptionFilePathFields(node: com.google.gson.JsonElement) {
+    // Matches Go sing/common/json contextjson.foldName (ASCII case folding + the only
+    // two non-ASCII runes whose unicode.SimpleFold reaches ASCII a-z: U+212A Kelvin -> k,
+    // U+017F long s -> s).
+    internal fun foldGoJsonKey(key: String): String =
+        key.lowercase(java.util.Locale.ROOT)
+            .replace('\u212A', 'k')
+            .replace('\u017F', 's')
+
+    internal fun findCaseFoldedJsonElement(obj: com.google.gson.JsonObject, targetLowerKey: String): com.google.gson.JsonElement? {
+        for (k in obj.keySet()) {
+            if (foldGoJsonKey(k) == targetLowerKey) {
+                return obj.get(k)
+            }
+        }
+        return null
+    }
+
+    internal fun findCaseFoldedJsonPrimitiveString(obj: com.google.gson.JsonObject, targetLowerKey: String): String? =
+        findCaseFoldedJsonElement(obj, targetLowerKey)?.takeIf { it.isJsonPrimitive }?.asString
+
+    internal fun hasCaseFoldedJsonKey(obj: com.google.gson.JsonObject, targetLowerKey: String): Boolean =
+        obj.keySet().any { foldGoJsonKey(it) == targetLowerKey }
+
+    internal fun hasDuplicateFoldedJsonKeys(node: com.google.gson.JsonElement): Boolean {
+        when {
+            node.isJsonObject -> {
+                val obj = node.asJsonObject
+                val seen = HashSet<String>(obj.size())
+                for (k in obj.keySet()) {
+                    if (!seen.add(foldGoJsonKey(k))) return true
+                    val child = obj.get(k)
+                    if (child != null && hasDuplicateFoldedJsonKeys(child)) return true
+                }
+            }
+            node.isJsonArray -> {
+                for (elem in node.asJsonArray) {
+                    if (hasDuplicateFoldedJsonKeys(elem)) return true
+                }
+            }
+        }
+        return false
+    }
+
+    internal fun hasRecursiveCaseFoldedJsonKey(node: com.google.gson.JsonElement, targetLowerKeys: Set<String>): Boolean {
+        when {
+            node.isJsonObject -> {
+                val obj = node.asJsonObject
+                for (k in obj.keySet()) {
+                    if (foldGoJsonKey(k) in targetLowerKeys) return true
+                    val child = obj.get(k)
+                    if (child != null && hasRecursiveCaseFoldedJsonKey(child, targetLowerKeys)) return true
+                }
+            }
+            node.isJsonArray -> {
+                for (elem in node.asJsonArray) {
+                    if (hasRecursiveCaseFoldedJsonKey(elem, targetLowerKeys)) return true
+                }
+            }
+        }
+        return false
+    }
+
+    internal fun hasDuplicateFoldedMapKeys(value: Any?): Boolean {
+        when (value) {
+            is Map<*, *> -> {
+                val seen = HashSet<String>(value.size)
+                for ((k, v) in value) {
+                    if (k is String && !seen.add(foldGoJsonKey(k))) return true
+                    if (hasDuplicateFoldedMapKeys(v)) return true
+                }
+            }
+            is Collection<*> -> {
+                for (elem in value) {
+                    if (hasDuplicateFoldedMapKeys(elem)) return true
+                }
+            }
+        }
+        return false
+    }
+
+    internal fun findCaseFoldedMapEntry(map: Map<*, *>?, targetLowerKey: String): Any? {
+        if (map == null) return null
+        for ((k, v) in map) {
+            if (k is String && foldGoJsonKey(k) == targetLowerKey) {
+                return v
+            }
+        }
+        return null
+    }
+
+    internal fun hasNonEmptyCustomSshHostKey(map: Map<*, *>?): Boolean {
+        val raw = findCaseFoldedMapEntry(map, "host_key") ?: return false
+        return when (raw) {
+            is String -> raw.isNotBlank()
+            is Collection<*> -> raw.any { it is String && it.isNotBlank() }
+            else -> false
+        }
+    }
+
+    private fun hasNonEmptyJsonSshHostKey(obj: com.google.gson.JsonObject): Boolean {
+        val elem = findCaseFoldedJsonElement(obj, "host_key") ?: return false
+        return when {
+            elem.isJsonPrimitive && elem.asJsonPrimitive.isString -> elem.asString.isNotBlank()
+            elem.isJsonArray -> elem.asJsonArray.any { it.isJsonPrimitive && it.asJsonPrimitive.isString && it.asString.isNotBlank() }
+            else -> false
+        }
+    }
+
+    private fun isForbiddenUntrustedJsonKey(foldedKey: String): Boolean {
+        if (foldedKey in SUBSCRIPTION_STRIPPED_OUTBOUND_FIELDS) return true
+        if (foldedKey in SUBSCRIPTION_STRIPPED_FILE_PATH_FIELDS) return true
+        return SUBSCRIPTION_STRIPPED_KEY_SUFFIXES.any { foldedKey.endsWith(it) }
+    }
+
+    /**
+     * Recursively strips dangerous keys under Go contextjson case-folding semantics and
+     * rejects any JSON object with duplicate keys that collide after folding.
+     */
+    private fun sanitizeUntrustedSingBoxJsonTree(node: com.google.gson.JsonElement, isTopLevel: Boolean): Boolean {
         when {
             node.isJsonObject -> {
                 val obj = node.asJsonObject
                 val keys = ArrayList(obj.keySet())
+                val seenFolded = HashSet<String>(keys.size)
                 for (k in keys) {
-                    if (k in SUBSCRIPTION_STRIPPED_FILE_PATH_FIELDS) {
+                    val folded = foldGoJsonKey(k)
+                    if (!seenFolded.add(folded)) {
+                        return false
+                    }
+                    if ((isTopLevel && folded == "tag") || isForbiddenUntrustedJsonKey(folded)) {
                         obj.remove(k)
                     } else {
-                        obj.get(k)?.let { stripSubscriptionFilePathFields(it) }
+                        val child = obj.get(k)
+                        if (child != null && !sanitizeUntrustedSingBoxJsonTree(child, isTopLevel = false)) {
+                            return false
+                        }
                     }
                 }
             }
             node.isJsonArray -> {
-                node.asJsonArray.forEach { stripSubscriptionFilePathFields(it) }
+                for (elem in node.asJsonArray) {
+                    if (!sanitizeUntrustedSingBoxJsonTree(elem, isTopLevel = false)) {
+                        return false
+                    }
+                }
             }
         }
+        return true
     }
 
-    internal fun sanitizeSubscriptionBeans(beans: List<AbstractBean>): List<AbstractBean> {
+    internal fun sanitizeUntrustedSingBoxOutbound(entry: com.google.gson.JsonObject): com.google.gson.JsonObject? {
+        val copy = entry.deepCopy()
+        if (!sanitizeUntrustedSingBoxJsonTree(copy, isTopLevel = true)) {
+            return null
+        }
+        val outType = findCaseFoldedJsonPrimitiveString(copy, "type")?.lowercase(java.util.Locale.ROOT)?.trim()
+        if (outType.isNullOrBlank() || outType !in ALLOWED_UNTRUSTED_SINGBOX_OUTBOUND_TYPES) {
+            return null
+        }
+        if (outType == "ssh" && !hasNonEmptyJsonSshHostKey(copy)) {
+            return null
+        }
+        return copy
+    }
+
+    internal fun sanitizeSubscriptionBeans(beans: List<AbstractBean>): List<AbstractBean> =
+        sanitizeUntrustedBeans(beans)
+
+    internal fun sanitizeUntrustedBeans(beans: List<AbstractBean>): List<AbstractBean> {
         val sanitized = ArrayList<AbstractBean>(beans.size)
         for (bean in beans) {
+            if (bean is moe.matsuri.nb4a.proxy.neko.NekoBean) {
+                // Reject arbitrary third-party Neko plugin beans from untrusted external or subscription imports.
+                continue
+            }
+            if (bean is io.nekohasekai.sagernet.fmt.ssh.SSHBean && bean.publicKey?.listByLineOrComma().isNullOrEmpty()) {
+                // Reject host-keyless SSH profiles from untrusted imports to prevent MITM fallback.
+                continue
+            }
             if (bean is ConfigBean) {
                 if (bean.type != 1) {
-                    // Reject full sing-box root configs (or unset type defaulting to 0) from untrusted subscriptions.
+                    // Reject full sing-box root configs (or unset type defaulting to 0) from untrusted imports.
                     continue
                 }
                 val rawConfig = bean.config?.trim().orEmpty()
@@ -137,12 +343,7 @@ object RawUpdater : GroupUpdater() {
                     validateJsonNestingDepth(rawConfig)
                     val parsed = com.google.gson.JsonParser.parseString(rawConfig)
                     if (!parsed.isJsonObject) return@runCatching null
-                    val obj = parsed.asJsonObject
-                    val outType = obj.get("type")?.takeIf { it.isJsonPrimitive }?.asString?.lowercase()?.trim()
-                    if (outType.isNullOrBlank() || outType in EXCLUDED_SINGBOX_OUTBOUND_TYPES) {
-                        return@runCatching null
-                    }
-                    sanitizeSingBoxOutboundJsonObject(obj, forSubscription = true)
+                    sanitizeUntrustedSingBoxOutbound(parsed.asJsonObject)
                 }.getOrNull() ?: continue
                 bean.config = sanitizedObj.toString()
             }
@@ -247,21 +448,25 @@ object RawUpdater : GroupUpdater() {
         }
     }
 
-    /** Read-only, on demand: same source/transport as refresh, without committing a node snapshot. */
-    internal suspend fun inspectSubscriptionDns(link: String): ClashDnsCandidates.Profile =
-        inspectSubscriptionDns(link, DNS_CANDIDATE_USER_AGENTS)
+    /**
+     * Reads cached subscription config without ever issuing network requests.
+     * Returns non-null only when the cached config exists and yields at least one selectable DNS entry.
+     */
+    internal fun inspectCachedSubscriptionDns(groupId: Long): ClashDnsCandidates.Profile? {
+        if (groupId <= 0L) return null
+        val cached = SubscriptionConfigStore.read(groupId) ?: return null
+        val parsed = ClashDnsCandidates.parseOrScanInteractive(cached.content)
+        return parsed.takeIf { it.hasDns && it.rows.any { row -> row.selectable != null } }
+    }
 
     /**
-     * Read the DNS section using a caller-supplied UA order.
+     * Read the DNS section using a caller-supplied UA order and a validated [SubscriptionFetchPlan].
      *
-     * Providers gate full profiles behind specific clients: `clash-meta` may return a
-     * nodes-only body while FlClash/Clash Verge receive the complete YAML. Try each UA in
-     * turn and keep the first response that actually carries a DNS section; a nodes-only
-     * answer from one client must not hide a complete one from the next.
+     * Re-checks proxy readiness before every network attempt so a proxy drop mid-loop fails
+     * closed instead of downgrading to direct traffic.
      *
-     * @param link Subscription URL (`http://`, `https://`, or `content://`).
+     * @param fetchPlan Transport/source authorization locked when the user initiated inspection.
      * @param userAgents Ordered client identifiers; the first usable answer wins.
-     * @param forceProxy Locked proxy requirement across all UA attempts so mid-loop VPN drops fail closed.
      * @param customUserAgent Optional group custom UA tried first when non-blank.
      * @param groupId Optional group ID used to cache complete downloaded profiles locally.
      * @param preferCached When `true`, returns selectable DNS candidates from the locally cached
@@ -269,28 +474,24 @@ object RawUpdater : GroupUpdater() {
      * @throws Exception if every HTTP attempt failed with a network/TLS/HTTP error.
      */
     internal suspend fun inspectSubscriptionDns(
-        link: String,
-        userAgents: List<String>,
-        forceProxy: Boolean = DataStore.serviceState.connected,
+        fetchPlan: SubscriptionFetchPlan,
+        userAgents: List<String> = DNS_CANDIDATE_USER_AGENTS,
         customUserAgent: String? = null,
         groupId: Long = 0L,
         preferCached: Boolean = false,
+        awaitReady: suspend () -> Boolean = io.nekohasekai.sagernet.bg.ServiceStateObserver::awaitReadyForRequest,
     ): ClashDnsCandidates.Profile {
         currentCoroutineContext().ensureActive()
         if (preferCached && groupId > 0L) {
-            SubscriptionConfigStore.read(groupId)?.let { cached ->
-                val parsedCached = ClashDnsCandidates.parseOrScanInteractive(cached.content)
-                if (parsedCached.hasDns && parsedCached.rows.any { it.selectable != null }) {
-                    return parsedCached
-                }
-            }
+            inspectCachedSubscriptionDns(groupId)?.let { return it }
         }
+        val link = fetchPlan.link.trim()
         val preInspectToken = if (groupId > 0L) {
             SubscriptionConfigStore.snapshotToken(groupId)
         } else {
             null
         }
-        if (link.startsWith("content://")) {
+        if (link.startsWith("content://", ignoreCase = true)) {
             val content = readSubscriptionFile(link)
             commitCoordinator.seedInspectionCacheIfEmpty(
                 store = SubscriptionConfigStore.fileStore,
@@ -310,6 +511,7 @@ object RawUpdater : GroupUpdater() {
         var lastError: Exception? = null
         for (userAgent in effectiveUserAgents) {
             currentCoroutineContext().ensureActive()
+            val forceProxy = fetchPlan.forceProxyForDownload(awaitReady)
             var downloadedBody: String? = null
             val profile = try {
                 withSubscriptionResponse(link, userAgent, forceProxy) { response ->
@@ -352,13 +554,13 @@ object RawUpdater : GroupUpdater() {
      * @return Pair of `(rawConfigText, winningUserAgent)`.
      */
     internal suspend fun fetchSubscriptionConfigText(
-        link: String,
+        fetchPlan: SubscriptionFetchPlan,
         userAgents: List<String> = DNS_CANDIDATE_USER_AGENTS,
-        forceProxy: Boolean = DataStore.serviceState.connected,
         customUserAgent: String? = null,
     ): Pair<String, String> {
         currentCoroutineContext().ensureActive()
-        if (link.startsWith("content://")) {
+        val link = fetchPlan.link.trim()
+        if (link.startsWith("content://", ignoreCase = true)) {
             return readSubscriptionFile(link) to "content-uri"
         }
         require(link.startsWith("http://", true) || link.startsWith("https://", true))
@@ -374,6 +576,9 @@ object RawUpdater : GroupUpdater() {
         var lastError: Exception? = null
         for (userAgent in effectiveUserAgents) {
             currentCoroutineContext().ensureActive()
+            val forceProxy = fetchPlan.forceProxyForDownload(
+                io.nekohasekai.sagernet.bg.ServiceStateObserver::awaitReadyForRequest,
+            )
             try {
                 val candidateBody = withSubscriptionResponse(link, userAgent, forceProxy) { response ->
                     readBoundedResponseText(response)
@@ -455,7 +660,8 @@ object RawUpdater : GroupUpdater() {
         proxyGroup: ProxyGroup,
         subscription: SubscriptionBean,
         userInterface: GroupManager.Interface?,
-        byUser: Boolean
+        byUser: Boolean,
+        fetchPlan: SubscriptionFetchPlan,
     ) {
         // Capture pre-download edit revision token once up front so local-edit evaluation and
         // post-download CAS compare the exact same snapshot without a TOCTOU window.
@@ -475,7 +681,10 @@ object RawUpdater : GroupUpdater() {
                 return
             }
         }
-        val link = subscription.link.orEmpty()
+        check(fetchPlan.matches(subscription.link.orEmpty(), subscription.updateWhenConnectedOnly == true)) {
+            "Subscription source or transport policy changed; retry the update"
+        }
+        val link = fetchPlan.link.trim()
         val requireAdoptedDns = proxyGroup.requiresNodeDnsAdoption()
         var adoptedNodeDnsCandidate: List<String> = emptyList()
         var proxies: List<AbstractBean>
@@ -486,7 +695,7 @@ object RawUpdater : GroupUpdater() {
             this.link = subscription.link
         }
 
-        if (link.startsWith("content://")) {
+        if (link.startsWith("content://", ignoreCase = true)) {
             val contentText = try {
                 readSubscriptionFile(link)
             } catch (e: CancellationException) {
@@ -534,10 +743,11 @@ object RawUpdater : GroupUpdater() {
             var lastDisposition = ""
             proxies = emptyList()
 
-            val forceProxy = io.nekohasekai.sagernet.bg.ServiceStateObserver.awaitReadyForRequest() ||
-                (!byUser && subscription.updateWhenConnectedOnly == true)
-
             for (candidate in candidateUserAgents) {
+                currentCoroutineContext().ensureActive()
+                val forceProxy = fetchPlan.forceProxyForDownload(
+                    io.nekohasekai.sagernet.bg.ServiceStateObserver::awaitReadyForRequest,
+                )
                 try {
                     val accepted = withSubscriptionResponse(link, candidate, forceProxy) { response ->
                         val responseText = readBoundedResponseText(response)
@@ -838,11 +1048,17 @@ object RawUpdater : GroupUpdater() {
             }
             if (toUpdate.isNotEmpty()) {
                 SagerDatabase.proxyDao.updateProxy(toUpdate)
+                for (updatedEnt in toUpdate) {
+                    if (io.nekohasekai.sagernet.database.ChainProxySnapshotStore.lookupName(updatedEnt.id, hideAddress = false) != null) {
+                        io.nekohasekai.sagernet.database.ChainProxySnapshotStore.remember(updatedEnt.id, updatedEnt.displayName())
+                    }
+                }
             }
             for ((proxyId, newOrder) in toReorderOnly) {
                 SagerDatabase.proxyDao.updateUserOrder(proxyId, newOrder)
             }
             if (toDelete.isNotEmpty()) {
+                io.nekohasekai.sagernet.database.ChainProxySnapshotStore.captureReferencedBeforeDelete(toDelete)
                 SagerDatabase.proxyDao.deleteProxy(toDelete)
             }
 
@@ -858,7 +1074,6 @@ object RawUpdater : GroupUpdater() {
             }
 
             SagerDatabase.groupDao.updateGroup(mergedGroup)
-            commitDisk()
 
             TxCommitData(
                 mergedGroup = mergedGroup,
@@ -876,6 +1091,9 @@ object RawUpdater : GroupUpdater() {
                 deletedIds = deletedIds,
             )
         } ?: return null
+
+        // Persist disk snapshot only after SQLite transaction commits cleanly so a rollback never leaves stale disk state.
+        commitDisk()
 
         return SubscriptionCommitOutcome(
             committedCount = proxies.size,
@@ -950,6 +1168,22 @@ object RawUpdater : GroupUpdater() {
 
     suspend fun parseRaw(text: String, fileName: String = ""): List<AbstractBean>? =
         parseRaw(text, fileName, forSubscription = false)
+
+    /**
+     * Single choke-point parser for untrusted external UI imports (clipboard, file/ZIP,
+     * QR scanner, ACTION_SEND). Keeps manual multi-line tolerance and subscription-link
+     * detection while rejecting full sing-box root configs, Neko plugin beans, host-keyless
+     * SSH nodes, custom JSON overrides, and local filesystem path options.
+     */
+    suspend fun parseExternalImport(text: String, fileName: String = ""): List<AbstractBean>? =
+        parseRaw(text, fileName, forSubscription = false)?.let(::sanitizeUntrustedBeans)
+
+    /**
+     * Single choke-point parser for untrusted external deep-link / share URI imports
+     * (e.g. BROWSABLE `sn://` links).
+     */
+    suspend fun parseExternalProxies(text: String): List<AbstractBean> =
+        sanitizeUntrustedBeans(parseProxies(text, forSubscription = false))
 
     /** Only the explicit node resolver or a proven listener mirror set is eligible. */
     internal fun extractClashProxyServerNameservers(text: String): List<String> = ClashDnsCandidates.parse(text).auto
@@ -2228,23 +2462,17 @@ object RawUpdater : GroupUpdater() {
         return beans
     }
 
-    private fun sanitizeSingBoxOutboundJsonObject(entry: com.google.gson.JsonObject, forSubscription: Boolean): com.google.gson.JsonObject {
+    private fun sanitizeSingBoxOutboundJsonObject(entry: com.google.gson.JsonObject, forSubscription: Boolean): com.google.gson.JsonObject? {
         if (!forSubscription) return entry
-        val copy = entry.deepCopy()
-        for (field in SUBSCRIPTION_STRIPPED_OUTBOUND_FIELDS) {
-            copy.remove(field)
-        }
-        stripSubscriptionFilePathFields(copy)
-        return copy
+        return sanitizeUntrustedSingBoxOutbound(entry)
     }
 
-    private fun sanitizeSingBoxOutboundOrgJson(entry: JSONObject, forSubscription: Boolean): JSONObject {
+    private fun sanitizeSingBoxOutboundOrgJson(entry: JSONObject, forSubscription: Boolean): JSONObject? {
         if (!forSubscription) return entry
-        val copy = JSONObject(entry.toString())
-        for (field in SUBSCRIPTION_STRIPPED_OUTBOUND_FIELDS) {
-            copy.remove(field)
-        }
-        return copy
+        val parsed = runCatching { com.google.gson.JsonParser.parseString(entry.toString()) }.getOrNull()
+        if (parsed == null || !parsed.isJsonObject) return null
+        val safe = sanitizeUntrustedSingBoxOutbound(parsed.asJsonObject) ?: return null
+        return JSONObject(safe.toString())
     }
 
     internal fun parseSingBoxJsonOutboundsAndEndpoints(
@@ -2261,32 +2489,52 @@ object RawUpdater : GroupUpdater() {
         obj.get("outbounds")?.takeIf { it.isJsonArray }?.asJsonArray?.forEach { item ->
             if (!item.isJsonObject) return@forEach
             val entry = item.asJsonObject
-            val ty = entry.get("type")?.takeIf { it.isJsonPrimitive }?.asString?.lowercase()
+            val ty = findCaseFoldedJsonPrimitiveString(entry, "type")?.lowercase(java.util.Locale.ROOT)?.trim()
             if (!ty.isNullOrBlank() && ty !in EXCLUDED_SINGBOX_OUTBOUND_TYPES) {
-                val safeEntry = sanitizeSingBoxOutboundJsonObject(entry, forSubscription)
+                val safeEntry = sanitizeSingBoxOutboundJsonObject(entry, forSubscription) ?: return@forEach
                 results.add(ConfigBean().apply {
                     applyDefaultValues()
                     type = 1
                     config = prettyGson.toJson(safeEntry)
-                    name = entry.get("tag")?.takeIf { it.isJsonPrimitive }?.asString
+                    name = findCaseFoldedJsonPrimitiveString(entry, "tag")
                 })
             }
         }
         obj.get("endpoints")?.takeIf { it.isJsonArray }?.asJsonArray?.forEach { item ->
             if (!item.isJsonObject) return@forEach
             val entry = item.asJsonObject
-            val ty = entry.get("type")?.takeIf { it.isJsonPrimitive }?.asString?.lowercase()
+            val ty = findCaseFoldedJsonPrimitiveString(entry, "type")?.lowercase(java.util.Locale.ROOT)?.trim()
             if (ty == "wireguard" || ty == "tailscale") {
-                val safeEntry = sanitizeSingBoxOutboundJsonObject(entry, forSubscription)
+                val safeEntry = sanitizeSingBoxOutboundJsonObject(entry, forSubscription) ?: return@forEach
                 results.add(ConfigBean().apply {
                     applyDefaultValues()
                     type = 1
                     config = prettyGson.toJson(safeEntry)
-                    name = entry.get("tag")?.takeIf { it.isJsonPrimitive }?.asString
+                    name = findCaseFoldedJsonPrimitiveString(entry, "tag")
                 })
             }
         }
         return results
+    }
+
+    private fun findCaseFoldedOrgJsonString(obj: JSONObject, targetLowerKey: String): String? {
+        val it = obj.keys()
+        while (it.hasNext()) {
+            val k = it.next()
+            if (foldGoJsonKey(k) == targetLowerKey) {
+                val v = obj.opt(k)
+                if (v is String) return v
+            }
+        }
+        return null
+    }
+
+    private fun hasCaseFoldedOrgJsonKey(obj: JSONObject, targetLowerKey: String): Boolean {
+        val it = obj.keys()
+        while (it.hasNext()) {
+            if (foldGoJsonKey(it.next()) == targetLowerKey) return true
+        }
+        return false
     }
 
     fun parseJSON(json: Any): List<AbstractBean> = parseJSON(json, forSubscription = false, depth = 0)
@@ -2298,8 +2546,9 @@ object RawUpdater : GroupUpdater() {
         val proxies = ArrayList<AbstractBean>()
 
         if (json is JSONObject) {
-            val declaredType = json.getStr("type")?.lowercase()
-            val hasSingBoxPort = json.has("server_port") || json.has("server_ports")
+            val declaredType = findCaseFoldedOrgJsonString(json, "type")?.lowercase(java.util.Locale.ROOT)?.trim()
+            val hasSingBoxServer = hasCaseFoldedOrgJsonKey(json, "server")
+            val hasSingBoxPort = hasCaseFoldedOrgJsonKey(json, "server_port") || hasCaseFoldedOrgJsonKey(json, "server_ports")
             when {
                 json.has("servers") && json.optJSONArray("servers") != null -> {
                     // SIP008 Shadowsocks subscription format
@@ -2348,41 +2597,41 @@ object RawUpdater : GroupUpdater() {
                     json.optJSONArray("outbounds")
                         ?.filterIsInstance<JSONObject>()
                         ?.forEach { obj ->
-                            val ty = obj.getStr("type")?.lowercase()
+                            val ty = findCaseFoldedOrgJsonString(obj, "type")?.lowercase(java.util.Locale.ROOT)?.trim()
                             if (!ty.isNullOrBlank() && ty !in EXCLUDED_SINGBOX_OUTBOUND_TYPES) {
-                                val safeObj = sanitizeSingBoxOutboundOrgJson(obj, forSubscription)
+                                val safeObj = sanitizeSingBoxOutboundOrgJson(obj, forSubscription) ?: return@forEach
                                 results.add(ConfigBean().apply {
                                     applyDefaultValues()
                                     type = 1
                                     config = safeObj.toStringPretty()
-                                    name = obj.getStr("tag")
+                                    name = findCaseFoldedOrgJsonString(obj, "tag")
                                 })
                             }
                         }
                     json.optJSONArray("endpoints")
                         ?.filterIsInstance<JSONObject>()
                         ?.forEach { obj ->
-                            val ty = obj.getStr("type")?.lowercase()
+                            val ty = findCaseFoldedOrgJsonString(obj, "type")?.lowercase(java.util.Locale.ROOT)?.trim()
                             if (ty == "wireguard" || ty == "tailscale") {
-                                val safeObj = sanitizeSingBoxOutboundOrgJson(obj, forSubscription)
+                                val safeObj = sanitizeSingBoxOutboundOrgJson(obj, forSubscription) ?: return@forEach
                                 results.add(ConfigBean().apply {
                                     applyDefaultValues()
                                     type = 1
                                     config = safeObj.toStringPretty()
-                                    name = obj.getStr("tag")
+                                    name = findCaseFoldedOrgJsonString(obj, "tag")
                                 })
                             }
                         }
                     return results
                 }
 
-                json.has("server") && hasSingBoxPort -> {
+                hasSingBoxServer && hasSingBoxPort -> {
                     if (declaredType != null && declaredType !in EXCLUDED_SINGBOX_OUTBOUND_TYPES) {
-                        val safeObj = sanitizeSingBoxOutboundOrgJson(json, forSubscription)
+                        val safeObj = sanitizeSingBoxOutboundOrgJson(json, forSubscription) ?: return emptyList()
                         return listOf(ConfigBean().applyDefaultValues().apply {
                             type = 1
                             config = safeObj.toStringPretty()
-                            name = json.getStr("tag")
+                            name = findCaseFoldedOrgJsonString(json, "tag")
                         })
                     }
                 }
@@ -2443,34 +2692,89 @@ internal fun reconcileSubscriptionProxies(
     // Secondary match by unique subscription endpoint fingerprint (ignoring local custom JSON
     // overrides) so simple provider renames preserve profile IDs, custom JSON, and references.
     val unmatchedNewNames = nameMap.keys.filter { it !in toReplace }
+    val slotMatchedNames = HashSet<String>()
     val toDelete = ArrayList<ProxyEntity>()
     if (unmatchedOld.isNotEmpty() && unmatchedNewNames.isNotEmpty()) {
-        val oldByFp = HashMap<String, MutableList<ProxyEntity>>()
-        for (oldEnt in unmatchedOld) {
-            val fp = oldEnt.subscriptionEndpointFingerprint()
-            if (fp.isNotEmpty()) {
-                oldByFp.getOrPut(fp) { ArrayList() }.add(oldEnt)
-            }
-        }
-        val newByFp = HashMap<String, MutableList<String>>()
-        for (newName in unmatchedNewNames) {
-            val bean = nameMap[newName] ?: continue
-            val probe = ProxyEntity(groupId = groupId).apply { putBean(bean) }
-            val fp = probe.subscriptionEndpointFingerprint()
-            if (fp.isNotEmpty()) {
-                newByFp.getOrPut(fp) { ArrayList() }.add(newName)
-            }
-        }
         val matchedOldIds = HashSet<Long>()
-        for ((fp, oldList) in oldByFp) {
-            val newList = newByFp[fp]
-            if (oldList.size == 1 && newList != null && newList.size == 1) {
-                val oldEnt = oldList[0]
-                val newName = newList[0]
-                toReplace[newName] = oldEnt
-                matchedOldIds.add(oldEnt.id)
+        val matchedNewNames = HashSet<String>()
+
+        fun matchUniqueByKey(
+            oldCandidates: List<ProxyEntity>,
+            newCandidates: List<String>,
+            keyOfOld: (ProxyEntity) -> String?,
+            keyOfNew: (String, AbstractBean) -> String?,
+            isSlotMatch: Boolean,
+        ) {
+            val oldByKey = HashMap<String, MutableList<ProxyEntity>>()
+            for (oldEnt in oldCandidates) {
+                val key = keyOfOld(oldEnt) ?: continue
+                if (key.isNotEmpty()) {
+                    oldByKey.getOrPut(key) { ArrayList() }.add(oldEnt)
+                }
+            }
+            val newByKey = HashMap<String, MutableList<String>>()
+            for (newName in newCandidates) {
+                val bean = nameMap[newName] ?: continue
+                val key = keyOfNew(newName, bean) ?: continue
+                if (key.isNotEmpty()) {
+                    newByKey.getOrPut(key) { ArrayList() }.add(newName)
+                }
+            }
+            for ((key, oldList) in oldByKey) {
+                val newList = newByKey[key]
+                if (oldList.size == 1 && newList != null && newList.size == 1) {
+                    val oldEnt = oldList[0]
+                    val newName = newList[0]
+                    toReplace[newName] = oldEnt
+                    matchedOldIds.add(oldEnt.id)
+                    matchedNewNames.add(newName)
+                    if (isSlotMatch) {
+                        slotMatchedNames.add(newName)
+                    }
+                }
             }
         }
+
+        // Pass 2: unique subscription endpoint fingerprint.
+        matchUniqueByKey(
+            oldCandidates = unmatchedOld,
+            newCandidates = unmatchedNewNames,
+            keyOfOld = { it.subscriptionEndpointFingerprint().takeIf(String::isNotEmpty) },
+            keyOfNew = { _, bean ->
+                ProxyEntity(groupId = groupId).apply { putBean(bean) }
+                    .subscriptionEndpointFingerprint()
+                    .takeIf(String::isNotEmpty)
+            },
+            isSlotMatch = false,
+        )
+
+        // Pass 3A: unique normalized stem (strips flags and multiplier labels) when a provider
+        // both rotates entry address and tweaks decorative suffixes.
+        val remOld3A = unmatchedOld.filter { it.id !in matchedOldIds }
+        val remNew3A = unmatchedNewNames.filter { it !in matchedNewNames }
+        if (remOld3A.isNotEmpty() && remNew3A.isNotEmpty()) {
+            matchUniqueByKey(
+                oldCandidates = remOld3A,
+                newCandidates = remNew3A,
+                keyOfOld = { normalizeSubscriptionStemKey(it.displayName()) },
+                keyOfNew = { newName, _ -> normalizeSubscriptionStemKey(newName) },
+                isSlotMatch = true,
+            )
+        }
+
+        // Pass 3B: unique canonical leading region + numeric slot (e.g. HK03-S1 -> HK03-GTM).
+        val remOld3B = unmatchedOld.filter { it.id !in matchedOldIds }
+        val remNew3B = unmatchedNewNames.filter { it !in matchedNewNames }
+        if (remOld3B.isNotEmpty() && remNew3B.isNotEmpty()) {
+            matchUniqueByKey(
+                oldCandidates = remOld3B,
+                newCandidates = remNew3B,
+                keyOfOld = { extractCanonicalRegionSlotKey(it.displayName()) },
+                keyOfNew = { newName, _ -> extractCanonicalRegionSlotKey(newName) },
+                isSlotMatch = true,
+            )
+        }
+
         for (oldEnt in unmatchedOld) {
             if (oldEnt.id !in matchedOldIds) {
                 toDelete.add(oldEnt)
@@ -2497,8 +2801,11 @@ internal fun reconcileSubscriptionProxies(
             val entity = toReplace[name]!!
             val existsBean = entity.requireBean()
             val previousName = entity.displayName()
-            bean.customOutboundJson = existsBean.customOutboundJson
-            bean.customConfigJson = existsBean.customConfigJson
+            val preserveCustomJson = name !in slotMatchedNames || existsBean.javaClass == bean.javaClass
+            if (preserveCustomJson) {
+                bean.customOutboundJson = existsBean.customOutboundJson
+                bean.customConfigJson = existsBean.customConfigJson
+            }
             when {
                 existsBean != bean || previousName != name || existsBean.name != bean.name -> {
                     changed++
@@ -2542,4 +2849,101 @@ internal fun reconcileSubscriptionProxies(
         deletedIds = deletedIds,
         changed = changed,
     )
+}
+
+private val SUBSCRIPTION_BANNER_KEYWORDS = listOf(
+    "剩余流量",
+    "距离下次",
+    "套餐到期",
+    "过期时间",
+    "到期",
+    "重置",
+    "官网",
+    "网址",
+    "群组",
+    "公告",
+    "traffic",
+    "expire",
+    "reset",
+)
+
+private fun stripRegionalFlagsAndJoiners(input: String): String {
+    val sb = StringBuilder(input.length)
+    var i = 0
+    while (i < input.length) {
+        val cp = Character.codePointAt(input, i)
+        if (cp in 0x1F1E6..0x1F1FF || cp == 0xFE0F || cp == 0x200D || cp == 0x20E3) {
+            sb.append(' ')
+        } else {
+            sb.appendCodePoint(cp)
+        }
+        i += Character.charCount(cp)
+    }
+    return sb.toString()
+}
+
+private val RATE_MULTIPLIER_REGEX = Regex(
+    """(?i)(?:(?<=^)|(?<=[\s|\[\]()\-_×*]))(?:\d+(?:\.\d+)?\s*[xX×]|[xX×]\s*\d+(?:\.\d+)?|倍率\s*\d+(?:\.\d+)?)(?=$|[\s|\[\]()\-_])"""
+)
+private val STEM_SEPARATOR_REGEX = Regex("""[\s|\[\]()【】]+""")
+private val LEADING_SLOT_NOISE_REGEX = Regex("""^[\s|\[\]()【】\-_•·.:：/]+""")
+private val IPV6_MARKER_REGEX = Regex("""(?i)(?:^|[^a-z0-9])(ipv6|v6)(?=$|[^a-z0-9])""")
+
+private val REGION_SLOT_TOKENS: List<Pair<Regex, String>> = listOf(
+    Regex("""^(?i)(hong\s*kong|香港|hk|港)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "hk",
+    Regex("""^(?i)(taiwan|台湾|臺灣|tw|台)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "tw",
+    Regex("""^(?i)(singapore|新加坡|狮城|sg|新)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "sg",
+    Regex("""^(?i)(japan|日本|东京|大阪|jp|日)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "jp",
+    Regex("""^(?i)(united\s*states|america|usa|美国|美國|us|美)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "us",
+    Regex("""^(?i)(britain|england|london|英国|英國|uk|gb|英)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "uk",
+    Regex("""^(?i)(korea|seoul|韩国|韓國|kr|韩)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "kr",
+    Regex("""^(?i)(germany|frankfurt|德国|德國|de|德)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "de",
+    Regex("""^(?i)(france|paris|法国|法國|fr|法)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "fr",
+    Regex("""^(?i)(netherlands|amsterdam|荷兰|荷蘭|nl|荷)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "nl",
+    Regex("""^(?i)(canada|toronto|vancouver|加拿大|ca|加)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "ca",
+    Regex("""^(?i)(australia|sydney|澳大利亚|澳洲|au|澳)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "au",
+    Regex("""^(?i)(india|mumbai|印度|in)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "in",
+    Regex("""^(?i)(russia|moscow|俄罗斯|俄羅斯|ru|俄)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "ru",
+    Regex("""^(?i)(turkiye|turkey|istanbul|土耳其|tr)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "tr",
+    Regex("""^(?i)(malaysia|kuala\s*lumpur|马来西亚|馬來西亞|my)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "my",
+    Regex("""^(?i)(thailand|bangkok|泰国|泰國|th)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "th",
+    Regex("""^(?i)(vietnam|越南|vn)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "vn",
+    Regex("""^(?i)(philippines|菲律宾|菲律賓|ph)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "ph",
+    Regex("""^(?i)(indonesia|印度尼西亚|印尼|id)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "id",
+    Regex("""^(?i)(brazil|巴西|br)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "br",
+    Regex("""^(?i)(argentina|阿根廷|ar)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "ar",
+    Regex("""^(?i)(switzerland|zurich|瑞士|ch)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "ch",
+    Regex("""^(?i)(sweden|stockholm|瑞典|se)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "se",
+    Regex("""^(?i)(italy|milan|意大利|義大利|it)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "it",
+    Regex("""^(?i)(spain|madrid|西班牙|es)(?:\s*[-_]?\s*0*(\d{1,3}))(?![0-9A-Za-z])""") to "es",
+)
+
+internal fun isSubscriptionBannerTitle(name: String): Boolean {
+    val lower = name.lowercase()
+    return SUBSCRIPTION_BANNER_KEYWORDS.any { keyword -> lower.contains(keyword) }
+}
+
+internal fun normalizeSubscriptionStemKey(name: String): String? {
+    if (isSubscriptionBannerTitle(name)) return null
+    val cleaned = stripRegionalFlagsAndJoiners(name)
+        .let { RATE_MULTIPLIER_REGEX.replace(it, " ") }
+        .let { STEM_SEPARATOR_REGEX.replace(it, "-") }
+        .trim('-', '_')
+        .lowercase()
+    return cleaned.takeIf { it.length >= 3 }
+}
+
+internal fun extractCanonicalRegionSlotKey(name: String): String? {
+    if (isSubscriptionBannerTitle(name)) return null
+    val stripped = stripRegionalFlagsAndJoiners(name)
+        .let { LEADING_SLOT_NOISE_REGEX.replace(it, "") }
+    val ipv6Suffix = if (IPV6_MARKER_REGEX.containsMatchIn(stripped)) ":v6" else ""
+    for ((pattern, region) in REGION_SLOT_TOKENS) {
+        val match = pattern.find(stripped) ?: continue
+        val slotNum = match.groupValues.getOrNull(2)?.toIntOrNull() ?: continue
+        if (slotNum > 0) {
+            return "$region#$slotNum$ipv6Suffix"
+        }
+    }
+    return null
 }

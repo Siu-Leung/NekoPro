@@ -65,6 +65,7 @@ func Dial(ctx context.Context, rawConn net.Conn, cfg ClientConfig) (*Conn, error
 		Fingerprint:    cfg.Fingerprint,
 		NameCertVerify: cfg.NameCertVerify,
 		CustomCA:       cfg.CustomCA,
+		CustomCAOnly:   cfg.CustomCAOnly,
 		Certificate:    cfg.Certificate,
 		PrivateKey:     cfg.PrivateKey,
 	})

@@ -300,6 +300,21 @@ func (s *SpeedTestSession) Start() error {
 			}
 			return
 		}
+		s.access.RLock()
+		closedAfterStart := s.closed
+		s.access.RUnlock()
+		if closedAfterStart || (s.ctx != nil && s.ctx.Err() != nil) {
+			defer s.signalDone()
+			err := errors.New("speed-test session is closed")
+			if !closedAfterStart && s.ctx != nil && s.ctx.Err() != nil {
+				err = s.ctx.Err()
+			}
+			s.finish(nil, err)
+			if s.box != nil {
+				_ = s.box.Close()
+			}
+			return
+		}
 		s.run()
 	}()
 	return nil
@@ -499,6 +514,7 @@ func (s *SpeedTestSession) Close() error {
 				// the caller forever waiting on a lifecycle goroutine that still holds
 				// the box mutex. Leave teardown to that goroutine when it unblocks.
 				s.closeErr = errors.New("speed-test session close timed out waiting for box startup/teardown")
+				s.finish(nil, s.closeErr)
 				s.signalDone()
 				return
 			}
@@ -558,11 +574,10 @@ func wrapSpeedTestDialer(dialer speedTestDialer, config speedTestConfig) speedTe
 			}
 			targets := make([]string, 0, len(addrs))
 			for _, addr := range addrs {
-				unmapped := addr.Unmap()
-				if isForbiddenRedirectAddr(unmapped) {
-					return nil, fmt.Errorf("%w: speed-test host %q resolved to non-public IP %s", errUnsafeRedirect, host, unmapped)
+				if isForbiddenRedirectAddr(addr) {
+					return nil, fmt.Errorf("%w: speed-test host %q resolved to non-public IP %s", errUnsafeRedirect, host, addr)
 				}
-				targets = append(targets, net.JoinHostPort(unmapped.String(), port))
+				targets = append(targets, net.JoinHostPort(addr.Unmap().String(), port))
 			}
 			var lastErr error
 			for _, target := range targets {
@@ -911,10 +926,10 @@ func isSameURLAuthority(candidateURL string, discoveryURL string) bool {
 	}
 	candParsed, err1 := url.Parse(strings.TrimSpace(candidateURL))
 	discParsed, err2 := url.Parse(strings.TrimSpace(discoveryURL))
-	if err1 != nil || err2 != nil || candParsed.Host == "" || discParsed.Host == "" {
+	if err1 != nil || err2 != nil {
 		return false
 	}
-	return strings.EqualFold(candParsed.Host, discParsed.Host)
+	return sameNormalizedOrigin(candParsed, discParsed)
 }
 
 func validateSpeedTestCandidateURL(candidateURL string, discoveryURL string) error {

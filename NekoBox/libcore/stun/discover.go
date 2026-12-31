@@ -16,7 +16,9 @@ package stun
 
 import (
 	"errors"
+	"libcore/netsafe"
 	"net"
+	"net/netip"
 )
 
 // Follow RFC 3489 and RFC 5389.
@@ -194,19 +196,11 @@ func (c *Client) discover(conn net.PacketConn, addr *net.UDPAddr) (_ NATType, _ 
 }
 
 func isPublicSTUNIP(ip net.IP) bool {
-	if ip == nil {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
 		return false
 	}
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
-		return false
-	}
-	if ip4 := ip.To4(); ip4 != nil {
-		// Reject 0.0.0.0/8, CGNAT 100.64.0.0/10, FakeIP/benchmark 198.18.0.0/15, and multicast/reserved/broadcast 224.0.0.0/3.
-		if ip4[0] == 0 || ip4[0] >= 224 || (ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127) || (ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19)) {
-			return false
-		}
-	}
-	return true
+	return netsafe.IsPublicUnicast(addr)
 }
 
 func validateFollowupSTUNAddr(initial, followup *net.UDPAddr) error {

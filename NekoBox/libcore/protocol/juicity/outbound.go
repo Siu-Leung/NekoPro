@@ -46,6 +46,7 @@ func RegisterOutbound(registry *outbound.Registry) {
 
 var (
 	_ adapter.Outbound                = (*Outbound)(nil)
+	_ adapter.OutboundWithMultiplex   = (*Outbound)(nil)
 	_ adapter.Lifecycle               = (*Outbound)(nil)
 	_ adapter.InterfaceUpdateListener = (*Outbound)(nil)
 	_ adapter.IdleConnectionKeeper    = (*Outbound)(nil)
@@ -55,6 +56,10 @@ type Outbound struct {
 	outbound.Adapter
 	logger logger.ContextLogger
 	client *juicity.Client
+}
+
+func (o *Outbound) MultiplexEnabled() bool {
+	return true
 }
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options JuicityOutboundOptions) (adapter.Outbound, error) {

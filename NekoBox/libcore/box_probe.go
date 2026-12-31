@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"libcore/device"
+	"libcore/netsafe"
 	"net"
 	"net/http"
 	"net/netip"
@@ -229,6 +230,9 @@ func (b *BoxInstance) LookupDomainWithTag(domain string, transportTag string, ti
 	if cleanDomain == "" {
 		return "", errors.New("empty domain")
 	}
+	if strings.Contains(cleanDomain, "%") {
+		return "", errors.New("unusable literal address")
+	}
 	if literal, parseErr := netip.ParseAddr(strings.Trim(cleanDomain, "[]")); parseErr == nil {
 		if isUsableLiteralAddr(literal) {
 			return literal.Unmap().String(), nil
@@ -317,7 +321,7 @@ func normalizeProbeMaxBytes(maxBytes int64) int64 {
 }
 
 func isUsableLiteralAddr(addr netip.Addr) bool {
-	if !addr.IsValid() || addr.IsUnspecified() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() {
+	if !addr.IsValid() || addr.Zone() != "" || addr.IsUnspecified() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() {
 		return false
 	}
 	unmapped := addr.Unmap()
@@ -332,7 +336,14 @@ func isUsableLiteralAddr(addr netip.Addr) bool {
 		}
 		return true
 	}
-	return true
+	if v4, ok := netsafe.EmbeddedIPv4(unmapped); ok {
+		return isUsableLiteralAddr(v4)
+	}
+	// Reject deprecated/discard-only IPv6 prefixes while still allowing Tailscale/LAN ULA literals.
+	if unmapped.IsPrivate() {
+		return true
+	}
+	return netsafe.IsPublicUnicast(unmapped)
 }
 
 func isUsableResolvedAddr(addr netip.Addr) bool {
@@ -350,6 +361,9 @@ func isUsableResolvedAddr(addr netip.Addr) bool {
 
 func isPrivateOrCGNATAddr(addr netip.Addr) bool {
 	unmapped := addr.Unmap()
+	if v4, ok := netsafe.EmbeddedIPv4(unmapped); ok {
+		return isPrivateOrCGNATAddr(v4)
+	}
 	if unmapped.IsPrivate() {
 		return true
 	}
@@ -369,6 +383,9 @@ func isPrivateOrCGNATAddr(addr netip.Addr) bool {
 func selectBestResolvedAddr(addrs []netip.Addr) (netip.Addr, bool) {
 	var firstPrivateFallback netip.Addr
 	for _, addr := range addrs {
+		if !addr.IsValid() || addr.Zone() != "" {
+			continue
+		}
 		unmapped := addr.Unmap()
 		if !isUsableResolvedAddr(unmapped) {
 			continue

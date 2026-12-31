@@ -16,6 +16,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/dialer"
+	"github.com/sagernet/sing-box/common/releaseconn"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -41,6 +42,7 @@ var (
 
 type Outbound struct {
 	outbound.Adapter
+	ctx               context.Context
 	logger            logger.ContextLogger
 	dialer            N.Dialer
 	serverAddr        M.Socksaddr
@@ -53,11 +55,13 @@ type Outbound struct {
 	clientVersion     string
 	authMethod        []ssh.AuthMethod
 	clientAccess      sync.Mutex
-	connecting        chan struct{}
+	connecting        *sshHandshake
 	cancelHandshake   context.CancelFunc
 	closed            bool
 	clientConn        net.Conn
 	client            *ssh.Client
+	clientAttempt     *sshHandshake
+	clientKeepSession bool
 	streams           int
 	closeIdle         bool
 }
@@ -69,6 +73,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	}
 	outbound := &Outbound{
 		Adapter:           outbound.NewAdapterWithDialerOptions(C.TypeSSH, tag, []string{N.NetworkTCP}, options.DialerOptions),
+		ctx:               ctx,
 		logger:            logger,
 		dialer:            outboundDialer,
 		serverAddr:        options.ServerOptions.Build(),
@@ -123,6 +128,9 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 			outbound.hostKey = append(outbound.hostKey, key)
 		}
 	}
+	if len(outbound.hostKey) == 0 {
+		return nil, E.New("ssh outbound requires at least one host_key")
+	}
 	return outbound, nil
 }
 
@@ -136,8 +144,20 @@ func randomVersion() string {
 	return version
 }
 
+// sshHandshake is one shared handshake attempt. err, client, and waiters are
+// accessed under clientAccess.
+type sshHandshake struct {
+	done    chan struct{}
+	err     error
+	client  *ssh.Client
+	waiters int
+}
+
 func (s *Outbound) connect(ctx context.Context) (*ssh.Client, error) {
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		s.clientAccess.Lock()
 		if s.closed {
 			s.clientAccess.Unlock()
@@ -149,87 +169,141 @@ func (s *Outbound) connect(ctx context.Context) (*ssh.Client, error) {
 			s.clientAccess.Unlock()
 			return client, nil
 		}
-		if done := s.connecting; done != nil {
+		attempt := s.connecting
+		if attempt == nil {
+			// The handshake is shared by every concurrent caller, so it is bound to
+			// the outbound lifetime rather than to whichever request started it;
+			// each caller only stops waiting when its own ctx is done.
+			attempt = &sshHandshake{done: make(chan struct{}), waiters: 1}
+			dialCtx, cancel := context.WithTimeout(s.lifetimeContext(), C.TCPTimeout)
+			s.connecting, s.cancelHandshake = attempt, cancel
 			s.clientAccess.Unlock()
-			select {
-			case <-done:
-				continue
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		}
-		done := make(chan struct{})
-		dialCtx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
-		s.connecting, s.cancelHandshake = done, cancel
-		s.clientAccess.Unlock()
-
-		client, conn, err := s.handshake(dialCtx)
-		s.clientAccess.Lock()
-		if s.connecting == done {
-			s.connecting, s.cancelHandshake = nil, nil
-			close(done)
+			go s.runHandshake(dialCtx, cancel, attempt)
 		} else {
-			err = net.ErrClosed
+			attempt.waiters++
+			s.clientAccess.Unlock()
 		}
+		select {
+		case <-attempt.done:
+			s.clientAccess.Lock()
+			attempt.waiters--
+			if attempt.waiters == 0 && s.clientAttempt == attempt {
+				s.clientAttempt = nil
+			}
+			attemptErr := attempt.err
+			if attemptErr == nil && !s.closed && s.client != nil {
+				s.streams++
+				client := s.client
+				s.clientAccess.Unlock()
+				return client, nil
+			}
+			s.clientAccess.Unlock()
+			if attemptErr != nil {
+				return nil, attemptErr
+			}
+		case <-ctx.Done():
+			var orphanConn net.Conn
+			s.clientAccess.Lock()
+			attempt.waiters--
+			if attempt.waiters == 0 && s.clientAttempt == attempt {
+				s.clientAttempt = nil
+			}
+			if s.closeIdle && !s.clientKeepSession && attempt.waiters == 0 && attempt.client != nil && s.client == attempt.client && s.streams == 0 {
+				orphanConn = s.clientConn
+				s.client, s.clientConn, s.clientAttempt, s.clientKeepSession = nil, nil, nil, false
+			}
+			s.clientAccess.Unlock()
+			if orphanConn != nil {
+				_ = common.Close(orphanConn)
+			}
+			return nil, ctx.Err()
+		}
+	}
+}
+
+func (s *Outbound) lifetimeContext() context.Context {
+	if s.ctx == nil {
+		return context.Background()
+	}
+	return s.ctx
+}
+
+func (s *Outbound) runHandshake(dialCtx context.Context, cancel context.CancelFunc, attempt *sshHandshake) {
+	client, conn, err := s.handshake(dialCtx)
+	s.clientAccess.Lock()
+	var abandonIdle bool
+	if s.connecting == attempt {
 		if err == nil {
 			err = dialCtx.Err()
 		}
-		cancel()
-		if err != nil {
-			s.clientAccess.Unlock()
-			if conn != nil {
-				_ = conn.Close()
-			}
-			return nil, err
+		if err == nil && s.closeIdle && attempt.waiters == 0 {
+			abandonIdle = true
 		}
-		s.clientConn, s.client, s.streams = conn, client, 1
+		if err == nil && !abandonIdle {
+			// Publish client before waking waiters so they claim it immediately.
+			attempt.client = client
+			s.clientConn, s.client, s.clientAttempt, s.clientKeepSession, s.streams = conn, client, attempt, false, 0
+		}
+		s.connecting, s.cancelHandshake = nil, nil
+		attempt.err = err
+		close(attempt.done)
+	} else {
+		// reset() already failed this attempt and closed done.
+		err = net.ErrClosed
+	}
+	cancel()
+	if err != nil || abandonIdle {
 		s.clientAccess.Unlock()
-		stopKeepalive := make(chan struct{})
-		go func() {
-			const keepaliveInterval = 20 * time.Second
-			const keepaliveTimeout = 10 * time.Second
-			ticker := time.NewTicker(keepaliveInterval)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-stopKeepalive:
-					return
-				case <-ticker.C:
-				}
-				probeDone := make(chan error, 1)
-				go func() {
-					_, _, probeErr := client.SendRequest("keepalive@openssh.com", true, nil)
-					probeDone <- probeErr
-				}()
-				timer := time.NewTimer(keepaliveTimeout)
-				select {
-				case <-stopKeepalive:
-					timer.Stop()
-					return
-				case probeErr := <-probeDone:
-					timer.Stop()
-					if probeErr != nil {
-						_ = conn.Close()
-						return
-					}
-				case <-timer.C:
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return
+	}
+	s.clientAccess.Unlock()
+	stopKeepalive := make(chan struct{})
+	go func() {
+		const keepaliveInterval = 20 * time.Second
+		const keepaliveTimeout = 10 * time.Second
+		ticker := time.NewTicker(keepaliveInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopKeepalive:
+				return
+			case <-ticker.C:
+			}
+			probeDone := make(chan error, 1)
+			go func() {
+				_, _, probeErr := client.SendRequest("keepalive@openssh.com", true, nil)
+				probeDone <- probeErr
+			}()
+			timer := time.NewTimer(keepaliveTimeout)
+			select {
+			case <-stopKeepalive:
+				timer.Stop()
+				return
+			case probeErr := <-probeDone:
+				timer.Stop()
+				if probeErr != nil {
 					_ = conn.Close()
 					return
 				}
+			case <-timer.C:
+				_ = conn.Close()
+				return
 			}
-		}()
-		go func() {
-			client.Wait()
-			close(stopKeepalive)
-			_ = conn.Close()
-			s.clientAccess.Lock()
-			if s.client == client {
-				s.client, s.clientConn, s.streams = nil, nil, 0
-			}
-			s.clientAccess.Unlock()
-		}()
-		return client, nil
-	}
+		}
+	}()
+	go func() {
+		client.Wait()
+		close(stopKeepalive)
+		_ = conn.Close()
+		s.clientAccess.Lock()
+		if s.client == client {
+			s.client, s.clientConn, s.clientAttempt, s.streams = nil, nil, nil, 0
+		}
+		s.clientAccess.Unlock()
+	}()
 }
 
 func (s *Outbound) handshake(ctx context.Context) (*ssh.Client, net.Conn, error) {
@@ -246,7 +320,7 @@ func (s *Outbound) handshake(ctx context.Context) (*ssh.Client, net.Conn, error)
 		HostKeyAlgorithms: s.hostKeyAlgorithms,
 		HostKeyCallback: func(hostname string, remote net.Addr, key ssh.PublicKey) error {
 			if len(s.hostKey) == 0 {
-				return nil
+				return E.New("ssh host key verification failed: no host_key configured")
 			}
 			serverKey := key.Marshal()
 			for _, hostKey := range s.hostKey {
@@ -266,7 +340,7 @@ func (s *Outbound) handshake(ctx context.Context) (*ssh.Client, net.Conn, error)
 	if len(s.kexAlgorithm) > 0 {
 		config.KeyExchanges = s.kexAlgorithm
 	}
-	clientConn, chans, reqs, err := ssh.NewClientConn(conn, s.serverAddr.Addr.String(), config)
+	clientConn, chans, reqs, err := ssh.NewClientConn(conn, s.serverAddr.String(), config)
 	if err != nil {
 		return nil, conn, E.Cause(err, "connect to ssh server")
 	}
@@ -278,11 +352,12 @@ func (s *Outbound) reset(permanent bool) error {
 	s.closed = s.closed || permanent
 	if s.connecting != nil {
 		s.cancelHandshake()
-		close(s.connecting)
+		s.connecting.err = net.ErrClosed
+		close(s.connecting.done)
 		s.connecting, s.cancelHandshake = nil, nil
 	}
 	conn := s.clientConn
-	s.client, s.clientConn, s.streams = nil, nil, 0
+	s.client, s.clientConn, s.clientAttempt, s.clientKeepSession, s.streams = nil, nil, nil, false, 0
 	s.clientAccess.Unlock()
 	return common.Close(conn)
 }
@@ -294,7 +369,7 @@ func (s *Outbound) invalidateClient(client *ssh.Client) {
 		return
 	}
 	conn := s.clientConn
-	s.client, s.clientConn, s.streams = nil, nil, 0
+	s.client, s.clientConn, s.clientAttempt, s.clientKeepSession, s.streams = nil, nil, nil, false, 0
 	s.clientAccess.Unlock()
 	_ = common.Close(conn)
 }
@@ -331,13 +406,15 @@ func (s *Outbound) SetKeepIdleConnections(keep bool) {
 
 func (s *Outbound) CloseIdleConnections() {
 	s.clientAccess.Lock()
-	if s.client == nil || s.streams > 0 {
+	if s.client == nil || s.streams > 0 || (s.clientAttempt != nil && s.clientAttempt.waiters > 0) {
 		s.clientAccess.Unlock()
 		return
 	}
 	clientConn := s.clientConn
 	s.client = nil
 	s.clientConn = nil
+	s.clientAttempt = nil
+	s.clientKeepSession = false
 	s.clientAccess.Unlock()
 	common.Close(clientConn)
 }
@@ -349,13 +426,18 @@ func (s *Outbound) releaseStream(client *ssh.Client, keepSession bool) {
 		return
 	}
 	s.streams--
-	if !s.closeIdle || keepSession || s.streams > 0 {
+	if keepSession {
+		s.clientKeepSession = true
+	}
+	if !s.closeIdle || keepSession || s.streams > 0 || (s.clientAttempt != nil && s.clientAttempt.waiters > 0) {
 		s.clientAccess.Unlock()
 		return
 	}
 	clientConn := s.clientConn
 	s.client = nil
 	s.clientConn = nil
+	s.clientAttempt = nil
+	s.clientKeepSession = false
 	s.clientAccess.Unlock()
 	common.Close(clientConn)
 }
@@ -402,6 +484,12 @@ func (c *chanConnWrapper) Close() error {
 	err := c.Conn.Close()
 	c.closeOnce.Do(c.onClose)
 	return err
+}
+
+// CloseWrite forwards the half-close to the SSH channel (sending EOF) so the
+// router keeps reading the server's response instead of closing the stream.
+func (c *chanConnWrapper) CloseWrite() error {
+	return releaseconn.CloseWrite(c.Conn, c.Close)
 }
 
 func (c *chanConnWrapper) SetDeadline(t time.Time) error {

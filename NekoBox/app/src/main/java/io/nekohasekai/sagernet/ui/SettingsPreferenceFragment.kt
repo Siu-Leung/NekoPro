@@ -35,6 +35,39 @@ internal const val MAX_LOG_BUF_SIZE_KB = 8192
 internal fun clampLogBufSizeKb(parsed: Int?): Int =
     if (parsed == null || parsed <= 0) MIN_LOG_BUF_SIZE_KB else parsed.coerceIn(MIN_LOG_BUF_SIZE_KB, MAX_LOG_BUF_SIZE_KB)
 
+private val GENERIC_SCHEME_URL_REGEX = Regex("""([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s'"`<>]+)""")
+
+private fun redactAnySchemeUrls(text: String): String =
+    GENERIC_SCHEME_URL_REGEX.replace(text) { match ->
+        val scheme = match.groupValues[1]
+        val rest = match.groupValues[2]
+        val hostPart = rest.substringBefore('/').substringBefore('?').substringBefore('#').substringAfterLast('@')
+        if (hostPart.isNotEmpty()) "$scheme$hostPart/<redacted>" else "$scheme<redacted>"
+    }
+
+internal fun validateDnsPreferenceEntries(raw: String, tag: String): String? {
+    val lines = raw.lines().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }
+    if (lines.isEmpty()) {
+        return "DNS server list cannot be empty"
+    }
+    for (entry in lines) {
+        val err = runCatching {
+            moe.matsuri.nb4a.SingBoxDnsServerParser.parse(
+                rawAddress = entry,
+                tag = tag,
+                defaultDetour = null,
+                domainResolver = "dns-local",
+            )
+        }.exceptionOrNull()
+        if (err != null) {
+            val safeEntry = redactAnySchemeUrls(moe.matsuri.nb4a.Protocols.sanitizeErrorMessage(entry))
+            val safeReason = redactAnySchemeUrls(moe.matsuri.nb4a.Protocols.sanitizeErrorMessage(err.message ?: "unsupported format"))
+            return "Invalid DNS server '$safeEntry': $safeReason"
+        }
+    }
+    return null
+}
+
 class SettingsPreferenceFragment : PreferenceFragmentCompat() {
 
     private lateinit var isProxyApps: SwitchPreference
@@ -248,8 +281,19 @@ class SettingsPreferenceFragment : PreferenceFragmentCompat() {
         mtu.onPreferenceChangeListener = reloadListener
 
         enableFakeDns.onPreferenceChangeListener = reloadListener
-        remoteDns.onPreferenceChangeListener = reloadListener
-        directDns.onPreferenceChangeListener = reloadListener
+        val dnsPrefListener = Preference.OnPreferenceChangeListener { pref, newValue ->
+            val raw = newValue?.toString().orEmpty()
+            val errorMsg = validateDnsPreferenceEntries(raw, tag = pref.key)
+            if (errorMsg != null) {
+                Toast.makeText(requireContext(), errorMsg, Toast.LENGTH_LONG).show()
+                false
+            } else {
+                needReload()
+                true
+            }
+        }
+        remoteDns.onPreferenceChangeListener = dnsPrefListener
+        directDns.onPreferenceChangeListener = dnsPrefListener
         findPreference<Preference>("directDnsSystemFallback")?.onPreferenceChangeListener = reloadListener
         enableDnsRouting.onPreferenceChangeListener = reloadListener
         findPreference<Preference>("domain_strategy_for_remote")?.onPreferenceChangeListener = reloadListener

@@ -91,8 +91,9 @@ func NewServer(ctx context.Context, logFactory log.ObservableFactory, options op
 		endpoint:  service.FromContext[adapter.EndpointManager](ctx),
 		logger:    logFactory.NewLogger("clash-api"),
 		httpServer: &http.Server{
-			Addr:    options.ExternalController,
-			Handler: chiRouter,
+			Addr:              options.ExternalController,
+			Handler:           chiRouter,
+			ReadHeaderTimeout: 10 * time.Second,
 		},
 		trafficManager:           trafficManager,
 		urlTestHistory:           urlTestHistory,
@@ -109,25 +110,31 @@ func NewServer(ctx context.Context, logFactory log.ObservableFactory, options op
 	if options.StoreMode || options.StoreSelected || options.StoreFakeIP || options.CacheFile != "" || options.CacheID != "" {
 		return nil, E.New("cache_file and related fields in Clash API is deprecated in sing-box 1.8.0, use experimental.cache_file instead.")
 	}
-	allowedOrigins := options.AccessControlAllowOrigin
-	if len(allowedOrigins) == 0 {
-		allowedOrigins = []string{"*"}
+	controllerPortProvider := func() string {
+		if p := s.controllerPort.Load(); p != nil && *p != "" {
+			return *p
+		}
+		return defaultClashControllerPort
 	}
-	cors := cors.New(cors.Options{
-		AllowedOrigins:      allowedOrigins,
+	corsOptions := cors.Options{
 		AllowedMethods:      []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"},
 		AllowedHeaders:      []string{"Content-Type", "Authorization"},
 		AllowPrivateNetwork: options.AccessControlAllowPrivateNetwork,
 		MaxAge:              300,
-	})
-	chiRouter.Use(cors.Handler)
+	}
+	if len(options.AccessControlAllowOrigin) > 0 {
+		corsOptions.AllowedOrigins = options.AccessControlAllowOrigin
+	} else if options.Secret == "" {
+		corsOptions.AllowOriginFunc = func(r *http.Request, origin string) bool {
+			return isAllowedLoopbackOrigin(origin, controllerPortProvider(), false)
+		}
+	} else {
+		corsOptions.AllowedOrigins = []string{"*"}
+	}
+	corsMiddleware := cors.New(corsOptions)
+	chiRouter.Use(corsMiddleware.Handler)
 	chiRouter.Group(func(r chi.Router) {
-		r.Use(authenticationWithPortProvider(options.Secret, func() string {
-			if p := s.controllerPort.Load(); p != nil && *p != "" {
-				return *p
-			}
-			return defaultClashControllerPort
-		}))
+		r.Use(authenticationWithPortProvider(options.Secret, controllerPortProvider))
 		r.Get("/", hello(options.ExternalUI != ""))
 		r.Get("/logs", getLogs(s.ctx, logFactory))
 		r.Get("/traffic", traffic(s.ctx, trafficManager))
@@ -271,6 +278,44 @@ func hasValidSameOriginCookieContext(r *http.Request, controllerPort string) boo
 	return strings.EqualFold(secFetchSite, "same-origin")
 }
 
+func isLoopbackHostHeader(rawHost string) bool {
+	trimmed := strings.TrimSpace(rawHost)
+	if trimmed == "" {
+		return false
+	}
+	host := trimmed
+	if h, _, err := net.SplitHostPort(trimmed); err == nil {
+		host = h
+	} else if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+		host = trimmed[1 : len(trimmed)-1]
+	}
+	return host == "127.0.0.1" || host == "::1" || strings.EqualFold(host, "localhost")
+}
+
+// hasValidNoSecretRequestContext guards Clash API deployments configured with an
+// empty secret against browser CSWSH, cross-site requests, and DNS rebinding while
+// preserving non-browser loopback CLI/test clients.
+func hasValidNoSecretRequestContext(r *http.Request, controllerPort string) bool {
+	if !isLoopbackHostHeader(r.Host) {
+		return false
+	}
+	secFetchSite := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))
+	if secFetchSite != "" && !strings.EqualFold(secFetchSite, "same-origin") && !strings.EqualFold(secFetchSite, "none") {
+		return false
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		if !isAllowedLoopbackOrigin(origin, controllerPort, false) {
+			return false
+		}
+	}
+	if referer := strings.TrimSpace(r.Header.Get("Referer")); referer != "" {
+		if !isAllowedLoopbackOrigin(referer, controllerPort, true) {
+			return false
+		}
+	}
+	return true
+}
+
 func authentication(serverSecret string) func(next http.Handler) http.Handler {
 	return authenticationWithPort(serverSecret, defaultClashControllerPort)
 }
@@ -292,6 +337,11 @@ func authenticationWithPortProvider(serverSecret string, portProvider func() str
 				}
 			}
 			if serverSecret == "" {
+				if !hasValidNoSecretRequestContext(r, controllerPort) {
+					render.Status(r, http.StatusForbidden)
+					render.JSON(w, r, ErrUnauthorized)
+					return
+				}
 				next.ServeHTTP(w, r)
 				return
 			}

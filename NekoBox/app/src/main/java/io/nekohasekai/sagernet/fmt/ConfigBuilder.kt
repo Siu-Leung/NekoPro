@@ -127,10 +127,11 @@ fun buildConfig(
         return runCatching {
             val map = gson.fromJson(configJson, Map::class.java) ?: return@runCatching emptyList()
             val hosts = ArrayList<String>()
-            (map["server"] as? String)?.trim()?.takeIf { it.isNotEmpty() }?.let { hosts.add(it) }
-            val peers = map["peers"] as? List<*>
+            (io.nekohasekai.sagernet.group.RawUpdater.findCaseFoldedMapEntry(map, "server") as? String)
+                ?.trim()?.takeIf { it.isNotEmpty() }?.let { hosts.add(it) }
+            val peers = io.nekohasekai.sagernet.group.RawUpdater.findCaseFoldedMapEntry(map, "peers") as? List<*>
             peers?.forEach { peer ->
-                val addr = (peer as? Map<*, *>)?.get("address") as? String
+                val addr = io.nekohasekai.sagernet.group.RawUpdater.findCaseFoldedMapEntry(peer as? Map<*, *>, "address") as? String
                 addr?.trim()?.takeIf { it.isNotEmpty() }?.let { hosts.add(it) }
             }
             hosts.distinct()
@@ -148,6 +149,17 @@ fun buildConfig(
             lookupEntities = { ids -> SagerDatabase.proxyDao.getEntities(ids).associateBy { it.id } },
             frontProxyId = thisGroup?.frontProxy ?: -1L,
             landingProxyId = thisGroup?.landingProxy ?: -1L,
+            ownerGroupName = thisGroup?.displayName().orEmpty(),
+            onResolvedGroupProxy = if (!forTest) {
+                { resolved ->
+                    io.nekohasekai.sagernet.database.ChainProxySnapshotStore.remember(
+                        resolved.id,
+                        resolved.displayName(),
+                    )
+                }
+            } else {
+                {}
+            },
         )
     }
 
@@ -165,10 +177,12 @@ fun buildConfig(
     val bypassDNSBeans = hashSetOf<AbstractBean>()
     val isVPN = DataStore.serviceMode == Key.MODE_VPN
     val bind = if (!forTest && DataStore.allowAccess) "0.0.0.0" else LOCALHOST
-    val remoteDns = DataStore.remoteDns.split("\n")
+    val remoteDns = DataStore.remoteDns.lineSequence()
         .mapNotNull { dns -> dns.trim().takeIf { it.isNotBlank() && !it.startsWith("#") } }
-    val directDNS = DataStore.directDns.split("\n")
+        .toList()
+    val directDNS = DataStore.directDns.lineSequence()
         .mapNotNull { dns -> dns.trim().takeIf { it.isNotBlank() && !it.startsWith("#") } }
+        .toList()
     val enableDnsRouting = DataStore.enableDnsRouting
     val useFakeDns = DataStore.enableFakeDns && !forTest
     val needSniff = DataStore.trafficSniffing > 0
@@ -515,8 +529,10 @@ fun buildConfig(
                             else -> throw IllegalStateException("can't reach")
                         }
 
-                        val earlyCustomType = ((currentOutbound as? CustomSingBoxOption)
-                            ?.getBasicMap()?.get("type") as? String)?.lowercase()
+                        val earlyCustomType = (io.nekohasekai.sagernet.group.RawUpdater.findCaseFoldedMapEntry(
+                            (currentOutbound as? CustomSingBoxOption)?.getBasicMap(),
+                            "type",
+                        ) as? String)?.lowercase()
                         // internal mux (skip vless_xhttp since it delegates to Mihomo and ignores sing-box smux)
                         if (!muxApplied && shouldAttachMultiplex(currentOutbound, earlyCustomType)) {
                             val muxObj = proxyEntity.singMux()
@@ -528,10 +544,20 @@ fun buildConfig(
                     }
 
                     val customBasicMap = (currentOutbound as? CustomSingBoxOption)?.getBasicMap()
-                    val customType = (customBasicMap?.get("type") as? String)?.lowercase()
+                    if (customBasicMap != null && io.nekohasekai.sagernet.group.RawUpdater.hasDuplicateFoldedMapKeys(customBasicMap)) {
+                        throw IllegalArgumentException("Custom sing-box outbound contains colliding case-folded keys")
+                    }
+                    val customType = (io.nekohasekai.sagernet.group.RawUpdater.findCaseFoldedMapEntry(
+                        customBasicMap,
+                        "type",
+                    ) as? String)?.lowercase()
                     checkAndroidEndpointSupport(customType, forExport)
+                    if (!forExport && customType == "ssh" && !io.nekohasekai.sagernet.group.RawUpdater.hasNonEmptyCustomSshHostKey(customBasicMap)) {
+                        throw MissingSshHostKeyException()
+                    }
                     val isNonDialerCustom = customType != null && customType in nonDialerCustomTypes
-                    val hasExplicitCustomDomainResolver = customBasicMap?.containsKey("domain_resolver") == true
+                    val hasExplicitCustomDomainResolver =
+                        io.nekohasekai.sagernet.group.RawUpdater.findCaseFoldedMapEntry(customBasicMap, "domain_resolver") != null
 
                     // internal & external
                     currentOutbound.apply {
@@ -706,6 +732,7 @@ fun buildConfig(
             val list = group!!.id.let { SagerDatabase.proxyDao.getByGroup(it) }
             // WHY: Build standalone members before ChainBeans so any member referenced as a chain hop
             // registers its human-readable selector display tag in `globalOutbounds` instead of `g-<id>`.
+            val loggedGroupChainFailures = HashSet<String>()
             buildSelectorMembersSafely(
                 orderedMembers = list.sortedBy { it.type == ProxyEntity.TYPE_CHAIN },
                 selectedProxyId = proxy.id,
@@ -719,7 +746,17 @@ fun buildConfig(
                     profileConfigDigests[member.id] = computeProfileConfigDigest(member, resolvedChainHops[member.id].orEmpty())
                 },
                 onNonSelectedFailure = { member, err ->
-                    Logs.w("Skipping broken non-selected profile '${member.displayName()}' (#${member.id}) in selector group: ${err.message}")
+                    if (err is MissingChainProxyException &&
+                        (err.kind == MissingChainProxyException.Kind.GROUP_FRONT ||
+                            err.kind == MissingChainProxyException.Kind.GROUP_LANDING)
+                    ) {
+                        val key = "${err.kind}:${err.ownerGroupId}:${err.missingProxyId}"
+                        if (loggedGroupChainFailures.add(key)) {
+                            Logs.w("Skipping non-selected profiles in group '${err.ownerDisplayName}': ${err.message}")
+                        }
+                    } else {
+                        Logs.w("Skipping broken non-selected profile '${member.displayName()}' (#${member.id}) in selector group: ${err.message}")
+                    }
                 },
             )
             val selectorOutbounds = list.mapNotNull { tagMap[it.id] }
@@ -737,7 +774,15 @@ fun buildConfig(
         }
         // build outbounds from route item (reuse existing tag if already built in selector group)
         populateExtraProxyTags(extraProxies.keys, tagMap) { key ->
+            referencedProfileIds.add(key)
             val target = extraProxies.getValue(key)
+            (target.requireBean() as? ChainBean)?.proxies?.forEach { hopId ->
+                if (hopId > 0L) referencedProfileIds.add(hopId)
+            }
+            SagerDatabase.groupDao.getById(target.groupId)?.let { targetGroup ->
+                if (targetGroup.frontProxy > 0L) referencedProfileIds.add(targetGroup.frontProxy)
+                if (targetGroup.landingProxy > 0L) referencedProfileIds.add(targetGroup.landingProxy)
+            }
             if (target.type == TYPE_CONFIG && (target.requireBean() as? ConfigBean)?.type == 0) {
                 Logs.w("Skipping full-config profile '${target.displayName()}' (#$key) as routing rule outbound target")
                 null
@@ -846,6 +891,7 @@ fun buildConfig(
                 ruleOutboundId = rule.outbound,
                 resolvedOutboundTag = resolvedOutboundTag,
                 rawCustomConfig = rule.config,
+                ruleId = rule.id,
             )
             if (reconciled.recordReferencedOutbound) {
                 referencedProfileIds.add(rule.outbound)
@@ -935,10 +981,16 @@ fun buildConfig(
         val hasProxyTarget = outbounds.any {
             (it as? Outbound)?.tag == TAG_PROXY ||
                 it._hack_config_map["tag"] == TAG_PROXY ||
-                (it as? CustomSingBoxOption)?.basicMap?.get("tag") == TAG_PROXY
+                io.nekohasekai.sagernet.group.RawUpdater.findCaseFoldedMapEntry(
+                    (it as? CustomSingBoxOption)?.basicMap,
+                    "tag",
+                ) == TAG_PROXY
         } || (endpoints?.any {
             it._hack_config_map["tag"] == TAG_PROXY ||
-                (it as? CustomSingBoxOption)?.basicMap?.get("tag") == TAG_PROXY
+                io.nekohasekai.sagernet.group.RawUpdater.findCaseFoldedMapEntry(
+                    (it as? CustomSingBoxOption)?.basicMap,
+                    "tag",
+                ) == TAG_PROXY
         } == true)
         val remoteDnsAddr = remoteDns.firstOrNull()
         if (!forTest && remoteDnsAddr == null) {
@@ -1186,14 +1238,15 @@ internal fun parseRulePortFilter(raw: String, strict: Boolean = false): ParsedPo
     )
 }
 
-// Keep portable endpoint JSON for import and export. Android's libcore registers
-// WireGuard only; reject Tailscale during staged construction, not after startup.
-private class UnsupportedAndroidEndpoint :
-    IllegalStateException("Tailscale endpoints are not supported by this Android core")
+// Keep portable endpoint/outbound JSON for export. Android's libcore does not
+// register Tailscale or Tor; reject both during staged construction, not after startup.
+private class UnsupportedAndroidEndpoint(message: String) : IllegalStateException(message)
 
 internal fun checkAndroidEndpointSupport(type: String?, forExport: Boolean) {
-    if (!forExport && type?.trim().equals("tailscale", ignoreCase = true)) {
-        throw UnsupportedAndroidEndpoint()
+    if (forExport) return
+    when (type?.trim()?.lowercase()) {
+        "tailscale" -> throw UnsupportedAndroidEndpoint("Tailscale endpoints are not supported by this Android core")
+        "tor" -> throw UnsupportedAndroidEndpoint("Tor outbounds are not supported by this Android core")
     }
 }
 
@@ -1430,6 +1483,16 @@ internal fun computeGroupMetaDigest(group: ProxyGroup?): String {
     }
 }
 
+internal class MissingChainProxyException(
+    val kind: Kind,
+    val missingProxyId: Long,
+    val ownerGroupId: Long,
+    val ownerDisplayName: String,
+    rawMessage: String,
+) : IllegalStateException(rawMessage) {
+    enum class Kind { GROUP_FRONT, GROUP_LANDING, CHAIN_HOP }
+}
+
 internal fun resolveChainHops(
     root: ProxyEntity,
     lookupEntities: (List<Long>) -> Map<Long, ProxyEntity>,
@@ -1437,6 +1500,8 @@ internal fun resolveChainHops(
     landingProxy: ProxyEntity? = null,
     frontProxyId: Long = -1L,
     landingProxyId: Long = -1L,
+    ownerGroupName: String = "",
+    onResolvedGroupProxy: (ProxyEntity) -> Unit = {},
     onWarning: (String) -> Unit = Logs::w,
 ): MutableList<ProxyEntity> {
     fun resolveForward(entity: ProxyEntity, ancestors: Set<Long>): List<ProxyEntity> {
@@ -1463,8 +1528,12 @@ internal fun resolveChainHops(
             val forwardList = ArrayList<ProxyEntity>()
             for (proxyId in proxyIds) {
                 val item = beansMap[proxyId]
-                    ?: throw IllegalStateException(
-                        "Chain '${entity.displayName()}' is missing hop #$proxyId; please reconfigure it"
+                    ?: throw MissingChainProxyException(
+                        kind = MissingChainProxyException.Kind.CHAIN_HOP,
+                        missingProxyId = proxyId,
+                        ownerGroupId = entity.groupId,
+                        ownerDisplayName = entity.displayName(),
+                        rawMessage = "Chain '${entity.displayName()}' is missing hop #$proxyId; please reconfigure it",
                     )
                 val resolvedHop = resolveForward(item, nextAncestors)
                 if (resolvedHop.isEmpty()) {
@@ -1479,26 +1548,42 @@ internal fun resolveChainHops(
         return listOf(entity)
     }
 
+    val effectiveGroupLabel = ownerGroupName.ifBlank { "#${root.groupId}" }
+
     val effectiveFront: ProxyEntity? = when {
         frontProxy != null -> frontProxy.takeIf { it.id != root.id }
         frontProxyId > 0L && frontProxyId != root.id -> {
             lookupEntities(listOf(frontProxyId))[frontProxyId]
-                ?: throw IllegalStateException(
-                    "Group frontProxy #$frontProxyId for '${root.displayName()}' is missing; please reconfigure group settings"
+                ?: throw MissingChainProxyException(
+                    kind = MissingChainProxyException.Kind.GROUP_FRONT,
+                    missingProxyId = frontProxyId,
+                    ownerGroupId = root.groupId,
+                    ownerDisplayName = effectiveGroupLabel,
+                    rawMessage = "Group frontProxy #$frontProxyId for '${root.displayName()}' is missing; please reconfigure group settings",
                 )
         }
         else -> null
+    }
+    if (effectiveFront != null) {
+        onResolvedGroupProxy(effectiveFront)
     }
 
     val effectiveLanding: ProxyEntity? = when {
         landingProxy != null -> landingProxy.takeIf { it.id != root.id }
         landingProxyId > 0L && landingProxyId != root.id -> {
             lookupEntities(listOf(landingProxyId))[landingProxyId]
-                ?: throw IllegalStateException(
-                    "Group landingProxy #$landingProxyId for '${root.displayName()}' is missing; please reconfigure group settings"
+                ?: throw MissingChainProxyException(
+                    kind = MissingChainProxyException.Kind.GROUP_LANDING,
+                    missingProxyId = landingProxyId,
+                    ownerGroupId = root.groupId,
+                    ownerDisplayName = effectiveGroupLabel,
+                    rawMessage = "Group landingProxy #$landingProxyId for '${root.displayName()}' is missing; please reconfigure group settings",
                 )
         }
         else -> null
+    }
+    if (effectiveLanding != null) {
+        onResolvedGroupProxy(effectiveLanding)
     }
 
     val forwardHops = ArrayList<ProxyEntity>()
@@ -1587,6 +1672,7 @@ private val ACTION_SPECIFIC_ALLOWED_KEYS: Map<String, Set<String>> = mapOf(
     "resolve" to setOf("server", "timeout", "strategy", "disable_cache", "disable_optimistic_cache", "rewrite_ttl", "client_subnet"),
 )
 private val VALID_RULE_ACTIONS = ACTION_SPECIFIC_ALLOWED_KEYS.keys
+private val ALL_ROUTE_ACTION_OPTIONS = ACTION_SPECIFIC_ALLOWED_KEYS.values.flatten().toSet()
 
 // Keep in sync with sing-box/option/rule.go (RawDefaultRule and RawLogicalRule).
 private val DEFAULT_ROUTE_MATCH_KEYS = setOf(
@@ -1618,16 +1704,23 @@ internal fun reconcileUserRouteRule(
     ruleOutboundId: Long,
     resolvedOutboundTag: String,
     rawCustomConfig: String?,
+    ruleId: Long? = null,
 ): ReconciledUserRouteRule {
-    // 1. Parse custom JSON into a map first (never attach raw string to _hack_custom_config).
-    val customMap: Map<String, Any?> = runCatching {
-        if (rawCustomConfig.isNullOrBlank()) emptyMap()
-        else {
-            val parsed = com.google.gson.JsonParser.parseString(rawCustomConfig)
-            if (!parsed.isJsonObject) return ReconciledUserRouteRule(null, false, false, false)
-            gson.fromJson<Map<String, Any?>>(rawCustomConfig, Map::class.java) ?: emptyMap()
+    // Do not drop a broken rule or fall back to a partial GUI rule: a later rule would
+    // then decide traffic for which the user explicitly supplied different conditions.
+    fun invalid(reason: String): Nothing = throw IllegalArgumentException(
+        "Invalid custom route rule" + (ruleId?.let { " #$it" } ?: "") + ": " + reason,
+    )
+    val customMap: Map<String, Any?> = if (rawCustomConfig.isNullOrBlank()) emptyMap() else {
+        try {
+            val json = com.google.gson.JsonParser.parseString(rawCustomConfig)
+            if (!json.isJsonObject) invalid("expected a JSON object")
+            gson.fromJson<Map<String, Any?>>(json, Map::class.java)
+                ?: invalid("expected a JSON object")
+        } catch (_: com.google.gson.JsonParseException) {
+            invalid("expected a JSON object")
         }
-    }.getOrDefault(emptyMap())
+    }
 
     // 2. Build GUI baseline action + outbound without raw custom overwrite.
     val guiOutbound = resolvedOutboundTag.takeIf { it.isNotBlank() }
@@ -1656,15 +1749,32 @@ internal fun reconcileUserRouteRule(
     val isLogical = merged["type"] == "logical"
     val matchKeys = if (isLogical) LOGICAL_ROUTE_MATCH_KEYS else DEFAULT_ROUTE_MATCH_KEYS
     val actionKeys = ACTION_SPECIFIC_ALLOWED_KEYS.getValue(effectiveAction)
+    // Validate the custom fields *before* pruning GUI fields and stale options belonging
+    // to other actions. Merge into an empty map to use the very same +list/list+ semantics.
+    val customKeys = Util.mergeMap(linkedMapOf(), filteredCustom).keys
+    if (merged["type"] !in setOf(null, "", "default", "logical")) invalid("unknown rule type")
+    if (customKeys.any { it != "type" && it !in matchKeys && it !in ALL_ROUTE_ACTION_OPTIONS }) {
+        invalid("unsupported condition or option for this rule type; check the custom JSON field names")
+    }
     merged.entries.removeIf { (key, value) ->
         value == null || key == "action" || key == "outbound" ||
             (key != "type" && key !in matchKeys && key !in actionKeys)
     }
 
-    // An edited GUI rule can be enabled despite no longer producing any match fields.
-    // Do not make it a catch-all. This gate is only for user rules without custom directives.
-    if (customMap.isEmpty() && matchKeys.none { it != "invert" && hasRouteMatchValue(merged[it]) }) {
-        return ReconciledUserRouteRule(null, false, false, false)
+    // Invert and rule-set source flags only modify matchers; by themselves they do not
+    // create one. Logical rules match via their children, never via the mode alone.
+    fun effectiveMatcher(key: String): Boolean = when (key) {
+        "invert", "mode", "rule_set_ip_cidr_match_source", "rule_set_ipcidr_match_source" -> false
+        // These Listable numeric matchers accept a scalar zero (e.g. the root UID).
+        "user_id", "port", "source_port" -> merged[key] is Number || hasRouteMatchValue(merged[key])
+        else -> hasRouteMatchValue(merged[key])
+    }
+    if (matchKeys.none(::effectiveMatcher)) {
+        if (customMap.isEmpty()) return ReconciledUserRouteRule(null, false, false, false)
+        if (isLogical || customKeys.any { it in matchKeys } ||
+            (customActionStr == null && customOutStr == null)) {
+            invalid("no effective match condition; specify a condition or an explicit unconditional action")
+        }
     }
 
     // Preserve the existing fallback for an empty route-options action, which the core rejects.
@@ -1682,8 +1792,9 @@ internal fun reconcileUserRouteRule(
     val chosenOutbound = if (usesOutbound) customOutStr ?: guiTarget else null
     if (chosenOutbound != null) {
         merged["outbound"] = chosenOutbound
-    } else if (action == "route" && (customActionStr == "route" || effectiveAction == "route-options")) {
-        // Honor an explicit request to route even when GUI Block cannot supply an outbound.
+    } else if (action == "route" && guiIsBlock && (customActionStr == "route" || effectiveAction == "route-options")) {
+        // Honor an explicit request to route even when GUI Block cannot supply an outbound,
+        // without silently falling back to TAG_PROXY when a pinned profile failed to build.
         merged["outbound"] = TAG_PROXY
     } else if (action == "route" || (action == "bypass" && ruleOutboundId > 0L)) {
         return ReconciledUserRouteRule(null, true, false, false)
@@ -1697,7 +1808,7 @@ internal fun reconcileUserRouteRule(
         this.action = merged["action"] as? String
         outbound = merged["outbound"] as? String
     }
-    val emitDnsRules = rawCustomConfig.isNullOrBlank() && !isLogical &&
+    val emitDnsRules = customMap.isEmpty() && !isLogical &&
         (action == "route" || (guiIsBlock && action == "reject")) &&
         merged.none { (key, value) ->
             key in DEFAULT_ROUTE_MATCH_KEYS && key !in DNS_PROJECTABLE_MATCH_KEYS && hasRouteMatchValue(value)

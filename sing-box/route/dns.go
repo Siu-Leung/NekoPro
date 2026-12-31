@@ -19,6 +19,10 @@ func (r *Router) hijackDNSStream(ctx context.Context, conn net.Conn, metadata ad
 	r.searchProcessInfo(ctx, &metadata)
 	err := N.ReportConnHandshakeSuccess(conn, conn)
 	if err != nil {
+		if isAbortedInboundHandshakeError(err) {
+			conn.Close()
+			return nil
+		}
 		return E.Cause(err, "report handshake success")
 	}
 	err = dnsOutbound.NewDNSConnection(ctx, r.dns, conn, metadata)
@@ -39,7 +43,7 @@ func (r *Router) hijackDNSPacket(ctx context.Context, conn N.PacketConn, packetB
 		err = dnsOutbound.NewDNSPacketConnection(ctx, r.dns, conn, packetBuffers, metadata)
 	}
 	N.CloseOnHandshakeFailure(conn, onClose, err)
-	if err != nil && !E.IsClosedOrCanceled(err) {
+	if err != nil && !isAbortedInboundHandshakeError(err) {
 		return E.Cause(err, "process DNS packet")
 	}
 	return nil

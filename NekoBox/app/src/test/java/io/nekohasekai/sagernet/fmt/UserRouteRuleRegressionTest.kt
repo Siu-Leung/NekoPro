@@ -24,6 +24,51 @@ class UserRouteRuleRegressionTest {
     }
 
     @Test
+    fun invalidCustomFieldCannotTurnAnEditedRuleIntoABroaderRule() {
+        for (gui in listOf(Rule_DefaultOptions(), Rule_DefaultOptions().apply { domain = listOf("news.example") })) {
+            for (json in listOf(
+                """{"domian":["news.example"]}""",
+                """{"action":"reject","domain_suffix":["example"],"weekday":["mon"]}""",
+                """{"action":"route","rules":[{"domain":["news.example"]}]}""",
+                """{"type":"logical","mode":"or","rules":[{"network":"tcp"}],"port":[80]}""",
+                """{"weekday+":["mon"]}""",
+                """{"domain":""",
+                """[]""",
+            )) {
+                val error = assertThrows(IllegalArgumentException::class.java) {
+                    reconcileUserRouteRule(gui, -1L, TAG_BYPASS, json, ruleId = 72)
+                }
+                assertTrue(error.message!!.contains("#72"))
+                assertFalse(error.message!!.contains("news.example"))
+            }
+        }
+    }
+
+    @Test
+    fun customConditionMustSurviveNormalizationUnlessCatchAllWasExplicit() {
+        fun reconcile(raw: String) = reconcileUserRouteRule(Rule_DefaultOptions(), 0L, TAG_PROXY, raw)
+        for (json in listOf(
+            """{"action":"reject","domain":[]}""",
+            """{"rule_set_ip_cidr_match_source":true}""",
+            """{"type":"logical","mode":"and","rules":[]}""",
+            """{"type":"default"}""",
+            """{"outbound":""}""",
+        )) {
+            assertThrows(IllegalArgumentException::class.java) { reconcile(json) }
+        }
+        assertEquals(mapOf("action" to "reject"), reconcile("""{"action":"reject"}""").rule!!.asMap())
+        assertEquals(mapOf("outbound" to "chosen"), reconcile("""{"outbound":"chosen"}""").rule!!.asMap())
+        assertFalse(reconcile("""{"action":"reject"}""").emitDnsRules)
+        assertEquals(0L, reconcile("""{"user_id":0}""").rule!!.asMap()["user_id"])
+        val result = reconcileUserRouteRule(
+            Rule_DefaultOptions().apply { domain = listOf("old.example") },
+            -2L, TAG_BLOCK, """{"+domain":["first.example"],"domain+":["last.example"]}""",
+        )
+        assertEquals(listOf("first.example", "old.example", "last.example"), result.rule!!.asMap()["domain"])
+        assertFalse(result.emitDnsRules)
+    }
+
+    @Test
     fun customRejectKeepsMatchFieldsAndDropsOtherActionsOptions() {
         val result = reconcileUserRouteRule(
             Rule_DefaultOptions(), 0L, TAG_PROXY,

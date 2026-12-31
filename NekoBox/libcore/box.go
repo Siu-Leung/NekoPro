@@ -104,6 +104,9 @@ func MihomoVersion() string {
 }
 
 func ResetAllConnections(system bool) {
+	defer device.DeferPanicToError("box.ResetAllConnections", func(err error) {
+		log.Println(err)
+	})
 	mainInstanceAccess.RLock()
 	instance := mainInstance
 	mainInstanceAccess.RUnlock()
@@ -192,6 +195,12 @@ func (b *BoxInstance) acquireActiveBox() (*box.Box, context.Context, func(), err
 	return b.Box, instCtx, release, nil
 }
 
+type androidSecurityPolicy struct{}
+
+func (androidSecurityPolicy) CheckFeature(_ context.Context, feature string) error {
+	return fmt.Errorf("security policy: %s is disabled on Android", feature)
+}
+
 func NewSingBoxInstance(config string, localTransport LocalDNSTransport) (b *BoxInstance, err error) {
 	EnsureAssetsReady()
 	syncRootCACertsFromDisk()
@@ -206,6 +215,7 @@ func NewSingBoxInstance(config string, localTransport LocalDNSTransport) (b *Box
 	)
 	ctx = service.ContextWithDefaultRegistry(ctx)
 	service.MustRegister[adapter.PlatformInterface](ctx, newBoxPlatformInterfaceWrapper(false))
+	service.MustRegister[adapter.SecurityPolicy](ctx, androidSecurityPolicy{})
 
 	// parse options
 	options, err := decodeLegacyDNSConfig(ctx, config)
@@ -262,6 +272,7 @@ func NewTestSingBoxInstance(config string, localTransport LocalDNSTransport) (b 
 	)
 	ctx = service.ContextWithDefaultRegistry(ctx)
 	service.MustRegister[adapter.PlatformInterface](ctx, newBoxPlatformInterfaceWrapper(true))
+	service.MustRegister[adapter.SecurityPolicy](ctx, androidSecurityPolicy{})
 	// never let a temporary test instance take over the process-global
 	// mihomo protect/DNS hooks from the main instance
 	ctx = mihomo_adapter.ContextWithTestInstance(ctx)
@@ -317,6 +328,10 @@ func (b *BoxInstance) Start() (err error) {
 
 	if b.state != boxStateIdle {
 		return errors.New("already started")
+	}
+	if b.ctx != nil && b.ctx.Err() != nil {
+		b.state = boxStateFailed
+		return b.ctx.Err()
 	}
 	if b.Box == nil {
 		b.state = boxStateFailed
@@ -383,6 +398,9 @@ func (b *BoxInstance) Close() error {
 }
 
 func (b *BoxInstance) Sleep() {
+	defer device.DeferPanicToError("box.Sleep", func(err error) {
+		log.Println(err)
+	})
 	if b == nil {
 		return
 	}
@@ -397,6 +415,9 @@ func (b *BoxInstance) Sleep() {
 }
 
 func (b *BoxInstance) Wake() {
+	defer device.DeferPanicToError("box.Wake", func(err error) {
+		log.Println(err)
+	})
 	if b == nil {
 		return
 	}
@@ -426,6 +447,9 @@ func (b *BoxInstance) SetAsMain() {
 }
 
 func (b *BoxInstance) SetV2rayStats(outbounds string) {
+	defer device.DeferPanicToError("box.SetV2rayStats", func(err error) {
+		log.Println(err)
+	})
 	if b == nil {
 		return
 	}
@@ -435,6 +459,10 @@ func (b *BoxInstance) SetV2rayStats(outbounds string) {
 		// WHY: Router.AppendTracker mutates Router.trackers without synchronization;
 		// calling SetV2rayStats after Start() races with active routed connections.
 		log.Println("WARN: SetV2rayStats ignored: SetV2rayStats must be called before Start")
+		return
+	}
+	if b.Box == nil || b.Box.Router() == nil {
+		log.Println("WARN: SetV2rayStats ignored: box router is nil")
 		return
 	}
 	if b.statsService.Load() != nil {
@@ -451,7 +479,11 @@ func (b *BoxInstance) SetV2rayStats(outbounds string) {
 	}
 }
 
-func (b *BoxInstance) QueryStats(tag, direct string) int64 {
+func (b *BoxInstance) QueryStats(tag, direct string) (result int64) {
+	defer device.DeferPanicToError("box.QueryStats", func(err error) {
+		log.Println(err)
+		result = 0
+	})
 	if b == nil {
 		return 0
 	}
@@ -469,7 +501,11 @@ func (b *BoxInstance) QueryStats(tag, direct string) int64 {
 	return value.Stat.Value
 }
 
-func (b *BoxInstance) SelectOutbound(tag string) bool {
+func (b *BoxInstance) SelectOutbound(tag string) (ok bool) {
+	defer device.DeferPanicToError("box.SelectOutbound", func(err error) {
+		log.Println(err)
+		ok = false
+	})
 	_, _, release, err := b.acquireActiveBox()
 	if err != nil {
 		return false
@@ -481,7 +517,11 @@ func (b *BoxInstance) SelectOutbound(tag string) bool {
 	return false
 }
 
-func (b *BoxInstance) SelectedOutboundTag() string {
+func (b *BoxInstance) SelectedOutboundTag() (tag string) {
+	defer device.DeferPanicToError("box.SelectedOutboundTag", func(err error) {
+		log.Println(err)
+		tag = ""
+	})
 	_, _, release, err := b.acquireActiveBox()
 	if err != nil {
 		return ""

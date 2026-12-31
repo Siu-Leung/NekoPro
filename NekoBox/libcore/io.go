@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"fmt"
 	"io"
+	"libcore/device"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,7 +23,8 @@ const (
 	maxUnzipEntries             = 4096
 )
 
-func Unxz(archive string, path string) error {
+func Unxz(archive string, path string) (err error) {
+	defer device.DeferPanicToError("io.Unxz", func(err_ error) { err = err_ })
 	i, err := os.Open(archive)
 	if err != nil {
 		return err
@@ -82,7 +84,8 @@ func Unxz(archive string, path string) error {
 	return nil
 }
 
-func Unzip(archive string, path string) error {
+func Unzip(archive string, path string) (err error) {
+	defer device.DeferPanicToError("io.Unzip", func(err_ error) { err = err_ })
 	r, err := zip.OpenReader(archive)
 	if err != nil {
 		return err

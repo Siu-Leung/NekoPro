@@ -10,6 +10,20 @@ import (
 	"time"
 )
 
+// ExpectedServerName returns the host name the peer certificate must be valid for in a
+// VerifyConnection callback. [tls.ConnectionState.ServerName] only carries the SNI that was
+// actually sent, which is empty when the configured ServerName is an IP literal, so the
+// configured name is used as a fallback to keep IP SAN verification.
+func ExpectedServerName(stateServerName, configServerName, nameCertVerify string) string {
+	if nameCertVerify != "" {
+		return nameCertVerify
+	}
+	if stateServerName != "" {
+		return stateServerName
+	}
+	return configServerName
+}
+
 // NewFingerprintVerifier returns a function that verifies whether a certificate's SHA-256 fingerprint matches the given one.
 func NewFingerprintVerifier(fingerprint string, time func() time.Time) (func(certs []*x509.Certificate, serverName string) error, error) {
 	if strings.Contains(fingerprint, ",") {
@@ -52,6 +66,11 @@ func NewFingerprintVerifier(fingerprint string, time func() time.Time) (func(cer
 				if i > 0 {
 					// When the fingerprint matches a non-leaf certificate,
 					// the certificate chain validity is verified using the certificate as the trusted root certificate.
+					// Fail closed if serverName is empty because x509.VerifyOptions{DNSName: ""}
+					// silently disables all hostname and IP SAN checks.
+					if strings.TrimSpace(serverName) == "" {
+						return fmt.Errorf("tls: non-leaf fingerprint pinning requires an expected server name")
+					}
 					opts := x509.VerifyOptions{
 						Roots:         x509.NewCertPool(),
 						Intermediates: x509.NewCertPool(),

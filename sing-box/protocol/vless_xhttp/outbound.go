@@ -21,6 +21,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	outboundAdapter "github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/dialer"
+	"github.com/sagernet/sing-box/common/releaseconn"
 	boxConstant "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -290,6 +291,9 @@ func applyXHTTPExtraWithResolver(opts *outbound.XHTTPOptions, rawExtra string, o
 		} else if sec := strings.ToLower(strings.TrimSpace(getStr(dlMap, "security"))); sec == "tls" || sec == "reality" {
 			t := true
 			dl.TLS = &t
+		} else if sec == "none" {
+			f := false
+			dl.TLS = &f
 		}
 		if rawAlpn, exists := dlMap["alpn"]; exists && rawAlpn != nil {
 			var alpnList []string
@@ -346,6 +350,14 @@ func applyXHTTPExtraWithResolver(opts *outbound.XHTTPOptions, rawExtra string, o
 				}
 			}
 		}
+		if dl.RealityOpts != nil {
+			if dl.Fingerprint != nil && strings.TrimSpace(*dl.Fingerprint) != "" {
+				return errors.New("vless_xhttp: downloadSettings TLS certificate fingerprint cannot be combined with REALITY")
+			}
+			if dl.SkipCertVerify != nil && *dl.SkipCertVerify {
+				return errors.New("vless_xhttp: downloadSettings skipCertVerify cannot be combined with REALITY")
+			}
+		}
 		if echMap, hasECH := getMap(dlMap, "echOpts", "ech-opts"); hasECH {
 			enabled, hasEn := getBool(echMap, "enable", "enabled")
 			if !hasEn {
@@ -360,6 +372,31 @@ func applyXHTTPExtraWithResolver(opts *outbound.XHTTPOptions, rawExtra string, o
 			}
 		}
 		opts.DownloadSettings = dl
+	}
+	return nil
+}
+
+func validateDownloadSettingsSecurity(main *outbound.VlessOption) error {
+	if main == nil || main.XHTTPOpts.DownloadSettings == nil {
+		return nil
+	}
+	dl := main.XHTTPOpts.DownloadSettings
+	if main.TLS && dl.TLS != nil && !*dl.TLS {
+		return errors.New("vless_xhttp: downloadSettings cannot disable TLS when main transport uses TLS or REALITY")
+	}
+	if !main.SkipCertVerify && dl.SkipCertVerify != nil && *dl.SkipCertVerify {
+		return errors.New("vless_xhttp: downloadSettings cannot enable skipCertVerify when main transport verifies certificates")
+	}
+	if dl.RealityOpts != nil && strings.TrimSpace(dl.RealityOpts.PublicKey) != "" {
+		if dl.Fingerprint != nil && strings.TrimSpace(*dl.Fingerprint) != "" {
+			return errors.New("vless_xhttp: downloadSettings TLS certificate fingerprint cannot be combined with REALITY")
+		}
+		if main.CustomCA != "" {
+			return errors.New("vless_xhttp: downloadSettings REALITY cannot be combined with main custom CA certificate")
+		}
+		if dl.SkipCertVerify != nil && *dl.SkipCertVerify {
+			return errors.New("vless_xhttp: downloadSettings skipCertVerify cannot be combined with REALITY")
+		}
 	}
 	return nil
 }
@@ -470,6 +507,9 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		if err := applyXHTTPExtraWithResolver(&vlessOption.XHTTPOpts, options.XHTTPExtra, outboundResolver); err != nil {
 			return nil, err
 		}
+		if err := validateDownloadSettingsSecurity(vlessOption); err != nil {
+			return nil, err
+		}
 	}
 
 	proxy, err := outbound.NewVless(*vlessOption)
@@ -536,7 +576,7 @@ func (h *Outbound) createProxy(ctx context.Context, destination M.Socksaddr) (ne
 	if err != nil {
 		return nil, err
 	}
-	return &trackedConn{conn, release}, nil
+	return releaseconn.New(conn, release), nil
 }
 
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
@@ -606,20 +646,6 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	metadata.Destination = destination
 	h.logger.InfoContext(ctx, "vless-xhttp outbound UoT packet connection to ", destination)
 	return h.uotClient.ListenPacket(ctx, destination)
-}
-
-type trackedConn struct {
-	net.Conn
-	release func()
-}
-
-func (c *trackedConn) Close() error {
-	defer c.release()
-	return c.Conn.Close()
-}
-
-func (c *trackedConn) Upstream() any {
-	return c.Conn
 }
 
 type trackedPacketConn struct {

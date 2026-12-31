@@ -29,6 +29,14 @@
         android:text="@string/backup_settings"
         android:textAppearance="?attr/textAppearanceSubtitle2" />
 
+    <CheckBox
+        android:id="@+id/backup_allow_custom_json"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:checked="false"
+        android:text="@string/backup_allow_custom_json"
+        android:textAppearance="?attr/textAppearanceBody2" />
+
     <TextView
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"

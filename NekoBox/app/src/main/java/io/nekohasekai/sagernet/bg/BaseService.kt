@@ -16,6 +16,9 @@ import io.nekohasekai.sagernet.bg.proto.testBudget
 import io.nekohasekai.sagernet.bg.proto.ProxyInstance
 import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.database.ProxyEntity
+import io.nekohasekai.sagernet.database.preference.PublicDatabase
+import io.nekohasekai.sagernet.fmt.resolveChainHops
+import moe.matsuri.nb4a.proxy.config.ConfigBean
 import io.nekohasekai.sagernet.database.SagerDatabase
 import io.nekohasekai.sagernet.ktx.*
 import io.nekohasekai.sagernet.plugin.PluginManager
@@ -131,6 +134,8 @@ class BaseService {
         internal var hadNetworkLoss = false
         @Volatile
         internal var lastNetworkResetAtMs = 0L
+        @Volatile
+        internal var pendingNetworkResetJob: Job? = null
 
         internal fun currentSelectorSnapshot(): SelectorRuntimeSnapshot? {
             val currentProxy = proxy ?: return null
@@ -322,6 +327,7 @@ class BaseService {
                 }
                 val s = data.state
                 val initialProxy = data.proxy
+                val initialGeneration = data.generation
                 Logs.d("reload($reason) state=$s active=${initialProxy?.activeProfileId ?: 0L} selected=$selectedInStore")
                 if (!ReloadDecision.requiresFullRebuild(reason) && reason is ReloadReason.SelectorOnly) {
                     var targetProxyRef: ProxyInstance? = null
@@ -405,6 +411,13 @@ class BaseService {
                                 Logs.d("Drop superseded SelectorOnly reload for profile ${reason.profileId}")
                                 return@launch
                             }
+                            val active = data.proxy
+                            if (s == State.Connected && (initialProxy !== active ||
+                                initialGeneration != data.generation || data.state != State.Connected)
+                            ) return@launch
+                            if (data.state == State.Connected && active != null &&
+                                !preflightSelectorRestart(active, reason.profileId, requestSeq)
+                            ) return@launch
                             Logs.d("SelectorOnly falling back to full reload for profile ${reason.profileId}")
                         }
                     }
@@ -422,6 +435,80 @@ class BaseService {
                     else -> Logs.w("Illegal state $currentState when invoking use")
                 }
             }
+        }
+
+        // Do not allocate a second native core or stop A to discover that B no longer exists.
+        // Reuse the builder's chain semantics, including its full-custom-config root exception.
+        private suspend fun preflightSelectorRestart(active: ProxyInstance, requested: Long, seq: Long): Boolean {
+            val generation = data.generation
+            val activeId = active.activeProfileId
+            var missingChainErr: io.nekohasekai.sagernet.fmt.MissingChainProxyException? = null
+            fun current() = data.generation == generation && data.state == State.Connected &&
+                data.proxy === active && active.activeProfileId == activeId &&
+                data.uiSwitchSeq.get() == seq && !data.stoppingForShutdown
+            return permitSelectorRestart(::current, inspect = {
+                withContext(Dispatchers.IO) {
+                    SagerDatabase.instance.runInTransaction<SelectorTargetCheck> {
+                        checkSelectorTarget({ SagerDatabase.proxyDao.getById(requested) }) { target ->
+                            val bean = target.requireBean()
+                            if (bean is ConfigBean && bean.type == 0) {
+                                check(!bean.config.isNullOrBlank())
+                            } else {
+                                val group = SagerDatabase.groupDao.getById(target.groupId)
+                                try {
+                                    resolveChainHops(
+                                        root = target,
+                                        lookupEntities = { ids -> SagerDatabase.proxyDao.getEntities(ids).associateBy { it.id } },
+                                        frontProxyId = group?.frontProxy ?: -1L,
+                                        landingProxyId = group?.landingProxy ?: -1L,
+                                        ownerGroupName = group?.displayName().orEmpty(),
+                                        onWarning = {}, // only report the category, not user-defined node names
+                                    )
+                                } catch (e: io.nekohasekai.sagernet.fmt.MissingChainProxyException) {
+                                    missingChainErr = e
+                                    throw e
+                                }
+                            }
+                        }
+                    }
+                }
+            }, keepActive = { problem ->
+                if (data.pendingReloadProfileId == requested) data.pendingReloadProfileId = 0L
+                val repaired = try {
+                    withContext(Dispatchers.IO) {
+                        PublicDatabase.instance.runInTransaction<Boolean> {
+                            current() && repairRejectedSelection(requested, activeId, DataStore.selectedProxy) {
+                                DataStore.selectedProxy = it
+                            }
+                        }
+                    }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    Logs.w("Unable to restore selection after rejected switch")
+                    false
+                }
+                if (current() && repaired) {
+                    data.binder.broadcast { it.cbSelectorUpdate(activeId) }
+                    if (current()) {
+                        val ctx = this@Interface as Context
+                        val capturedMissing = missingChainErr
+                        Logs.w("Rejected SelectorOnly before restart: profile=$requested check=$problem missing=${capturedMissing?.kind}:${capturedMissing?.missingProxyId}")
+                        if (capturedMissing != null) {
+                            val detail = formatMissingChainProxyDetail(ctx, capturedMissing)
+                            Toast.makeText(
+                                ctx,
+                                ctx.getString(R.string.selector_switch_blocked_prefix, detail),
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        } else {
+                            val message = if (problem == SelectorTargetCheck.MISSING) R.string.profile_empty
+                                else R.string.selector_target_not_ready
+                            Toast.makeText(ctx, message, Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            })
         }
 
         suspend fun startProcesses() {
@@ -483,6 +570,8 @@ class BaseService {
             data.lastConnectedNetwork = null
             data.hadNetworkLoss = false
             data.lastNetworkResetAtMs = 0L
+            data.pendingNetworkResetJob?.cancel()
+            data.pendingNetworkResetJob = null
         }
 
         fun onDestroyPlatformCleanup() {}
@@ -515,6 +604,8 @@ class BaseService {
             data.lastConnectedNetwork = null
             data.hadNetworkLoss = false
             data.lastNetworkResetAtMs = 0L
+            data.pendingNetworkResetJob?.cancel()
+            data.pendingNetworkResetJob = null
             data.pendingRestart = false
             data.stoppingForShutdown = false
             data.pendingReloadProfileId = 0L
@@ -653,6 +744,8 @@ class BaseService {
             data.lastConnectedNetwork = null
             data.hadNetworkLoss = false
             data.lastNetworkResetAtMs = 0L
+            data.pendingNetworkResetJob?.cancel()
+            data.pendingNetworkResetJob = null
             DefaultNetworkListener.start(this) { network ->
                 val link = network?.let { SagerNet.connectivity.getLinkProperties(it) }
                 if (network == null || link == null) {
@@ -686,26 +779,48 @@ class BaseService {
                     val previousIdentity = data.lastConnectedNetwork
                     val previousConnected = lastConnectedInterfaceName
                     val hadLoss = data.hadNetworkLoss
-                    data.hadNetworkLoss = false
-                    if (newName.isNotEmpty()) {
-                        lastConnectedInterfaceName = newName
-                        data.lastConnectedNetwork = currentIdentity
+                    val isTransition = shouldResetConnectionsForNetworkTransition(
+                        previousIdentity,
+                        currentIdentity,
+                        hadNetworkLoss = hadLoss,
+                    ) || shouldResetConnectionsForInterfaceTransition(previousConnected, newName)
+                    val canReset = DataStore.networkChangeResetConnections &&
+                        (data.state == State.Connected ||
+                            (data.state == State.Connecting && data.proxy?.isInitialized() == true))
+                    if (!isTransition || canReset || !DataStore.networkChangeResetConnections) {
+                        data.hadNetworkLoss = false
+                        if (newName.isNotEmpty()) {
+                            lastConnectedInterfaceName = newName
+                            data.lastConnectedNetwork = currentIdentity
+                        }
                     }
-                    if (shouldResetConnectionsForNetworkTransition(previousIdentity, currentIdentity, hadNetworkLoss = hadLoss) ||
-                        shouldResetConnectionsForInterfaceTransition(previousConnected, newName)
-                    ) {
-                        Logs.d("Network available: $previousConnected -> $newName (hadLoss=$hadLoss)")
-                        val canReset = DataStore.networkChangeResetConnections &&
-                            (data.state == State.Connected ||
-                                (data.state == State.Connecting && data.proxy?.isInitialized() == true))
+                    if (isTransition) {
+                        Logs.d("Network available: $previousConnected -> $newName (hadLoss=$hadLoss, canReset=$canReset)")
                         if (canReset) {
                             val now = SystemClock.elapsedRealtime()
-                            val elapsed = now - data.lastNetworkResetAtMs
-                            if (hadLoss || data.lastNetworkResetAtMs == 0L || elapsed >= NETWORK_RESET_DEBOUNCE_MS) {
-                                data.lastNetworkResetAtMs = now
-                                data.serviceScope.launch(Dispatchers.IO) {
-                                    runCatching { Libcore.resetAllConnections(true) }.onFailure { Logs.w(it) }
+                            val delayMs = computeNetworkResetDelayMs(
+                                hadLoss = hadLoss,
+                                lastResetAtMs = data.lastNetworkResetAtMs,
+                                nowMs = now,
+                                debounceMs = NETWORK_RESET_DEBOUNCE_MS,
+                            )
+                            val capturedGeneration = data.generation
+                            val capturedProxy = data.proxy
+                            data.pendingNetworkResetJob?.cancel()
+                            data.pendingNetworkResetJob = data.serviceScope.launch(Dispatchers.IO) {
+                                if (delayMs > 0L) {
+                                    delay(delayMs)
                                 }
+                                if (data.generation != capturedGeneration || data.proxy !== capturedProxy) {
+                                    return@launch
+                                }
+                                if (data.state != State.Connected &&
+                                    !(data.state == State.Connecting && capturedProxy?.isInitialized() == true)
+                                ) {
+                                    return@launch
+                                }
+                                data.lastNetworkResetAtMs = SystemClock.elapsedRealtime()
+                                runCatching { Libcore.resetAllConnections(true) }.onFailure { Logs.w(it) }
                             }
                         }
                     }
@@ -776,6 +891,8 @@ class BaseService {
             this as Context
             data.changeState(State.Connecting)
             val startGeneration = ++data.generation
+            fun ownsStartup() = ownsStartOutcome(startGeneration, data.generation,
+                data.state == State.Connecting || data.state == State.Connected)
             val connectingJob = data.serviceScope.launch(start = CoroutineStart.LAZY) {
                 try {
                     check(serviceTeardown.awaitIdle()) { getString(R.string.service_previous_session_stopping) }
@@ -790,6 +907,7 @@ class BaseService {
                         }
                         SagerDatabase.proxyDao.getById(targetId)
                     }
+                    if (!ownsStartup()) return@launch
                     if (profile == null) { // gracefully shutdown: https://stackoverflow.com/q/47337857/2245107
                         stopRunner(false, getString(R.string.profile_empty))
                         return@launch
@@ -838,23 +956,35 @@ class BaseService {
                     lateInit()
                 } catch (_: CancellationException) { // if the job was cancelled, it is canceller's responsibility to call stopRunner
                 } catch (_: UnknownHostException) {
+                    if (!ownsStartup()) return@launch
                     stopRunner(false, getString(R.string.invalid_server))
                 } catch (e: PluginManager.PluginNotFoundException) {
+                    if (!ownsStartup()) return@launch
                     Toast.makeText(this@Interface, e.readableMessage, Toast.LENGTH_SHORT).show()
                     Logs.w(e)
                     data.binder.missingPlugin(e.plugin)
                     stopRunner(false, null)
                 } catch (exc: Throwable) {
+                    if (!ownsStartup()) return@launch
                     val sanitized = Protocols.sanitizeErrorMessage(exc.readableMessage)
+                    val missingChain = findMissingChainProxyCause(exc)
+                    val portInUse = if (missingChain == null) {
+                        parsePortInUseDiagnostic(sanitized, DataStore.mixedPort)
+                    } else {
+                        null
+                    }
                     if (exc.javaClass.name.endsWith("proxyerror")) {
                         // error from golang
                         Logs.w(sanitized)
                     } else {
                         Logs.w(exc)
                     }
-                    stopRunner(
-                        false, "${getString(R.string.service_failed)}: $sanitized"
-                    )
+                    val userMessage = when {
+                        missingChain != null -> formatMissingChainProxyDetail(this@Interface, missingChain)
+                        portInUse != null -> formatPortInUseDiagnostic(this@Interface, portInUse)
+                        else -> "${getString(R.string.service_failed)}: $sanitized"
+                    }
+                    stopRunner(false, userMessage)
                 } finally {
                     if (data.connectingJob === coroutineContext[Job]) data.connectingJob = null
                 }
@@ -930,6 +1060,84 @@ class BaseService {
 
 }
 
+internal data class PortInUseDiagnostic(
+    val kind: Kind,
+    val port: String,
+) {
+    enum class Kind { MIXED, CLASH_API, GENERIC }
+}
+
+private val PORT_IN_USE_EXTRACT_REGEX = Regex("""(?::|\bport\s+)(\d{1,5})\b""")
+
+internal fun parsePortInUseDiagnostic(
+    rawMessage: String,
+    defaultMixedPort: Int,
+): PortInUseDiagnostic? {
+    val lower = rawMessage.lowercase()
+    if (!lower.contains("address already in use") && !lower.contains("eaddrinuse")) {
+        return null
+    }
+    val port = PORT_IN_USE_EXTRACT_REGEX.findAll(rawMessage)
+        .mapNotNull { it.groupValues.getOrNull(1) }
+        .firstOrNull { candidate -> candidate.toIntOrNull()?.let { it in 1..65535 } == true }
+        ?: defaultMixedPort.takeIf { it in 1..65535 }?.toString()
+        ?: ""
+    val kind = when {
+        lower.contains("inbound/mixed") || lower.contains("[mixed-in]") -> PortInUseDiagnostic.Kind.MIXED
+        lower.contains("clash") || lower.contains("external_controller") -> PortInUseDiagnostic.Kind.CLASH_API
+        else -> PortInUseDiagnostic.Kind.GENERIC
+    }
+    return PortInUseDiagnostic(kind = kind, port = port)
+}
+
+internal fun findMissingChainProxyCause(error: Throwable): io.nekohasekai.sagernet.fmt.MissingChainProxyException? {
+    var cursor: Throwable? = error
+    val seen = HashSet<Throwable>()
+    while (cursor != null && seen.add(cursor)) {
+        if (cursor is io.nekohasekai.sagernet.fmt.MissingChainProxyException) {
+            return cursor
+        }
+        cursor = cursor.cause
+    }
+    return null
+}
+
+internal fun formatMissingChainProxyDetail(
+    context: Context,
+    err: io.nekohasekai.sagernet.fmt.MissingChainProxyException,
+    hideAddress: Boolean = DataStore.hideNodeAddress,
+): String {
+    val ownerName = if (hideAddress) {
+        io.nekohasekai.sagernet.ipinfo.AddressRedactor.scrub(err.ownerDisplayName)
+    } else {
+        err.ownerDisplayName
+    }
+    val missingRef = io.nekohasekai.sagernet.database.ChainProxySnapshotStore.formatReference(
+        err.missingProxyId,
+        hideAddress,
+    )
+    return when (err.kind) {
+        io.nekohasekai.sagernet.fmt.MissingChainProxyException.Kind.GROUP_FRONT ->
+            context.getString(R.string.missing_group_front_proxy_detail, ownerName, missingRef)
+        io.nekohasekai.sagernet.fmt.MissingChainProxyException.Kind.GROUP_LANDING ->
+            context.getString(R.string.missing_group_landing_proxy_detail, ownerName, missingRef)
+        io.nekohasekai.sagernet.fmt.MissingChainProxyException.Kind.CHAIN_HOP ->
+            context.getString(R.string.missing_chain_hop_detail, ownerName, missingRef)
+    }
+}
+
+internal fun formatPortInUseDiagnostic(
+    context: Context,
+    diag: PortInUseDiagnostic,
+): String {
+    val res = when (diag.kind) {
+        PortInUseDiagnostic.Kind.MIXED -> R.string.port_in_use_mixed
+        PortInUseDiagnostic.Kind.CLASH_API -> R.string.port_in_use_clash_api
+        PortInUseDiagnostic.Kind.GENERIC -> R.string.port_in_use_generic
+    }
+    return context.getString(res, diag.port)
+}
+
 internal fun shouldIgnoreReload(
     state: BaseService.State,
     stoppingForShutdown: Boolean,
@@ -939,3 +1147,15 @@ internal fun shouldIgnoreReload(
     BaseService.State.Stopping -> stoppingForShutdown
     else -> false
 }
+
+internal fun computeNetworkResetDelayMs(
+    hadLoss: Boolean,
+    lastResetAtMs: Long,
+    nowMs: Long,
+    debounceMs: Long = 500L,
+): Long {
+    if (hadLoss || lastResetAtMs <= 0L) return 0L
+    val elapsed = nowMs - lastResetAtMs
+    return if (elapsed >= debounceMs) 0L else (debounceMs - elapsed).coerceAtLeast(1L)
+}
+

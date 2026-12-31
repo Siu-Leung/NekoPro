@@ -348,6 +348,8 @@ object ProfileManager {
             for (chunk in confirmed.chunked(500)) {
                 val present = SagerDatabase.proxyDao.getExistingIds(groupId, chunk)
                 if (present.isNotEmpty()) {
+                    val toCapture = SagerDatabase.proxyDao.getEntities(present)
+                    ChainProxySnapshotStore.captureReferencedBeforeDelete(toCapture)
                     found.addAll(present)
                     SagerDatabase.proxyDao.deleteByIds(groupId, present)
                 }
@@ -374,6 +376,9 @@ object ProfileManager {
 
     suspend fun deleteProfile2(groupId: Long, profileId: Long) {
         val preDeleteDeps = collectActiveServiceGraphDependencies()
+        SagerDatabase.proxyDao.getById(profileId)?.let {
+            ChainProxySnapshotStore.captureReferencedBeforeDelete(listOf(it))
+        }
         if (SagerDatabase.proxyDao.deleteById(profileId) == 0) return
         if (DataStore.selectedProxy == profileId) {
             DataStore.selectedProxy = 0L
@@ -387,6 +392,9 @@ object ProfileManager {
 
     suspend fun deleteProfile(groupId: Long, profileId: Long) {
         val preDeleteDeps = collectActiveServiceGraphDependencies()
+        SagerDatabase.proxyDao.getById(profileId)?.let {
+            ChainProxySnapshotStore.captureReferencedBeforeDelete(listOf(it))
+        }
         if (SagerDatabase.proxyDao.deleteById(profileId) == 0) return
         if (DataStore.selectedProxy == profileId) {
             DataStore.selectedProxy = 0L

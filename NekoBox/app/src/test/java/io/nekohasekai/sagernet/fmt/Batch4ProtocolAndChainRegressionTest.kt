@@ -497,6 +497,7 @@ class Batch4ProtocolAndChainRegressionTest {
             serverPort = 22
             username = "ubuntu"
             authType = SSHBean.AUTH_TYPE_NONE
+            publicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
             password = "stale-saved-password"
             privateKey = "-----BEGIN OPENSSH PRIVATE KEY-----\nstale\n-----END OPENSSH PRIVATE KEY-----"
             privateKeyPassphrase = "stale-passphrase"

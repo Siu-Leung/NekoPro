@@ -23,6 +23,7 @@ type ClientConfig struct {
 	ALPN               []string
 	Fingerprint        string
 	CustomCA           string
+	CustomCAOnly       bool
 	Certificate        string
 	PrivateKey         string
 	ClientFingerprint  string

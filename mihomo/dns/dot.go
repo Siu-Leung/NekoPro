@@ -28,6 +28,7 @@ type dnsOverTLS struct {
 	disableReuse   bool
 
 	access      sync.Mutex
+	closed      bool
 	connections deque.Deque[net.Conn] // LIFO
 }
 
@@ -60,13 +61,16 @@ func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 			var conn net.Conn
 			isOldConn := true
 
-			if !t.disableReuse {
-				t.access.Lock()
-				if t.connections.Len() > 0 {
-					conn = t.connections.PopBack()
-				}
+			t.access.Lock()
+			if t.closed {
 				t.access.Unlock()
+				err = net.ErrClosed
+				return
 			}
+			if !t.disableReuse && t.connections.Len() > 0 {
+				conn = t.connections.PopBack()
+			}
+			t.access.Unlock()
 
 			if conn == nil {
 				conn, err = t.dialContext(ctx)
@@ -96,13 +100,21 @@ func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 			}
 
 			if !t.disableReuse {
+				var closeAfterUnlock net.Conn
 				t.access.Lock()
-				if t.connections.Len() >= maxOldDotConns {
-					oldConn := t.connections.PopFront()
-					go oldConn.Close() // close in a new goroutine, not blocking the current task
+				if t.closed {
+					closeAfterUnlock = conn
+				} else {
+					if t.connections.Len() >= maxOldDotConns {
+						oldConn := t.connections.PopFront()
+						go oldConn.Close() // close in a new goroutine, not blocking the current task
+					}
+					t.connections.PushBack(conn)
 				}
-				t.connections.PushBack(conn)
 				t.access.Unlock()
+				if closeAfterUnlock != nil {
+					_ = closeAfterUnlock.Close()
+				}
 			} else {
 				_ = conn.Close()
 			}
@@ -147,18 +159,30 @@ func (t *dnsOverTLS) dialContext(ctx context.Context) (net.Conn, error) {
 
 func (t *dnsOverTLS) ResetConnection() {
 	if !t.disableReuse {
+		var toClose []net.Conn
 		t.access.Lock()
 		for t.connections.Len() > 0 {
-			oldConn := t.connections.PopFront()
-			go oldConn.Close() // close in a new goroutine, not blocking the current task
+			toClose = append(toClose, t.connections.PopFront())
 		}
 		t.access.Unlock()
+		for _, oldConn := range toClose {
+			go oldConn.Close() // close in a new goroutine, not blocking the current task
+		}
 	}
 }
 
 func (t *dnsOverTLS) Close() error {
+	var toClose []net.Conn
+	t.access.Lock()
+	t.closed = true
 	runtime.SetFinalizer(t, nil)
-	t.ResetConnection()
+	for t.connections.Len() > 0 {
+		toClose = append(toClose, t.connections.PopFront())
+	}
+	t.access.Unlock()
+	for _, oldConn := range toClose {
+		_ = oldConn.Close()
+	}
 	return nil
 }
 

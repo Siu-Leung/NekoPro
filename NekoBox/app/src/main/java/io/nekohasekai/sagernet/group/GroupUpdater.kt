@@ -23,11 +23,12 @@ import java.util.concurrent.atomic.AtomicInteger
 @Suppress("EXPERIMENTAL_API_USAGE")
 abstract class GroupUpdater {
 
-    abstract suspend fun doUpdate(
+    internal abstract suspend fun doUpdate(
         proxyGroup: ProxyGroup,
         subscription: SubscriptionBean,
         userInterface: GroupManager.Interface?,
-        byUser: Boolean
+        byUser: Boolean,
+        fetchPlan: SubscriptionFetchPlan,
     )
 
     data class Progress(
@@ -189,20 +190,15 @@ abstract class GroupUpdater {
                     GroupManager.postReload(proxyGroup.id)
 
                     val subscription = proxyGroup.subscription!!
-                    val connected = io.nekohasekai.sagernet.bg.ServiceStateObserver.awaitReadyForRequest()
                     val userInterface = GroupManager.userInterface
-
-                    if (!byUser && subscription.updateWhenConnectedOnly == true && !connected) {
-                        return@coroutineScope false
-                    }
-
-                    if (byUser && (subscription.link?.startsWith("http://", ignoreCase = true) == true || subscription.updateWhenConnectedOnly == true) && !connected) {
-                        if (userInterface == null || !userInterface.confirm(app.getString(R.string.update_subscription_warning))) {
-                            return@coroutineScope false
-                        }
-                    }
-
-                    RawUpdater.doUpdate(proxyGroup, subscription, userInterface, byUser)
+                    val fetchPlan = SubscriptionFetchPlan.forUpdate(
+                        subscription.link.orEmpty(), subscription.updateWhenConnectedOnly == true, byUser,
+                        awaitReady = io.nekohasekai.sagernet.bg.ServiceStateObserver::awaitReadyForRequest,
+                        confirmOffline = {
+                            userInterface?.confirm(app.getString(R.string.update_subscription_warning)) == true
+                        },
+                    ) ?: return@coroutineScope false
+                    RawUpdater.doUpdate(proxyGroup, subscription, userInterface, byUser, fetchPlan)
                     true
                 } catch (e: CancellationException) {
                     throw e

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -143,7 +144,11 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 		err = E.Cause(err, "report handshake success")
 		remoteConn.Close()
 		N.CloseOnHandshakeFailure(conn, onClose, err)
-		m.logger.ErrorContext(ctx, err)
+		if isAbortedInboundHandshakeError(err) {
+			m.logger.TraceContext(ctx, err)
+		} else {
+			m.logger.ErrorContext(ctx, err)
+		}
 		return
 	}
 	if metadata.TLSFragment || metadata.TLSRecordFragment {
@@ -256,7 +261,11 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 		err = E.Cause(err, "report handshake success")
 		remotePacketConn.Close()
 		N.CloseOnHandshakeFailure(conn, onClose, err)
-		m.logger.ErrorContext(ctx, err)
+		if isAbortedInboundHandshakeError(err) {
+			m.logger.TraceContext(ctx, err)
+		} else {
+			m.logger.ErrorContext(ctx, err)
+		}
 		return
 	}
 	if destinationAddress.IsValid() {
@@ -392,7 +401,7 @@ func (m *ConnectionManager) finishConnectionCopy(ctx context.Context, source net
 	if !direction {
 		if err == nil {
 			m.logger.DebugContext(ctx, "connection upload finished")
-		} else if !E.IsClosedOrCanceled(err) {
+		} else if !isClosedCopyError(err) {
 			m.logger.ErrorContext(ctx, "connection upload closed: ", err)
 		} else {
 			m.logger.TraceContext(ctx, "connection upload closed")
@@ -400,12 +409,37 @@ func (m *ConnectionManager) finishConnectionCopy(ctx context.Context, source net
 	} else {
 		if err == nil {
 			m.logger.DebugContext(ctx, "connection download finished")
-		} else if !E.IsClosedOrCanceled(err) {
+		} else if !isClosedCopyError(err) {
 			m.logger.ErrorContext(ctx, "connection download closed: ", err)
 		} else {
 			m.logger.TraceContext(ctx, "connection download closed")
 		}
 	}
+}
+
+// isClosedCopyError reports whether err represents an already-closed or
+// canceled connection teardown, including gVisor gonet.(*TCPConn).CloseWrite()
+// returning &net.OpError{Op: "close", Err: "endpoint not connected"} when the
+// peer already finished TCP teardown before half-close.
+func isClosedCopyError(err error) bool {
+	if E.IsClosedOrCanceled(err) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "close" && opErr.Err != nil && opErr.Err.Error() == "endpoint not connected" {
+		return true
+	}
+	return false
+}
+
+// isAbortedInboundHandshakeError reports whether an inbound handshake callback
+// failed because the local client already closed, reset, or refused (RST during
+// gVisor SYN-RCVD CreateEndpoint) its half-open connection before the outbound
+// dial finished.
+func isAbortedInboundHandshakeError(err error) bool {
+	return isClosedCopyError(err) ||
+		errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ECONNABORTED)
 }
 
 func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.Conn, destination net.Conn, waitPayload bool, direction bool, state *tcpCopyState, onClose N.CloseHandlerFunc) (bool, bool) {

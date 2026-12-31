@@ -27,7 +27,15 @@ class OutboundPreference
                         DataStore.hideNodeAddress,
                     )
                 }
-                return context.getString(R.string.profile_missing_summary, routeOutbound)
+                val savedName = io.nekohasekai.sagernet.database.ChainProxySnapshotStore.lookupName(
+                    routeOutbound,
+                    DataStore.hideNodeAddress,
+                )
+                return if (savedName != null) {
+                    context.getString(R.string.profile_missing_named_summary, savedName, routeOutbound)
+                } else {
+                    context.getString(R.string.profile_missing_summary, routeOutbound)
+                }
             }
         }
         return super.getSummary()

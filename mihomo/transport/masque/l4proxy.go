@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"time"
 
 	"github.com/metacubex/mihomo/common/contextutils"
 
@@ -14,7 +15,9 @@ import (
 )
 
 const (
-	L4ConnectSNI = "consumer-masque-proxy.cloudflareclient.com"
+	L4ConnectSNI        = "consumer-masque-proxy.cloudflareclient.com"
+	maxDrainingL4Conns  = 8
+	maxL4DrainDuration  = 2 * time.Minute
 )
 
 type DialQuicFn func(ctx context.Context) (net.PacketConn, *quic.Conn, error)
@@ -26,6 +29,13 @@ type L4Client struct {
 	transport  *http3.Transport
 	clientConn *http3.ClientConn
 	quicConn   *quic.Conn
+	draining   []drainingL4Conn
+}
+
+type drainingL4Conn struct {
+	clientConn *http3.ClientConn
+	transport  *http3.Transport
+	drainedAt  time.Time
 }
 
 func NewL4Client(runCtx context.Context, dialFn DialQuicFn) *L4Client {
@@ -39,7 +49,14 @@ func NewL4Client(runCtx context.Context, dialFn DialQuicFn) *L4Client {
 // Close closes the client.
 // The caller should cancel runCtx before calling Close
 func (c *L4Client) Close() error {
-	return c.closeConnIfCurrent(nil)
+	_ = c.runLock.Acquire(context.Background(), 1)
+	conn, tr := c.detachLocked()
+	draining := c.draining
+	c.draining = nil
+	c.runLock.Release(1)
+	err := closeL4Conn(conn, tr)
+	closeDrainingL4Conns(draining)
+	return err
 }
 
 // detachLocked removes the cached connection while runLock is held. Close the
@@ -55,6 +72,45 @@ func (c *L4Client) detachDeadLocked() (*http3.ClientConn, *http3.Transport) {
 		return c.detachLocked()
 	}
 	return nil, nil
+}
+
+// pruneDrainingLocked detaches finished, expired, or over-capacity draining
+// connections while runLock is held. Caller MUST close the returned entries
+// after releasing runLock.
+func (c *L4Client) pruneDrainingLocked(now time.Time) []drainingL4Conn {
+	if len(c.draining) == 0 {
+		return nil
+	}
+	var toClose []drainingL4Conn
+	kept := c.draining[:0]
+	for _, d := range c.draining {
+		alive := d.clientConn != nil && d.clientConn.Context().Err() == nil
+		expired := !d.drainedAt.IsZero() && now.Sub(d.drainedAt) >= maxL4DrainDuration
+		if alive && !expired {
+			kept = append(kept, d)
+		} else {
+			toClose = append(toClose, d)
+		}
+	}
+	if len(kept) > maxDrainingL4Conns {
+		overflow := len(kept) - maxDrainingL4Conns
+		toClose = append(toClose, kept[:overflow]...)
+		copy(kept, kept[overflow:])
+		kept = kept[:maxDrainingL4Conns]
+	}
+	clear(c.draining[len(kept):])
+	c.draining = kept
+	return toClose
+}
+
+func closeDrainingL4Conns(entries []drainingL4Conn) {
+	for _, d := range entries {
+		if d.clientConn != nil && d.clientConn.Context().Err() == nil {
+			_ = closeL4Conn(d.clientConn, d.transport)
+		} else if d.transport != nil {
+			_ = d.transport.Close()
+		}
+	}
 }
 
 func closeL4Conn(clientConn *http3.ClientConn, tr *http3.Transport) error {
@@ -73,9 +129,11 @@ func (c *L4Client) dialConn(ctx context.Context) (*http3.ClientConn, *quic.Conn,
 	if err != nil {
 		return nil, nil, err
 	}
+	pruned := c.pruneDrainingLocked(time.Now())
 	stale, staleTransport := c.detachDeadLocked()
 	clientConn, cachedQUIC := c.clientConn, c.quicConn
 	c.runLock.Release(1)
+	closeDrainingL4Conns(pruned)
 	_ = closeL4Conn(stale, staleTransport)
 
 	if err = c.runCtx.Err(); err != nil {
@@ -135,6 +193,33 @@ func (c *L4Client) cleanUpIfConnDead(clientConn *http3.ClientConn) {
 	}
 }
 
+// detachForDrainIfCurrent evicts a still-open HTTP/3 connection (for example after
+// receiving GOAWAY while existing streams are still active) without terminating the
+// underlying QUIC connection, so in-flight streams can finish while new dials reconnect.
+func (c *L4Client) detachForDrainIfCurrent(expected *http3.ClientConn) bool {
+	if expected == nil {
+		return false
+	}
+	now := time.Now()
+	_ = c.runLock.Acquire(context.Background(), 1)
+	pruned := c.pruneDrainingLocked(now)
+	if c.clientConn != expected {
+		c.runLock.Release(1)
+		closeDrainingL4Conns(pruned)
+		return false
+	}
+	conn, tr := c.detachLocked()
+	if conn != nil {
+		c.draining = append(c.draining, drainingL4Conn{clientConn: conn, transport: tr, drainedAt: now})
+		if extra := c.pruneDrainingLocked(now); len(extra) > 0 {
+			pruned = append(pruned, extra...)
+		}
+	}
+	c.runLock.Release(1)
+	closeDrainingL4Conns(pruned)
+	return true
+}
+
 func (c *L4Client) closeConnIfCurrent(expected *http3.ClientConn) error {
 	_ = c.runLock.Acquire(context.Background(), 1)
 	if expected != nil && c.clientConn != expected {
@@ -147,15 +232,35 @@ func (c *L4Client) closeConnIfCurrent(expected *http3.ClientConn) error {
 }
 
 func (c *L4Client) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	clientConn, quicConn, err := c.dialConn(ctx)
-	if err != nil {
-		return nil, err
+	var (
+		clientConn *http3.ClientConn
+		quicConn   *quic.Conn
+		stream     *http3.RequestStream
+		err        error
+	)
+	for attempt := 0; attempt < 2; attempt++ {
+		clientConn, quicConn, err = c.dialConn(ctx)
+		if err != nil {
+			return nil, err
+		}
+		stream, err = clientConn.OpenRequestStream(ctx)
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil || c.runCtx.Err() != nil {
+			// A caller ctx timeout/cancellation must NOT close or evict the shared HTTP/3 connection.
+			c.cleanUpIfConnDead(clientConn)
+			return nil, err
+		}
+		if clientConn.Context().Err() != nil {
+			_ = c.closeConnIfCurrent(clientConn)
+		} else {
+			// Connection refused new streams while still open (e.g. HTTP/3 GOAWAY with
+			// active streams): detach it for graceful drain and reconnect once.
+			c.detachForDrainIfCurrent(clientConn)
+		}
 	}
-	stream, err := clientConn.OpenRequestStream(ctx)
 	if err != nil {
-		// A caller ctx timeout/cancellation or single-stream refusal must NOT close
-		// the shared HTTP/3 connection; only evict it if the underlay itself died.
-		c.cleanUpIfConnDead(clientConn)
 		return nil, err
 	}
 	closeStream := func() {

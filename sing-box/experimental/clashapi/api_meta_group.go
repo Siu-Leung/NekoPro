@@ -148,14 +148,17 @@ func getGroupDelay(server *Server) func(w http.ResponseWriter, r *http.Request) 
 				}
 				return it
 			}))
+			outboundMgr := server.outbound
 			if outboundsCanReachDirectWithTestURL(server.outbound, outbounds, testURL != "") {
-				if validateErr := validateDelayTestURL(ctx, testURL, server, true); validateErr != nil {
+				allowedHost, pinnedIPs, validateErr := validateDelayTestURLWithIPs(ctx, testURL, server, true)
+				if validateErr != nil {
 					render.Status(r, http.StatusBadRequest)
 					render.JSON(w, r, newError(validateErr.Error()))
 					return
 				}
+				outboundMgr = wrapDirectOutboundManagerForDelay(server.outbound, allowedHost, pinnedIPs)
 			}
-			result := group.URLTestOutbounds(ctx, server.outbound, server.urlTestHistory, server.logger, outbounds, testURL, 0, true)
+			result := group.URLTestOutbounds(ctx, outboundMgr, server.urlTestHistory, server.logger, outbounds, testURL, 0, true)
 			render.JSON(w, r, result)
 			return
 		}
@@ -176,14 +179,20 @@ func getGroupDelay(server *Server) func(w http.ResponseWriter, r *http.Request) 
 				itOutbound, _ := server.outbound.Outbound(it)
 				return itOutbound
 			}))
+			outboundMgr := server.outbound
 			if outboundsCanReachDirectWithTestURL(server.outbound, outbounds, testURL != "") {
-				if validateErr := validateDelayTestURL(ctx, testURL, server, true); validateErr != nil {
+				allowedHost, pinnedIPs, validateErr := validateDelayTestURLWithIPs(ctx, testURL, server, true)
+				if validateErr != nil {
 					render.Status(r, http.StatusBadRequest)
 					render.JSON(w, r, newError(validateErr.Error()))
 					return
 				}
+				outboundMgr = wrapDirectOutboundManagerForDelay(server.outbound, allowedHost, pinnedIPs)
+				for i, ob := range outbounds {
+					outbounds[i] = wrapDirectOutboundForDelay(ob, allowedHost, pinnedIPs)
+				}
 			}
-			result = group.URLTestOutbounds(ctx, server.outbound, server.urlTestHistory, server.logger, outbounds, testURL, 0, true)
+			result = group.URLTestOutbounds(ctx, outboundMgr, server.urlTestHistory, server.logger, outbounds, testURL, 0, true)
 		}
 
 		if err != nil {

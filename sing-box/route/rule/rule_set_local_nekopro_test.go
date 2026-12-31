@@ -97,4 +97,43 @@ func TestLocalRuleSetGracefullyIgnoresMissingGeoCodesAndFailsOnIOError(t *testin
 	if !validRS.Match(&adapter.InboundContext{Domain: "www.example.cn"}) {
 		t.Fatalf("expected www.example.cn to match geosite:cn")
 	}
+
+	// 5. Missing geo warning is concise and emitted at Warn only once per path, then Debug.
+	warnedMissingGeoMu.Lock()
+	delete(warnedMissingGeoPaths, "geosite:win-spy")
+	warnedMissingGeoMu.Unlock()
+	rec := &recordingRuleLogger{Logger: logger.NOP()}
+	for i := 0; i < 2; i++ {
+		if _, err := NewLocalRuleSet(context.Background(), rec, "geosite:win-spy", option.RuleSet{
+			Type: C.RuleSetTypeLocal,
+			LocalOptions: option.LocalRuleSet{
+				Path: "geosite:win-spy",
+			},
+		}); err != nil {
+			t.Fatalf("unexpected error on iter %d: %v", i, err)
+		}
+	}
+	if len(rec.warns) != 1 {
+		t.Fatalf("expected 1 Warn log for repeated missing geosite:win-spy, got %d: %v", len(rec.warns), rec.warns)
+	}
+	if len(rec.debugs) != 1 {
+		t.Fatalf("expected 1 Debug log on repeat missing geosite:win-spy, got %d: %v", len(rec.debugs), rec.debugs)
+	}
+	if rec.warns[0] != "ignore missing geosite:win-spy (category not in installed database)" {
+		t.Fatalf("unexpected missing geo warning text: %q", rec.warns[0])
+	}
+}
+
+type recordingRuleLogger struct {
+	logger.Logger
+	warns  []string
+	debugs []string
+}
+
+func (l *recordingRuleLogger) Warn(args ...any) {
+	l.warns = append(l.warns, fmt.Sprint(args...))
+}
+
+func (l *recordingRuleLogger) Debug(args ...any) {
+	l.debugs = append(l.debugs, fmt.Sprint(args...))
 }

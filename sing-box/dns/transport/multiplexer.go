@@ -2,6 +2,8 @@ package transport
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"net"
 	"sync"
@@ -67,6 +69,7 @@ type queryMultiplexer struct {
 type multiplexConn struct {
 	net.Conn
 	writeAccess      sync.Mutex
+	keepaliveMu      sync.Mutex
 	readEpoch        atomic.Uint64
 	inFlight         atomic.Int32
 	keepaliveTimeout atomic.Int64
@@ -74,34 +77,36 @@ type multiplexConn struct {
 }
 
 func (c *multiplexConn) refreshDeadline() {
+	c.keepaliveMu.Lock()
+	defer c.keepaliveMu.Unlock()
+	if c.expiresAt.Load() < 0 {
+		return
+	}
 	timeout := c.keepaliveTimeout.Load()
 	if timeout <= 0 {
 		return
 	}
-	for {
-		current := c.expiresAt.Load()
-		if current < 0 {
-			return
-		}
-		next := monotonicNow() + timeout
-		if c.expiresAt.CompareAndSwap(current, next) {
-			return
-		}
-	}
+	c.expiresAt.Store(monotonicNow() + timeout)
 }
 
 func (c *multiplexConn) updateKeepalive(timeout time.Duration) {
+	c.keepaliveMu.Lock()
+	defer c.keepaliveMu.Unlock()
 	if timeout <= 0 {
+		c.keepaliveTimeout.Store(0)
 		c.expiresAt.Store(-1)
 		return
 	}
 	effective := timeout - min(timeout/10, time.Second)
 	if effective <= 0 {
+		c.keepaliveTimeout.Store(0)
 		c.expiresAt.Store(-1)
 		return
 	}
 	c.keepaliveTimeout.Store(int64(effective))
-	c.refreshDeadline()
+	if c.expiresAt.Load() >= 0 {
+		c.expiresAt.Store(monotonicNow() + int64(effective))
+	}
 }
 
 func (c *multiplexConn) isAlive() bool {
@@ -506,20 +511,68 @@ func (m *queryMultiplexer) dialConn(ctx context.Context) (*multiplexConn, error)
 	return mConn, nil
 }
 
+func randomQueryID() (uint16, bool) {
+	var b [2]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return binary.BigEndian.Uint16(b[:]), true
+	}
+	return 0, false
+}
+
+func dnsResponseMatchesQuery(query *mDNS.Msg, response *mDNS.Msg) bool {
+	if response == nil || !response.Response {
+		return false
+	}
+	if query == nil || len(query.Question) == 0 {
+		return true
+	}
+	if len(response.Question) == 0 {
+		// Some resolvers omit the Question section on parser/server error responses
+		// (e.g. FORMERR/NOTIMP/SERVFAIL/REFUSED). Never accept RcodeSuccess or
+		// RcodeNameError (NXDOMAIN) without a matching Question, and never accept
+		// empty-Question packets carrying Answer or Authority (SOA) records.
+		if len(response.Answer) != 0 || len(response.Ns) != 0 {
+			return false
+		}
+		switch response.Rcode {
+		case mDNS.RcodeFormatError, mDNS.RcodeNotImplemented, mDNS.RcodeServerFailure, mDNS.RcodeRefused:
+			return true
+		default:
+			return false
+		}
+	}
+	if len(response.Question) != len(query.Question) {
+		return false
+	}
+	for i := range query.Question {
+		q := query.Question[i]
+		rq := response.Question[i]
+		if q.Qtype != rq.Qtype || q.Qclass != rq.Qclass || mDNS.CanonicalName(q.Name) != mDNS.CanonicalName(rq.Name) {
+			return false
+		}
+	}
+	return true
+}
+
 func (m *queryMultiplexer) register(ctx context.Context, connCtx context.Context, conn *multiplexConn, message *mDNS.Msg, callback func(response *mDNS.Msg, err error), retryRead bool, retryOther bool) (uint16, error) {
 	m.queryAccess.Lock()
 	defer m.queryAccess.Unlock()
-	start := m.queryId
-	for {
+	start, ok := randomQueryID()
+	if !ok {
 		m.queryId++
-		if _, exists := m.queries[m.queryId]; !exists {
+		start = m.queryId
+	}
+	queryId := start
+	for {
+		if _, exists := m.queries[queryId]; !exists {
 			break
 		}
-		if m.queryId == start {
+		queryId++
+		if queryId == start {
 			return 0, E.New("no available query ID")
 		}
 	}
-	queryId := m.queryId
+	m.queryId = queryId
 	pending := &pendingQuery{
 		conn:       conn,
 		message:    message,
@@ -583,11 +636,30 @@ func (m *queryMultiplexer) take(queryId uint16) *pendingQuery {
 	return pending
 }
 
-func (m *queryMultiplexer) complete(queryId uint16, response *mDNS.Msg, err error, releaseConn bool) {
-	pending := m.take(queryId)
-	if pending == nil {
-		return
+func (m *queryMultiplexer) takeMatchedResponse(conn *multiplexConn, response *mDNS.Msg) *pendingQuery {
+	if response == nil {
+		return nil
 	}
+	m.queryAccess.Lock()
+	pending, loaded := m.queries[response.Id]
+	if !loaded || pending.conn != conn || !dnsResponseMatchesQuery(pending.message, response) {
+		m.queryAccess.Unlock()
+		return nil
+	}
+	delete(m.queries, response.Id)
+	pending.conn.inFlight.Add(-1)
+	m.queryAccess.Unlock()
+	pending.stopContext()
+	pending.stopConn()
+	return pending
+}
+
+func (m *queryMultiplexer) complete(conn *multiplexConn, response *mDNS.Msg, err error, releaseConn bool) bool {
+	pending := m.takeMatchedResponse(conn, response)
+	if pending == nil {
+		return false
+	}
+	conn.readEpoch.Add(1)
 	if releaseConn {
 		m.connection.Release(pending.conn, true)
 	}
@@ -596,6 +668,7 @@ func (m *queryMultiplexer) complete(queryId uint16, response *mDNS.Msg, err erro
 	}
 	pending.callback(response, err)
 	m.closeIdleConnection()
+	return true
 }
 
 func (m *queryMultiplexer) completeContextDone(queryId uint16, ctx context.Context) {
@@ -634,17 +707,15 @@ func (m *queryMultiplexer) recvLoop(conn *multiplexConn) {
 			m.connection.Invalidate(conn, &queryMultiplexerReadError{cause: err})
 			return
 		}
-		conn.readEpoch.Add(1)
-		if m.options.tcpKeepalive {
+		if message == nil {
+			continue
+		}
+		if m.complete(conn, message, nil, true) && m.options.tcpKeepalive {
 			if hasKeepalive {
 				conn.updateKeepalive(keepalive)
 			} else {
 				conn.refreshDeadline()
 			}
 		}
-		if message == nil {
-			continue
-		}
-		m.complete(message.Id, message, nil, true)
 	}
 }

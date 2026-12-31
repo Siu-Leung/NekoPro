@@ -17,13 +17,16 @@ class SSHSettingsActivity : ProfileSettingsActivity<SSHBean>() {
     override fun createEntity() = SSHBean()
 
     override suspend fun validateBeforeSave(): Boolean {
-        if (DataStore.serverAuthType != SSHBean.AUTH_TYPE_PASSWORD ||
-            DataStore.serverPassword.isEmpty() || DataStore.serverCertificates.listByLineOrComma().isNotEmpty()
-        ) return true
+        if (hasValidSshHostKey(DataStore.serverCertificates)) return true
         onMainDispatcher {
             android.widget.Toast.makeText(this@SSHSettingsActivity, R.string.ssh_host_key_required, android.widget.Toast.LENGTH_LONG).show()
         }
         return false
+    }
+
+    companion object {
+        internal fun hasValidSshHostKey(rawHostKeys: String?): Boolean =
+            rawHostKeys?.listByLineOrComma()?.isNotEmpty() == true
     }
 
     override fun SSHBean.init() {

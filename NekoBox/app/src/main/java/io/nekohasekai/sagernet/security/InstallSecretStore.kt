@@ -59,13 +59,15 @@ class InstallSecretStore(
 }
 
 object ClashApiSecret {
+    private data class SecretSnapshot(
+        val signature: Pair<Long, Long>,
+        val value: String,
+    )
+
     private val cacheLock = Any()
 
     @Volatile
-    private var cachedSignature: Pair<Long, Long>? = null
-
-    @Volatile
-    private var cachedValue: String? = null
+    private var cachedSnapshot: SecretSnapshot? = null
 
     /**
      * Returns the current installation-scoped Clash API secret, re-reading from disk
@@ -82,15 +84,18 @@ object ClashApiSecret {
         val file = File(dir, "clash_api.secret")
         if (!forceRefresh && file.isFile) {
             val sig = file.lastModified() to file.length()
-            val existing = cachedValue
-            if (existing != null && cachedSignature == sig) {
-                return existing
+            val snapshot = cachedSnapshot
+            if (snapshot != null && snapshot.signature == sig) {
+                return snapshot.value
             }
         }
         return synchronized(cacheLock) {
             val fresh = InstallSecretStore(dir).get()
-            cachedSignature = if (file.isFile) file.lastModified() to file.length() else null
-            cachedValue = fresh
+            cachedSnapshot = if (file.isFile) {
+                SecretSnapshot(file.lastModified() to file.length(), fresh)
+            } else {
+                null
+            }
             fresh
         }
     }

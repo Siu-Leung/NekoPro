@@ -44,9 +44,18 @@ object LocalResolverImpl : LocalDNSTransport {
         if (hasVpnServiceInstance) return true
         if (isBgProcess) return false
         if (serviceMode != Key.MODE_VPN) return false
-        if (serviceState.started) return true
+        if (serviceState.started || serviceState == BaseService.State.Stopping) return true
         if (serviceState == BaseService.State.Idle) return hasSystemVpnTransport
         return false
+    }
+
+    internal fun filterAddressesForNetwork(
+        addresses: Array<InetAddress>,
+        network: String,
+    ): List<InetAddress> = when {
+        network.endsWith("4") -> addresses.filterIsInstance<java.net.Inet4Address>()
+        network.endsWith("6") -> addresses.filterIsInstance<java.net.Inet6Address>()
+        else -> addresses.toList()
     }
 
     internal fun selectRawNetworkHandle(
@@ -253,12 +262,15 @@ object LocalResolverImpl : LocalDNSTransport {
                         InetAddress.getAllByName(domain)
                     }
                     if (answer != null) {
-                        ctx.success(answer.mapNotNull { it.hostAddress }.joinToString("\n"))
+                        val filtered = filterAddressesForNetwork(answer, network)
+                        ctx.success(filtered.mapNotNull { it.hostAddress }.joinToString("\n"))
                     } else {
                         ctx.errnoCode(114514)
                     }
                 } catch (e: UnknownHostException) {
-                    ctx.errorCode(RCODE_NXDOMAIN)
+                    // InetAddress.getAllByName conflates transient network/DNS failures with NXDOMAIN;
+                    // report transient EAGAIN so sing-box does not poison negative caches or skip fallbacks.
+                    ctx.errnoCode(OsConstants.EAGAIN)
                 } catch (e: Exception) {
                     Logs.w(e)
                     ctx.errnoCode(114514)

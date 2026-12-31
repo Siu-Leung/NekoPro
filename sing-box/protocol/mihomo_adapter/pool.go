@@ -209,6 +209,9 @@ func (l *Lease) endLease() {
 			g.inFlight--
 		}
 		p.checkDrainCompleteLocked(g)
+		if p.current == g && g.streams == 0 && g.inFlight == 0 && p.disableKeepIdle.Load() {
+			p.retireLocked(true)
+		}
 	})
 }
 
