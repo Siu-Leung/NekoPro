@@ -364,18 +364,18 @@ jobs:
           target: google_apis
           disable-linux-hw-accel: false
           script: bash .github/scripts/check-android-upgrade.sh "$RUNNER_TEMP/nekopro-v1.5.10-x86_64.apk"
-      - name: Prepare RC3 upgrade baseline
+      - name: Prepare v1.5.11-rc3 upgrade baseline
         if: >-
-          github.ref == 'refs/tags/v1.5.10-rc4' || github.ref == 'refs/tags/v1.5.10' ||
+          github.ref == 'refs/tags/v1.5.11' ||
           (github.event_name == 'workflow_dispatch' && inputs.signed_preflight) ||
           (github.ref == 'refs/heads/main' && github.event_name == 'push')
         run: |
-          curl --fail --location --retry 3 --max-time 90 -o "$RUNNER_TEMP/nekopro-v1.5.10-rc3-x86_64.apk" \
-            'https://github.com/Siu-Leung/NekoPro/releases/download/v1.5.10-rc3/NekoBox-Neko-Pro-1.5.10-rc3-x86_64.apk'
-          printf '%s  %s\n' '1a78c14384ee8cbd69e297055c5942b5438f8d99df59ae60fa97e7f217f4258f' "$RUNNER_TEMP/nekopro-v1.5.10-rc3-x86_64.apk" | sha256sum --check
-      - name: Verify signed upgrade from RC3 on Android 15
+          curl --fail --location --retry 3 --max-time 90 -o "$RUNNER_TEMP/nekopro-v1.5.11-rc3-x86_64.apk" \
+            'https://github.com/Siu-Leung/NekoPro/releases/download/v1.5.11-rc3/NekoBox-Neko-Pro-1.5.11-rc3-x86_64.apk'
+          printf '%s  %s\n' '799cb77e78acbb1d98084fa6588bdac4b8a62a2355fca79fc8bf2ee52a237aa9' "$RUNNER_TEMP/nekopro-v1.5.11-rc3-x86_64.apk" | sha256sum --check
+      - name: Verify signed upgrade from v1.5.11-rc3 on Android 15
         if: >-
-          github.ref == 'refs/tags/v1.5.10-rc4' || github.ref == 'refs/tags/v1.5.10' ||
+          github.ref == 'refs/tags/v1.5.11' ||
           (github.event_name == 'workflow_dispatch' && inputs.signed_preflight) ||
           (github.ref == 'refs/heads/main' && github.event_name == 'push')
         uses: ReactiveCircus/android-emulator-runner@e89f39f1abbbd05b1113a29cf4db69e7540cae5a # v2.37.0
@@ -384,7 +384,7 @@ jobs:
           arch: x86_64
           target: google_apis
           disable-linux-hw-accel: false
-          script: bash .github/scripts/check-android-upgrade.sh "$RUNNER_TEMP/nekopro-v1.5.10-rc3-x86_64.apk"
+          script: bash .github/scripts/check-android-upgrade.sh "$RUNNER_TEMP/nekopro-v1.5.11-rc3-x86_64.apk"
       - name: Resolve release metadata
         id: release_meta
         env:
